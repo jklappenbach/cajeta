@@ -664,6 +664,106 @@ public class M {
     EXPECT_EQ(disagreement("refHelpers", "cpu", as<float>(r[1].buf), as<float>(cpu[1].buf)), "");
 }
 
+// A class template's kernel calls its type parameter's pieces and its own helper by the template's
+// name; each instantiation runs its own piece and constant (kernel-drivers 10.2.4.5.3).
+TEST(XpuReferenceInterpreter, aCallThroughTheClassTemplatesTypeParameterRunsItsPiece) {
+    cajeta::Compiler compiler;
+    auto module = cajeta::xpu::probe::compileForInspection(compiler, std::string(kImports) + R"CJ(
+public final class Twice {
+    @Device
+    public static float32 fold(KernelBuffer<float32> x, int64 at, float32 acc) { return acc + x[at] * 2.0f; }
+    @Device
+    public static uint32 lanes() { return 2; }
+}
+public final class Thrice {
+    @Device
+    public static float32 fold(KernelBuffer<float32> x, int64 at, float32 acc) { return acc + x[at] * 3.0f; }
+    @Device
+    public static uint32 lanes() { return 3; }
+}
+@Instantiate({Driver<Twice, 4>, Driver<Thrice, 8>})
+public final class Driver<P, uint32 SPAN> {
+    public Driver() { return; }
+    @Device
+    static float32 bias(float32 a) { return a + 0.5f; }
+    @Kernel
+    public static void run(KernelBuffer<float32> y, KernelBuffer<float32> x, uint32 n) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) {
+            float32 acc = 0.0f;
+            uint32 k = 0;
+            while (k < SPAN) { acc = P.fold(x, (int64) (i * SPAN + k), acc); k = k + 1; }
+            y[(int64) i] = Driver.bias(acc) + (float32) P.lanes();
+        }
+    }
+}
+)CJ");
+    ASSERT_NE(module, nullptr);
+    int ran = 0;
+    for (auto& [canon, klass] : module->getStructures()) {
+        if (canon.rfind("test.Driver<", 0) != 0 || !klass) continue;
+        auto k = findKernel(module, canon, "run");
+        ASSERT_NE(k, nullptr) << canon;
+        auto why = ref::refusals(k);
+        EXPECT_TRUE(why.empty()) << canon << ": " << why[0];
+        const uint32_t N = 32;
+        std::vector<In> ins = {buffer(std::vector<float>(N)), buffer(ramp(N * 8, 0.25f, -1.0f)), u32(N)};
+        std::vector<In> cpu = ins, r = ins;
+        ASSERT_EQ(runCpu(k, cpu, shape(1, N)), "") << canon;
+        ASSERT_EQ(runRef(k, r, shape(1, N)), "") << canon;
+        EXPECT_EQ(disagreement(canon, "cpu", as<float>(r[0].buf), as<float>(cpu[0].buf)), "");
+        ++ran;
+    }
+    EXPECT_EQ(ran, 2);
+}
+
+// A class template's kernel calls its piece's width-generic helper at two widths: each call runs
+// the instantiation its explicit type argument names (kernel-drivers 10.2.4.5.3).
+TEST(XpuReferenceInterpreter, aWidthGenericPieceRunsAtTheWidthTheCallNames) {
+    cajeta::Compiler compiler;
+    auto module = cajeta::xpu::probe::compileForInspection(compiler, std::string(kImports) + R"CJ(
+import cajeta.xpu.Vector;
+public final class Dbl {
+    @Device
+    public static Vector<int32,N> twice<uint32 N>(Vector<int32,N> v) { return v + v; }
+}
+@Instantiate({Wide<Dbl>})
+public final class Wide<P> {
+    public Wide() { return; }
+    @Kernel
+    public static void run(KernelBuffer<int32> y, KernelBuffer<int32> x, uint32 n) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) {
+            Vector<int32,8> v = x.vload<8>((int64) (8 * i));
+            Vector<int32,4> u = x.vload<4>((int64) (8 * i + 4));
+            Vector<int32,8> v2 = P.twice<8>(v);
+            Vector<int32,4> u2 = P.twice<4>(u);
+            y[(int64) i] = v2[7] * 3 + u2[1];
+        }
+    }
+}
+)CJ");
+    ASSERT_NE(module, nullptr);
+    int ran = 0;
+    for (auto& [canon, klass] : module->getStructures()) {
+        if (canon.rfind("test.Wide<", 0) != 0 || !klass) continue;
+        auto k = findKernel(module, canon, "run");
+        ASSERT_NE(k, nullptr) << canon;
+        auto why = ref::refusals(k);
+        EXPECT_TRUE(why.empty()) << canon << ": " << why[0];
+        const uint32_t N = 32;
+        std::vector<int32_t> x(N * 8);
+        for (uint32_t i = 0; i < x.size(); ++i) x[i] = (int32_t) (i * 2654435761u);
+        std::vector<In> ins = {buffer(std::vector<int32_t>(N)), buffer(x), u32(N)};
+        std::vector<In> cpu = ins, r = ins;
+        ASSERT_EQ(runCpu(k, cpu, shape(1, N)), "") << canon;
+        ASSERT_EQ(runRef(k, r, shape(1, N)), "") << canon;
+        EXPECT_EQ(disagreement(canon, "cpu", as<int32_t>(r[0].buf), as<int32_t>(cpu[0].buf)), "");
+        ++ran;
+    }
+    EXPECT_EQ(ran, 1);
+}
+
 // A refusal inside a helper names the helper, so the reader goes straight to it.
 TEST(XpuReferenceInterpreter, aRefusalInsideAHelperNamesTheHelper) {
     Pair p(R"CJ(

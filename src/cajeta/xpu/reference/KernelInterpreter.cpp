@@ -637,9 +637,21 @@ std::string simpleName(const std::shared_ptr<CajetaClass>& c) {
     return q.substr(q.find_last_of('.') + 1);
 }
 
+// The argument `cls`'s class template instantiation binds to its parameter `name`, or null.
+CajetaTypePtr typeArgumentNamed(const std::shared_ptr<CajetaClass>& cls, const std::string& name) {
+    if (!cls) return nullptr;
+    auto origin = cls->getTemplateOrigin();
+    const auto& params = origin ? origin->getTypeParameters() : cls->getTypeParameters();
+    const auto& args = cls->getTypeArguments();
+    for (size_t i = 0; i < params.size() && i < args.size(); ++i)
+        if (params[i].name == name) return args[i];
+    return nullptr;
+}
+
 // `name(args)` or `Cls.name(args)` to a @Device method, by name and arity:
-// unqualified and `Self.name` resolve in the calling class, `Other.name` in
-// the class of that simple or canonical name. Null when nothing matches.
+// unqualified, `Self.name` and `Template.name` resolve in the calling class, `P.name` in the
+// class bound to its type parameter `P`, `Other.name` in the class of that
+// simple or canonical name. Null when nothing matches.
 MethodPtr resolveDevice(const std::shared_ptr<CajetaClass>& self, const std::string& recv,
                         const std::string& name, size_t argc) {
     auto findIn = [&](const std::shared_ptr<CajetaClass>& c) -> MethodPtr {
@@ -653,6 +665,10 @@ MethodPtr resolveDevice(const std::shared_ptr<CajetaClass>& self, const std::str
         return nullptr;
     };
     if (recv.empty() || recv == simpleName(self)) return findIn(self);
+    if (self && self->getTemplateOrigin() && recv == simpleName(self->getTemplateOrigin()))
+        return findIn(self);
+    if (auto bound = typeArgumentNamed(self, recv))
+        return findIn(std::dynamic_pointer_cast<CajetaClass>(bound));
     for (auto& kv : CajetaType::getCanonicalMap()) {
         auto c = std::dynamic_pointer_cast<CajetaClass>(kv.second);
         if (!c) continue;
@@ -941,6 +957,11 @@ private:
         if (!visited.insert(m.get()).second) return;
         // An arm-only helper (@TargetIntrinsic / @TargetAsm with no body) has
         // no portable arm, and the reference runs portable arms only.
+        if (m->isMethodTemplate()) {
+            note("the generic helper `" + qualified(m) + "`, called without its explicit type "
+                 "arguments", m->getBlock());
+            return;
+        }
         if (!m->getBlock()) {
             note("the helper `" + qualified(m) + "`, which names backend arms and "
                  "has no portable arm (a body)", m->getBlock());
@@ -1076,6 +1097,26 @@ private:
         }
     }
 
+    // The @Device method `recv.name(args)` names; a generic one is instantiated at the call's
+    // explicit type arguments, a parameter of the class template rebound to its argument.
+    MethodPtr resolveCall(const std::shared_ptr<MethodCallExpression>& mc, const std::string& recv,
+                          size_t argc) {
+        MethodPtr m = resolveDevice(cls, recv, mc->getMethodCallName(), argc);
+        if (!m || !m->isMethodTemplate()) return m;
+        const auto& explicitArgs = mc->getExplicitMethodTypeArgs();
+        if (explicitArgs.size() != m->getMethodTypeParameters().size()) return m;
+        std::vector<CajetaTypePtr> targs;
+        for (auto& t : explicitArgs) {
+            auto bound = t ? typeArgumentNamed(cls, t->toCanonical()) : nullptr;
+            targs.push_back(bound ? bound : t);
+        }
+        MethodPtr inst = m->instantiateMethodTemplate(targs);
+        if (!inst) return m;
+        if (!inst->findAnnotation("Device"))
+            for (auto& ann : m->getAnnotationInstances()) inst->addAnnotationInstance(ann);
+        return inst;
+    }
+
     void call(const std::shared_ptr<MethodCallExpression>& mc) {
         const std::string& name = mc->getMethodCallName();
         auto recvE = child(mc, 0);
@@ -1083,7 +1124,7 @@ private:
         for (auto& p : mc->getParameters()) expr(p.expression);
         const size_t argc = mc->getParameters().size();
         if (!recvE) {
-            if (auto m = resolveDevice(cls, "", name, argc)) {
+            if (auto m = resolveCall(mc, "", argc)) {
                 bindings.helpers[mc.get()] = m;
                 helper(m);
                 return;
@@ -1114,7 +1155,7 @@ private:
         std::string q = r + "." + name;
         if (q == "Barrier.shared") q = "Barrier.workgroup";   // the reference has one memory
         if (!staticBuiltins().count(q)) {
-            if (auto m = resolveDevice(cls, r, name, argc)) {
+            if (auto m = resolveCall(mc, r, argc)) {
                 bindings.helpers[mc.get()] = m;
                 helper(m);
                 return;

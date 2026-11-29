@@ -16,6 +16,7 @@
 #include "cajeta/xpu/cpu/CpuBackend.h"
 #include "cajeta/xpu/cpu/CpuDriver.h"
 #include "cajeta/xpu/cpu/CpuRegistration.h"
+#include "cajeta/xpu/core/KernelManifest.h"
 
 #include "jit/CoffSafeJit.h"
 #include "llvm/ExecutionEngine/JITSymbol.h"
@@ -65,7 +66,7 @@ public:
     static std::unique_ptr<CpuKernel> load(const cajeta::MethodPtr& kernel,
                                            std::string& failure) {
         auto self = std::unique_ptr<CpuKernel>(new CpuKernel());
-        self->name = kernel->getName();
+        self->name = cajeta::xpu::kernelRegistryName(kernel);
         auto tm = cajeta::xpu::cpu::createCpuTargetMachine();
         if (!tm) { failure = "host target not registered"; return nullptr; }
         auto ctx = std::make_unique<llvm::LLVMContext>();
