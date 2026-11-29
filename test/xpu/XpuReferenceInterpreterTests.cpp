@@ -792,6 +792,30 @@ TEST(XpuReferenceInterpreter, aFloatVectorsMaxAndMinMatchTheCpuBackend) {
     EXPECT_EQ(compareOn<float>(p, ins, 1, shape(1, N)), "");
 }
 
+// A vector `.min` and `.max` on a computed receiver lower and run as on a local
+// (kernel-drivers 10.2.4.5.6).
+TEST(XpuReferenceInterpreter, aComputedVectorReceiversMaxAndMinMatchTheCpuBackend) {
+    Pair p(R"CJ(
+    @Kernel
+    public static void refVecMaxChained(KernelBuffer<float32> hi, KernelBuffer<float32> lo,
+                                        KernelBuffer<float32> a, KernelBuffer<float32> b) {
+        int64 i = (int64) KernelThread.globalIdX() * 8L;
+        Vector<float32,8> x = a.vload<8>(i);
+        Vector<float32,8> y = b.vload<8>(i);
+        hi.vstore(i, (x - y).max(y));
+        lo.vstore(i, (x * 2.0f).min(y));
+    }
+)CJ", "refVecMaxChained");
+    ASSERT_EQ(p.failure, "");
+    auto why = ref::refusals(p.kernel);
+    EXPECT_TRUE(why.empty()) << why[0];
+    const uint32_t N = 16;
+    std::vector<In> ins = {buffer(std::vector<float>(N * 8)), buffer(std::vector<float>(N * 8)),
+                           buffer(ramp(N * 8, 0.75f, -40.0f)), buffer(ramp(N * 8, -0.5f, 20.0f))};
+    EXPECT_EQ(compareOn<float>(p, ins, 0, shape(1, N)), "");
+    EXPECT_EQ(compareOn<float>(p, ins, 1, shape(1, N)), "");
+}
+
 // Scalar float `Math.max` and `Math.min` are maxNum and minNum, as the lowering's: a NaN operand
 // takes the other operand (kernel-drivers 10.2.4.5.5).
 TEST(XpuReferenceInterpreter, aScalarFloatMaxAndMinWithANaNMatchTheCpuBackend) {

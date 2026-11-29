@@ -2698,7 +2698,9 @@ private:
             || n == "toF64" || n == "toI8"
             || n == "asUnsigned" || n == "asSigned"
             || n == "asWords" || n == "asBytes" || n == "dotSum"
-            || n == "lut4" || n == "bitcastF16" || n == "bitcastI16";
+            || n == "lut4" || n == "bitcastF16" || n == "bitcastI16"
+            || n == "min" || n == "max" || n == "clamp" || n == "lerp"
+            || n == "cross" || n == "distance" || n == "reflect" || n == "refract";
     }
     unsigned syntheticRecvSeq = 0;
 
