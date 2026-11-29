@@ -123,7 +123,7 @@ These are every built-in the interpreter defines.
 | `for (T k : Group.stripe(n))` | `k` runs from `laneId` while below `n`, stepping by `W` |
 | `Group.mac(acc, a, b)` | `a.dotSum(b, acc)`: `acc` plus the int8 products, wrapping in int32; a lane's own, not a wave operation |
 | `for (idx, e : buf.range(n))` | `idx` runs from `globalIdX` while below `n`, stepping by the grid's width in work-items; `e` is a copy of `buf[idx]` |
-| `Math.min`, `max`, `abs`, `floor`, `ceil`, `trunc`, `fma` | exact, in the argument's float type |
+| `Math.min`, `max`, `abs`, `floor`, `ceil`, `trunc`, `fma` | exact, in the argument's float type. On floats `min` and `max` are minNum and maxNum, in float64 when either argument is float64 and float32 otherwise: a NaN argument yields the other. |
 | `Math.sqrt` | correctly rounded in the argument's float type |
 | `Math.round` | rounds half away from zero, and returns a float |
 | `Math.exp`, `exp2`, `log`, `log2`, `log10`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `pow`, `rsqrt` | computed in float64, then rounded once to the argument's type. A backend's device library is compared within a stated bound. |

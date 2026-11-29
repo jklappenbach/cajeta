@@ -792,6 +792,29 @@ TEST(XpuReferenceInterpreter, aFloatVectorsMaxAndMinMatchTheCpuBackend) {
     EXPECT_EQ(compareOn<float>(p, ins, 1, shape(1, N)), "");
 }
 
+// Scalar float `Math.max` and `Math.min` are maxNum and minNum, as the lowering's: a NaN operand
+// takes the other operand (kernel-drivers 10.2.4.5.5).
+TEST(XpuReferenceInterpreter, aScalarFloatMaxAndMinWithANaNMatchTheCpuBackend) {
+    Pair p(R"CJ(
+    @Kernel
+    public static void refScalarMax(KernelBuffer<float32> hi, KernelBuffer<float32> lo,
+                                    KernelBuffer<float32> a, KernelBuffer<float32> b) {
+        uint32 i = KernelThread.globalIdX();
+        hi[i] = Math.max(a[i], b[i]);
+        lo[i] = Math.min(a[i], b[i]);
+    }
+)CJ", "refScalarMax");
+    ASSERT_EQ(p.failure, "");
+    const uint32_t N = 64;
+    std::vector<float> a = ramp(N, 0.75f, -20.0f), b = ramp(N, -0.5f, 10.0f);
+    for (size_t i = 0; i < N; i += 5) a[i] = std::nanf("");
+    for (size_t i = 2; i < N; i += 7) b[i] = std::nanf("");
+    std::vector<In> ins = {buffer(std::vector<float>(N)), buffer(std::vector<float>(N)),
+                           buffer(a), buffer(b)};
+    EXPECT_EQ(compareOn<float>(p, ins, 0, shape(1, N)), "");
+    EXPECT_EQ(compareOn<float>(p, ins, 1, shape(1, N)), "");
+}
+
 // A refusal inside a helper names the helper, so the reader goes straight to it.
 TEST(XpuReferenceInterpreter, aRefusalInsideAHelperNamesTheHelper) {
     Pair p(R"CJ(

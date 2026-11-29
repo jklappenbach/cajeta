@@ -3290,10 +3290,15 @@ private:
             return binaryOp(BINARY_OP_SUB, mkInt(v.t, 0), v, where);
         }
         if (a.size() != 2) refuse("`" + q + "` arity (" + where + ")");
-        bool lt = binaryOp(BINARY_OP_LT, a[0], a[1], where).i != 0;
         Val x = a[0], y = a[1];
         if (x.lit && !y.lit) x = convert(x, y.t);
         if (y.lit && !x.lit) y = convert(y, x.t);
+        if (isFloat(x.t.prim) || isFloat(y.t.prim)) {
+            Prim p = x.t.prim == Prim::F64 || y.t.prim == Prim::F64 ? Prim::F64 : Prim::F32;
+            double u = convert(x, {p, true}).f, v = convert(y, {p, true}).f;
+            return mkFloat(p, q == "Math.min" ? std::fmin(u, v) : std::fmax(u, v));
+        }
+        bool lt = binaryOp(BINARY_OP_LT, a[0], a[1], where).i != 0;
         if (q == "Math.min") return lt ? x : y;
         return lt ? y : x;
     }
