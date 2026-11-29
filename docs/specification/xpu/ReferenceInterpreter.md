@@ -137,6 +137,7 @@ These are every built-in the interpreter defines.
 | `v.toI8()` | each integer lane truncated to its low byte, keeping the element's signedness |
 | `v.bitcastF32()`, `bitcastI32()` | 32-bit lanes reinterpreted |
 | `v.lut4(t)` | lane `i` is `t[v[i] & 15]` |
+| `v.max(u)`, `v.min(u)` | on float vectors, lane `i` is maxNum or minNum of `v[i]` and `u[i]`: a NaN lane takes the other operand's lane. Which zero a `+0`/`-0` pair returns is not defined, and the comparison takes either. |
 | `v.dotSum(a, acc)` | `acc + Σi v[i]·a[i]`, with `v` extended by its own signedness and `a` sign-extended, wrapping in int32. On float16 (even `N`, float32 `acc`): one float32 fma per lane in lane order. AMD's `v_dot2_f32_f16` rounds once a pair, so a device result can differ in the last bits. |
 | `v.dot(w)`, `dot(w, acc)` | float: products summed in lane order. 4 × 8-bit integers: both operands take the receiver's signedness. |
 | `w.dotAccum(a, acc)` | `acc[j] + Σk w[4j+k]·a[4j+k]`, with `w` extended by its own signedness and `a` always sign-extended, wrapping in int32 |

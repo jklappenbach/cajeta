@@ -733,6 +733,7 @@ const std::set<std::string>& vectorMethods() {
         "dotAccum", "dot", "dotSum", "asUnsigned", "asSigned", "asWords", "asBytes",
         "widenLo", "widenHi", "narrow", "toF32", "toF16", "toBF16", "toI32",
         "toF64", "toI8", "bitcastF32", "bitcastI32", "bitcastF16", "bitcastI16", "lut4",
+        "max", "min",
     };
     return s;
 }
@@ -779,7 +780,7 @@ const std::map<LocalKind, std::set<std::string>>& memberBuiltins() {
                              "asBytes", "widenLo", "widenHi", "narrow", "toF32", "toF16",
                              "toBF16", "toI32", "toF64", "toI8", "bitcastF32", "bitcastI32",
                              "bitcastF16", "bitcastI16",
-                             "lut4"}},
+                             "lut4", "max", "min"}},
         {LocalKind::Tile, {"splat", "load", "store", "storeAs", "mma", "addScaledPow2", "fromWords", "scaledAccumInto",
                            "scaledAccumInto2", "rank1Accum", "scaledAccumI32",
                            "elements", "get", "set", "row", "col"}},
@@ -2396,6 +2397,16 @@ private:
         auto bad = [&](const std::string& why) -> Val {
             refuse("`." + nm + "` " + why + " (" + where + ")");
         };
+        if (nm == "max" || nm == "min") {
+            if (!isFloat(et.prim)) return bad("on an integer vector");
+            if (a.size() != 1 || a[0].k != Val::Vector || a[0].lanes.size() != n)
+                return bad("takes one vector of the same lanes");
+            Val out = self;
+            for (size_t i = 0; i < n; ++i)
+                out.lanes[i].f = nm == "max" ? std::fmax(self.lanes[i].f, a[0].lanes[i].f)
+                                             : std::fmin(self.lanes[i].f, a[0].lanes[i].f);
+            return out;
+        }
         if (nm == "asUnsigned" || nm == "asSigned") {
             if (isFloat(et.prim)) return bad("on a float vector");
             Val out = self;

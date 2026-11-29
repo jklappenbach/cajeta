@@ -764,6 +764,34 @@ public final class Wide<P> {
     EXPECT_EQ(ran, 1);
 }
 
+// A float vector's `.max` and `.min` are lane-wise maxnum and minnum: a NaN lane takes the other
+// operand's lane (kernel-drivers 10.2.4.5.4).
+TEST(XpuReferenceInterpreter, aFloatVectorsMaxAndMinMatchTheCpuBackend) {
+    Pair p(R"CJ(
+    @Kernel
+    public static void refVecMax(KernelBuffer<float32> hi, KernelBuffer<float32> lo,
+                                 KernelBuffer<float32> a, KernelBuffer<float32> b) {
+        int64 i = (int64) KernelThread.globalIdX() * 8L;
+        Vector<float32,8> x = a.vload<8>(i);
+        Vector<float32,8> y = b.vload<8>(i);
+        hi.vstore(i, x.max(y));
+        Vector<float32,8> x2 = x * 2.0f;
+        lo.vstore(i, x2.min(y));
+    }
+)CJ", "refVecMax");
+    ASSERT_EQ(p.failure, "");
+    auto why = ref::refusals(p.kernel);
+    EXPECT_TRUE(why.empty()) << why[0];
+    const uint32_t N = 16;
+    std::vector<float> a = ramp(N * 8, 0.75f, -40.0f), b = ramp(N * 8, -0.5f, 20.0f);
+    for (size_t i = 0; i < a.size(); i += 7) a[i] = std::nanf("");
+    for (size_t i = 3; i < b.size(); i += 11) b[i] = std::nanf("");
+    std::vector<In> ins = {buffer(std::vector<float>(N * 8)), buffer(std::vector<float>(N * 8)),
+                           buffer(a), buffer(b)};
+    EXPECT_EQ(compareOn<float>(p, ins, 0, shape(1, N)), "");
+    EXPECT_EQ(compareOn<float>(p, ins, 1, shape(1, N)), "");
+}
+
 // A refusal inside a helper names the helper, so the reader goes straight to it.
 TEST(XpuReferenceInterpreter, aRefusalInsideAHelperNamesTheHelper) {
     Pair p(R"CJ(
