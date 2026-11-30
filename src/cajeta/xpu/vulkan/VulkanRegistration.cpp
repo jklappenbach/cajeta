@@ -10,6 +10,7 @@
 #include "SpirvKernelLowering.h"
 
 #include "../lowering/KernelLowering.h"
+#include "../lowering/LoweringTarget.h"
 #include "cajeta/method/Method.h"
 #include "cajeta/xpu/core/XpuAttributes.h"
 #include "cajeta/xpu/core/XpuKernelAttr.h"
@@ -69,6 +70,24 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
                 if (g.getAddressSpace() == 3)
                     n += m.getDataLayout().getTypeAllocSize(g.getValueType());
             return (unsigned) n;
+        }
+
+        /** The bytes of each lane-map type's staging array (float32, int32, float16) that only lane-map branches use, or none when there is no such array. */
+        std::optional<std::array<unsigned, 3>> laneMapBytes(const llvm::Module& m) {
+            static const char* const kNames[3] = {"cajeta_cmstage_float", "cajeta_cmstage_i32",
+                                                  "cajeta_cmstage_half"};
+            std::array<unsigned, 3> v{};
+            bool any = false;
+            for (int i = 0; i < 3; i++) {
+                const llvm::GlobalVariable* g = m.getGlobalVariable(kNames[i], true);
+                if (!g || g->getAddressSpace() != 3 ||
+                    g->hasAttribute(LoweringTarget::kStagingUnconditional))
+                    continue;
+                v[i] = (unsigned) m.getDataLayout().getTypeAllocSize(g->getValueType());
+                any = true;
+            }
+            if (!any) return std::nullopt;
+            return v;
         }
 
         // A virtual variant that cannot lower leaves the native kernel registered, so it is a note.
@@ -206,6 +225,7 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
                 else if (lastLayoutWave)
                     m.waveWidth = lastLayoutWave;
                 m.ldsStaticBytes = workgroupBytes(devMod);
+                m.ldsLaneMapBytes = laneMapBytes(devMod);
                 applyCost(m, method);
                 manifest = std::move(m);
             }

@@ -160,6 +160,11 @@ namespace xpu {
         putU(footprint, "spillBytes", m.spillBytes);
         putU(footprint, "spillStoreBytes", m.spillStoreBytes);
         putU(footprint, "ldsStaticBytes", m.ldsStaticBytes);
+        if (m.ldsLaneMapBytes) {
+            llvm::json::Array b;
+            for (unsigned v : *m.ldsLaneMapBytes) b.push_back((int64_t) v);
+            footprint["ldsLaneMapBytes"] = std::move(b);
+        }
         putS(footprint, "ldsDynamicParam", m.ldsDynamicParam);
         putU(footprint, "threadsPerGroup", m.threadsPerGroup);
         if (m.block) {
@@ -266,6 +271,11 @@ namespace xpu {
             m.spillBytes = getU(*fp, "spillBytes");
             m.spillStoreBytes = getU(*fp, "spillStoreBytes");
             m.ldsStaticBytes = getU(*fp, "ldsStaticBytes");
+            if (const llvm::json::Array* lb = fp->getArray("ldsLaneMapBytes"); lb && lb->size() == 3) {
+                std::array<unsigned, 3> v{};
+                for (size_t i = 0; i < 3; i++) v[i] = (unsigned) (*lb)[i].getAsInteger().value_or(0);
+                m.ldsLaneMapBytes = v;
+            }
             m.ldsDynamicParam = getS(*fp, "ldsDynamicParam");
             m.threadsPerGroup = getU(*fp, "threadsPerGroup");
             if (const llvm::json::Array* b = fp->getArray("block"); b && b->size() == 3) {

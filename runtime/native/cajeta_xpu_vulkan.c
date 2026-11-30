@@ -270,6 +270,8 @@ struct cajeta_vk {
     int rayQuery;                // 1 if AS/ray-query is usable on this device
     int atomicInt64;             // 1 if shaderBufferInt64Atomics is enabled
     uint32_t coopCfg;            // CAJ_VK_COOP_*: 16x16x16 subgroup matrix configs the driver lists
+    uint32_t laneMap;            // the lane-map probe's mask, SpecId 1000 of every pipeline
+    int laneMapDone;             // 1 once the probe ran (or the device has no cooperative matrix)
     int float64;                 // shaderFloat64
     int float16Arith;            // shaderFloat16
     int intDot4x8;               // a 4x8-bit packed signed dot product the device accelerates
@@ -414,6 +416,8 @@ static void caj_vk_buffer_sharing(VkBufferCreateInfo* bci) {
     bci->queueFamilyIndexCount = other ? 2 : 0;
     bci->pQueueFamilyIndices = other ? g_xpu_vk.sharedFamilies : NULL;
 }
+
+static void caj_vk_lane_map_ready(void);
 
 static int cajeta_xpu_vulkan_init_locked(void) {
     if (g_xpu_vk.loaded == 1) return 1;
@@ -1486,6 +1490,7 @@ static int cajeta_xpu_vulkan_init_locked(void) {
                                    (double) period, g_xpu_vk.hasCalibratedTs);
     }
     g_xpu_vk.loaded = 1;
+    g_xpu_vk.laneMapDone = (g_xpu_vk.caps & CAJ_VK_CAP_COOPMAT) ? 0 : 1;
     return 1;
 }
 
@@ -3681,9 +3686,9 @@ static struct caj_vk_pipe* caj_vk_pipe_get(
     {
         // Spec constants: SpecId 0/1/2 = block dims, 3 = dynamic shared length in
         // 4-byte elements, 4+i = user Spec slot i — all baked in at creation.
-        enum { CAJ_VK_FIRST_USER_SPEC_ID = 4 };
-        uint32_t specData[64];
-        VkSpecializationMapEntry specEntries[64];
+        enum { CAJ_VK_FIRST_USER_SPEC_ID = 4, CAJ_VK_LANE_MAP_SPEC_ID = 1000 };
+        uint32_t specData[66];
+        VkSpecializationMapEntry specEntries[66];
         specData[0] = bx; specData[1] = by; specData[2] = bz;
         specData[3] = sharedBytes / 4u;
         for (int i = 0; i < 4; ++i)
@@ -3696,10 +3701,14 @@ static struct caj_vk_pipe* caj_vk_pipe_get(
                 (uint32_t) (CAJ_VK_FIRST_USER_SPEC_ID + i),
                 (uint32_t) ((4 + i) * sizeof(uint32_t)), sizeof(uint32_t) };
         }
+        specData[4 + nUser] = g_xpu_vk.laneMap;
+        specEntries[4 + nUser] = (VkSpecializationMapEntry){
+            CAJ_VK_LANE_MAP_SPEC_ID, (uint32_t) ((4 + nUser) * sizeof(uint32_t)),
+            sizeof(uint32_t) };
         VkSpecializationInfo specInfo;
-        specInfo.mapEntryCount = (uint32_t) (4 + nUser);
+        specInfo.mapEntryCount = (uint32_t) (5 + nUser);
         specInfo.pMapEntries = specEntries;
-        specInfo.dataSize = (size_t) (4 + nUser) * sizeof(uint32_t);
+        specInfo.dataSize = (size_t) (5 + nUser) * sizeof(uint32_t);
         specInfo.pData = specData;
 
         VkComputePipelineCreateInfo cpci;
@@ -4616,6 +4625,7 @@ static int cajeta_xpu_vk_pipe_builds(const void* spirv, uint64_t len, const char
                                      const int32_t* userSpecValues) {
     if (!spirv || len < 4 || n <= 0 || n > 64) return 0;
     if (entry && strstr(entry, "$d2") && getenv("CAJETA_XPU_VK_REFUSE_D2")) return 0;
+    caj_vk_lane_map_ready();
     pthread_mutex_lock(&g_xpu_vk_submit_mu);
     struct caj_vk_pipe* P = caj_vk_pipe_get(spirv, len, entry, kinds, n, bx > 0 ? bx : 1,
                                             by > 0 ? by : 1, bz > 0 ? bz : 1, sharedBytes,
@@ -4633,6 +4643,7 @@ static int cajeta_xpu_vk_launch(const void* spirv, uint64_t len,
                                 int userSpecCount,
                                 const int32_t* userSpecValues) {
     if (!spirv || len < 4 || n <= 0 || n > 64) return 0;
+    caj_vk_lane_map_ready();
     // CAJETA_XPU_VK_SUBMIT=eager restores the v1 submit-and-wait per launch.
     static int eagerMode = -1;
     if (eagerMode < 0) {
@@ -4688,6 +4699,104 @@ static int cajeta_xpu_vk_launch(const void* spirv, uint64_t len,
     return ok;
 }
 
+
+// --- lane-map probe (gpu-kernel-parity spec 4.3, 4.4) ----------------------
+
+#include "cajeta_xpu_vk_lane_map_probe.h"
+
+/** 1 when the probe module for one accumulator type shows each lane's component e at row-major cell 32 * e + lane, reading and writing; 0 otherwise. */
+static int caj_vk_lane_map_holds(const uint32_t* spirv, uint64_t len, uint32_t elemBytes, int isF16, int isInt) {
+    const uint32_t cells = 256u, lanes = 32u, per = 8u;
+    int64_t in = cajeta_xpu_vk_alloc((uint64_t) cells * elemBytes);
+    int64_t out = cajeta_xpu_vk_alloc((uint64_t) (1u + lanes * per) * 4u);
+    int64_t st = cajeta_xpu_vk_alloc((uint64_t) cells * elemBytes);
+    int ok = 0;
+    if (in && out && st) {
+        uint8_t src[256 * 4];
+        for (uint32_t c = 0; c < cells; ++c) {
+            if (isF16) {
+                uint16_t h = 0;
+                if (c) { uint32_t e = 0; while ((c >> (e + 1u)) != 0u) ++e;
+                         h = (uint16_t) (((e + 15u) << 10) | ((c << (10u - e)) & 0x3FFu)); }
+                memcpy(src + 2u * c, &h, 2);
+            } else if (isInt) {
+                int32_t v = (int32_t) c; memcpy(src + 4u * c, &v, 4);
+            } else {
+                float v = (float) c; memcpy(src + 4u * c, &v, 4);
+            }
+        }
+        cajeta_xpu_vk_write(in, src, 0, (uint64_t) cells * elemBytes);
+        const int64_t b[3] = {in, out, st};
+        const uint8_t k[3] = {CAJ_VKB_BUFFER, CAJ_VKB_BUFFER, CAJ_VKB_BUFFER};
+        if (cajeta_xpu_vk_launch(spirv, len, "main", b, k, 3, 1, 1, 1, 32, 1, 1, 0, 0, NULL)) {
+            pthread_mutex_lock(&g_xpu_vk_submit_mu);
+            cajeta_xpu_vk_flush();
+            g_xpu_vk.vkQueueWaitIdle(g_xpu_vk.queue);
+            pthread_mutex_unlock(&g_xpu_vk_submit_mu);
+            uint32_t o[1 + 32 * 8];
+            uint8_t back[256 * 4];
+            cajeta_xpu_vk_read(out, o, sizeof(o));
+            cajeta_xpu_vk_read(st, back, (uint64_t) cells * elemBytes);
+            ok = o[0] == per;
+            for (uint32_t L = 0; ok && L < lanes; ++L)
+                for (uint32_t e = 0; ok && e < per; ++e) {
+                    if (o[1u + L * per + e] != lanes * e + L) ok = 0;
+                    uint32_t cell = 32u * e + L, want = L * per + e, got = 0;
+                    if (isF16) {
+                        uint16_t h; memcpy(&h, back + 2u * cell, 2);
+                        uint32_t ex = (h >> 10) & 31u, man = h & 0x3FFu;
+                        got = ex ? (uint32_t) (((uint64_t) (1024u + man) << ex) >> 25) : 0u;
+                    } else if (isInt) {
+                        int32_t v; memcpy(&v, back + 4u * cell, 4); got = (uint32_t) v;
+                    } else {
+                        float v; memcpy(&v, back + 4u * cell, 4); got = (uint32_t) v;
+                    }
+                    if (got != want) ok = 0;
+                }
+        }
+    }
+    if (in) cajeta_xpu_vk_free(in);
+    if (out) cajeta_xpu_vk_free(out);
+    if (st) cajeta_xpu_vk_free(st);
+    return ok;
+}
+
+/** At device open: which listed accumulator configs keep per-element access in registers (CAJETA_XPU_DENY=lane-map forces staging). */
+static void caj_vk_probe_lane_map(void) {
+    g_xpu_vk.laneMap = 0;
+    if (cajeta_xpu_denied("lane-map")) return;
+    if ((g_xpu_vk.coopCfg & 1u) &&
+            caj_vk_lane_map_holds(caj_vk_lane_map_probe_f32, sizeof(caj_vk_lane_map_probe_f32), 4, 0, 0))
+        g_xpu_vk.laneMap |= 1u;
+    if ((g_xpu_vk.coopCfg & 2u) &&
+            caj_vk_lane_map_holds(caj_vk_lane_map_probe_i32, sizeof(caj_vk_lane_map_probe_i32), 4, 0, 1))
+        g_xpu_vk.laneMap |= 2u;
+    if ((g_xpu_vk.coopCfg & 8u) &&
+            caj_vk_lane_map_holds(caj_vk_lane_map_probe_f16, sizeof(caj_vk_lane_map_probe_f16), 2, 1, 0))
+        g_xpu_vk.laneMap |= 4u;
+}
+
+static pthread_mutex_t g_vk_lane_map_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread int t_vk_in_lane_probe;
+
+/** Runs the probe once, before the first pipeline is built; its own launch and other threads' wait pass through. Caller holds no runtime lock. */
+static void caj_vk_lane_map_ready(void) {
+    if (__atomic_load_n(&g_xpu_vk.laneMapDone, __ATOMIC_ACQUIRE) || t_vk_in_lane_probe) return;
+    pthread_mutex_lock(&g_vk_lane_map_mu);
+    if (!__atomic_load_n(&g_xpu_vk.laneMapDone, __ATOMIC_ACQUIRE)) {
+        t_vk_in_lane_probe = 1;
+        caj_vk_probe_lane_map();
+        t_vk_in_lane_probe = 0;
+        __atomic_store_n(&g_xpu_vk.laneMapDone, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_vk_lane_map_mu);
+}
+
+int32_t __cajeta_xpu_vk_lane_map(void) {
+    if (g_xpu_vk.loaded != 1) return 0;
+    caj_vk_lane_map_ready();
+    return (int32_t) g_xpu_vk.laneMap;
+}
 
 // --- device geometry ------------------------------------------------------
 //
@@ -4923,6 +5032,7 @@ int32_t __cajeta_xpu_vk_init_status(void) {
 }
 
 #else  // no Vulkan SDK header at runtime-build time — Vulkan unavailable.
+int32_t __cajeta_xpu_vk_lane_map(void) { return 0; }
 static int cajeta_xpu_vulkan_init_locked(void) { return 0; }
 static int cajeta_xpu_vk_fill_raw_device(CajetaXpuRawDevice* out) {
     (void) out; return 0;

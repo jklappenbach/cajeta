@@ -574,6 +574,8 @@ private:
     unsigned blockLimit_ = 1024;
     unsigned tileShareW_ = 0;
     unsigned stagingSubgroups_ = 0;
+    // True while a staged access is the fallback arm of a lane-map branch.
+    bool stagingBehindLaneMap_ = false;
     std::optional<std::array<unsigned, 3>> pinnedBlock_;
 
     llvm::Value* groupDim(unsigned dim) {
@@ -7753,6 +7755,7 @@ private:
             if (at->getNumElements() < slots * cells)
                 unsupported("CooperativeMatrix element staging: a " + std::to_string(cells) +
                             "-cell tile needs more staging than the module's first one sized");
+            if (!stagingBehindLaneMap_) gv->addAttribute(LoweringTarget::kStagingUnconditional);
             return gv;
         }
         auto* arrTy = llvm::ArrayType::get(elemTy, slots * cells);
@@ -7761,6 +7764,7 @@ private:
             llvm::UndefValue::get(arrTy), gname, nullptr,
             llvm::GlobalValue::NotThreadLocal, kSharedAS);
         gv->setAlignment(llvm::MaybeAlign(16));
+        if (!stagingBehindLaneMap_) gv->addAttribute(LoweringTarget::kStagingUnconditional);
         return gv;
     }
 
@@ -7790,6 +7794,40 @@ private:
     // This lane's cells of native tile `s` (element e is cell e * W + lane), as a vector.
     llvm::Value* stagedLanes(const CoopMatrixSlot& s) {
         const unsigned cells = s.rows * s.cols;
+        const unsigned w = target.stagedElementWaveWidth();
+        if (llvm::Value* holds = target.coopMatrixLaneMapHolds(builder, mod, s.elemType, s.rows,
+                                                              s.cols, s.use)) {
+            llvm::BasicBlock* regBB = llvm::BasicBlock::Create(ctx, "cm.lanes.reg", fn);
+            llvm::BasicBlock* stgBB = llvm::BasicBlock::Create(ctx, "cm.lanes.stage", fn);
+            llvm::BasicBlock* joinBB = llvm::BasicBlock::Create(ctx, "cm.lanes.join", fn);
+            builder.CreateCondBr(holds, regBB, stgBB);
+            builder.SetInsertPoint(regBB);
+            llvm::Value* m = builder.CreateLoad(s.matrixType, s.alloca, "cm.lanes.val");
+            llvm::Value* reg = llvm::PoisonValue::get(
+                llvm::FixedVectorType::get(s.elemType, cells / w));
+            for (unsigned e = 0; e < cells / w; ++e)
+                reg = builder.CreateInsertElement(
+                    reg, target.coopMatrixLaneGet(builder, mod, m, e, s.elemType), e);
+            llvm::BasicBlock* regEnd = builder.GetInsertBlock();
+            builder.CreateBr(joinBB);
+            builder.SetInsertPoint(stgBB);
+            stagingBehindLaneMap_ = true;
+            llvm::Value* stg = stagedLanesThroughMemory(s);
+            stagingBehindLaneMap_ = false;
+            llvm::BasicBlock* stgEnd = builder.GetInsertBlock();
+            builder.CreateBr(joinBB);
+            builder.SetInsertPoint(joinBB);
+            llvm::PHINode* phi = builder.CreatePHI(reg->getType(), 2, "cm.lanes");
+            phi->addIncoming(reg, regEnd);
+            phi->addIncoming(stg, stgEnd);
+            return phi;
+        }
+        return stagedLanesThroughMemory(s);
+    }
+
+    // stagedLanes through this subgroup's staging tile in workgroup memory (spec 4.2).
+    llvm::Value* stagedLanesThroughMemory(const CoopMatrixSlot& s) {
+        const unsigned cells = s.rows * s.cols;
         StagedTile t = stagedTile(s.elemType, cells, cells);
         llvm::Value* v = builder.CreateLoad(s.matrixType, s.alloca, "cm.stage.val");
         target.coopMatrixStore(builder, mod, t.tile, v, builder.getInt32(0),
@@ -7807,6 +7845,34 @@ private:
 
     // Writes this lane's cells `vec` of native tile `s` and reloads the tile from them.
     void stagedStoreLanes(const CoopMatrixSlot& s, llvm::Value* vec) {
+        const unsigned cells = s.rows * s.cols;
+        const unsigned w = target.stagedElementWaveWidth();
+        if (llvm::Value* holds = target.coopMatrixLaneMapHolds(builder, mod, s.elemType, s.rows,
+                                                              s.cols, s.use)) {
+            llvm::BasicBlock* regBB = llvm::BasicBlock::Create(ctx, "cm.setlanes.reg", fn);
+            llvm::BasicBlock* stgBB = llvm::BasicBlock::Create(ctx, "cm.setlanes.stage", fn);
+            llvm::BasicBlock* joinBB = llvm::BasicBlock::Create(ctx, "cm.setlanes.join", fn);
+            builder.CreateCondBr(holds, regBB, stgBB);
+            builder.SetInsertPoint(regBB);
+            llvm::Value* m = builder.CreateLoad(s.matrixType, s.alloca, "cm.setlanes.val");
+            for (unsigned e = 0; e < cells / w; ++e)
+                m = target.coopMatrixLaneSet(builder, mod, m,
+                                             builder.CreateExtractElement(vec, e), e);
+            builder.CreateStore(m, s.alloca);
+            builder.CreateBr(joinBB);
+            builder.SetInsertPoint(stgBB);
+            stagingBehindLaneMap_ = true;
+            stagedStoreLanesThroughMemory(s, vec);
+            stagingBehindLaneMap_ = false;
+            builder.CreateBr(joinBB);
+            builder.SetInsertPoint(joinBB);
+            return;
+        }
+        stagedStoreLanesThroughMemory(s, vec);
+    }
+
+    // stagedStoreLanes through this subgroup's staging tile in workgroup memory (spec 4.2).
+    void stagedStoreLanesThroughMemory(const CoopMatrixSlot& s, llvm::Value* vec) {
         const unsigned cells = s.rows * s.cols;
         StagedTile t = stagedTile(s.elemType, cells, cells);
         for (unsigned e = 0; e < t.n; ++e) {
@@ -7920,6 +7986,57 @@ private:
             if (args.size() != 2) unsupported("CooperativeMatrix.set expects (i, value)");
             nv = coerceTo(lowerExpr(args[1].expression), slot.elemType, slot.elemSigned);
         }
+        if (name != "get" && name != "set") unsupported("CooperativeMatrix." + name + "()");
+        if (name == "get" && args.size() != 1) unsupported("CooperativeMatrix.get expects (i)");
+        if (llvm::Value* holds = target.coopMatrixLaneMapHolds(builder, mod, slot.elemType,
+                                                              slot.rows, slot.cols, slot.use)) {
+            llvm::BasicBlock* regBB = llvm::BasicBlock::Create(ctx, "cm.elem.reg", fn);
+            llvm::BasicBlock* stgBB = llvm::BasicBlock::Create(ctx, "cm.elem.stage", fn);
+            llvm::BasicBlock* joinBB = llvm::BasicBlock::Create(ctx, "cm.elem.join", fn);
+            builder.CreateCondBr(holds, regBB, stgBB);
+            builder.SetInsertPoint(regBB);
+            llvm::Value* m = builder.CreateLoad(slot.matrixType, slot.alloca, recv + ".lanes");
+            llvm::Value* regGet = nullptr;
+            if (name == "get") {
+                llvm::Value* lanes = llvm::PoisonValue::get(
+                    llvm::FixedVectorType::get(slot.elemType, cells / W));
+                for (unsigned k = 0; k < cells / W; ++k)
+                    lanes = builder.CreateInsertElement(
+                        lanes, target.coopMatrixLaneGet(builder, mod, m, k, slot.elemType), k);
+                regGet = builder.CreateExtractElement(lanes, e, "cm.get");
+            } else {
+                for (unsigned k = 0; k < cells / W; ++k) {
+                    llvm::Value* old = target.coopMatrixLaneGet(builder, mod, m, k, slot.elemType);
+                    llvm::Value* pick = builder.CreateSelect(
+                        builder.CreateICmpEQ(e, builder.getInt32(k)), nv, old);
+                    m = target.coopMatrixLaneSet(builder, mod, m, pick, k);
+                }
+                builder.CreateStore(m, slot.alloca);
+            }
+            llvm::BasicBlock* regEnd = builder.GetInsertBlock();
+            builder.CreateBr(joinBB);
+            builder.SetInsertPoint(stgBB);
+            stagingBehindLaneMap_ = true;
+            llvm::Value* stg = lowerStagedElementThroughMemory(name, slot, recv, cell, nv);
+            stagingBehindLaneMap_ = false;
+            llvm::BasicBlock* stgEnd = builder.GetInsertBlock();
+            builder.CreateBr(joinBB);
+            builder.SetInsertPoint(joinBB);
+            if (name != "get") return llvm::ConstantInt::get(i32, 0);
+            llvm::PHINode* phi = builder.CreatePHI(slot.elemType, 2, "cm.get");
+            phi->addIncoming(regGet, regEnd);
+            phi->addIncoming(stg, stgEnd);
+            return phi;
+        }
+        return lowerStagedElementThroughMemory(name, slot, recv, cell, nv);
+    }
+
+    // get or set of the element at `cell` through this subgroup's staging tile (spec 4.2).
+    llvm::Value* lowerStagedElementThroughMemory(const std::string& name, const CoopMatrixSlot& slot,
+                                                 const std::string& recv, llvm::Value* cell,
+                                                 llvm::Value* nv) {
+        llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+        const unsigned cells = slot.rows * slot.cols;
         llvm::GlobalVariable* gv = stagingTiles(slot.elemType, cells);
         llvm::Type* arrTy = gv->getValueType();
         llvm::Value* sub = builder.CreateZExtOrTrunc(target.subgroupIndex(builder, mod), i32);
@@ -7935,12 +8052,10 @@ private:
                                slot.use);
         target.subgroupBarrier(builder, mod);
         if (name == "get") {
-            if (args.size() != 1) unsupported("CooperativeMatrix.get expects (i)");
             llvm::Value* r = builder.CreateLoad(slot.elemType, cellPtr, "cm.get");
             target.subgroupBarrier(builder, mod);
             return r;
         }
-        if (name != "set") unsupported("CooperativeMatrix." + name + "()");
         builder.CreateStore(nv, cellPtr);
         target.subgroupBarrier(builder, mod);
         llvm::Value* back = target.coopMatrixLoad(builder, mod, tilePtr, rowMajor, stride,

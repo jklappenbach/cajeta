@@ -72,6 +72,11 @@ namespace xpu {
         // User spec-constant slots map to SpecId kFirstUserSpecId + slot; SpecId
         // 0-3 are the runtime's reserved bank (workgroup dims, dynamic-shared).
         static constexpr unsigned kFirstUserSpecId = 4;
+        /** The SpecId of the device-open lane-map probe's mask (one bit per covered fragment), outside the user range. */
+        static constexpr unsigned kLaneMapSpecId = 1000;
+        static constexpr uint32_t kLaneMapF32 = 1, kLaneMapI32 = 2, kLaneMapF16 = 4;
+        /** The attribute on a staging array some access uses outside a lane-map branch, so the probe's answer cannot drop it. */
+        static constexpr const char* kStagingUnconditional = "cajeta.staging-unconditional";
         static constexpr unsigned kMaxUserSpecConstants = 16;
 
         // Address space for entry-block allocas (the mutable scalar-slot model).
@@ -796,6 +801,25 @@ namespace xpu {
         // staging through workgroup memory, at stagedElementWaveWidth() lanes a subgroup.
         virtual bool coopMatrixStagedElements() const { return false; }
         virtual unsigned stagedElementWaveWidth() const { return 32; }
+
+        /** An i1 that is true where the driver's own fragment of this shape, type and use is the staged view (gpu-kernel-parity spec 4.3), or null where only staging serves. */
+        virtual llvm::Value* coopMatrixLaneMapHolds(llvm::IRBuilderBase& /*b*/, llvm::Module& /*m*/,
+                                                    llvm::Type* /*elemTy*/, uint32_t /*rows*/,
+                                                    uint32_t /*cols*/, uint32_t /*use*/) {
+            return nullptr;
+        }
+        /** Component `e` of this lane's native fragment, valid only where coopMatrixLaneMapHolds is true. */
+        virtual llvm::Value* coopMatrixLaneGet(llvm::IRBuilderBase& /*b*/, llvm::Module& /*m*/,
+                                               llvm::Value* /*mat*/, unsigned /*e*/,
+                                               llvm::Type* /*elemTy*/) {
+            return nullptr;
+        }
+        /** The fragment `mat` with component `e` replaced by `v`, as coopMatrixLaneGet reads it. */
+        virtual llvm::Value* coopMatrixLaneSet(llvm::IRBuilderBase& /*b*/, llvm::Module& /*m*/,
+                                               llvm::Value* /*mat*/, llvm::Value* /*v*/,
+                                               unsigned /*e*/) {
+            return nullptr;
+        }
 
         // The calling invocation's subgroup index within its workgroup, i32.
         virtual llvm::Value* subgroupIndex(llvm::IRBuilderBase& b, llvm::Module& m);

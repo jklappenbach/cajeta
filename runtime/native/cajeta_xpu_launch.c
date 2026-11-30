@@ -1536,6 +1536,7 @@ struct cajeta_xpu_manifest {
     const char* json;
     uint64_t len;
     uint64_t lds;   // footprint.ldsStaticBytes, read at registration; 0 when absent
+    uint64_t laneLds[3];   // footprint.ldsLaneMapBytes: the staging a probed lane map drops
 };
 // Two per module slot: a multi-arch bundle registers one manifest per arch.
 #define CAJETA_XPU_MAX_MANIFESTS (2 * CAJETA_XPU_MAX_MODULES)
@@ -1559,6 +1560,25 @@ static uint64_t caj_xpu_json_lds(const char* json, uint64_t len) {
         return v;
     }
     return 0;
+}
+
+/** footprint.ldsLaneMapBytes's three counts into `out`, zeros when the manifest records none. */
+static void caj_xpu_json_lane_lds(const char* json, uint64_t len, uint64_t out[3]) {
+    static const char key[] = "\"ldsLaneMapBytes\":";
+    const size_t kl = sizeof(key) - 1;
+    out[0] = out[1] = out[2] = 0;
+    for (uint64_t j = 0; j + kl < len; j++) {
+        if (memcmp(json + j, key, kl) != 0) continue;
+        uint64_t k = j + kl;
+        while (k < len && json[k] != '[') k++;
+        for (int i = 0; i < 3 && k < len; i++) {
+            while (k < len && (json[k] < '0' || json[k] > '9')) { if (json[k] == ']') return; k++; }
+            uint64_t v = 0;
+            for (; k < len && json[k] >= '0' && json[k] <= '9'; k++) v = v * 10 + (uint64_t) (json[k] - '0');
+            out[i] = v;
+        }
+        return;
+    }
 }
 
 // Record one kernel's manifest JSON under (name, backend, arch), overwriting a repeat.
@@ -1596,6 +1616,7 @@ void __cajeta_xpu_register_kernel_manifest(const char* kernelName,
         e->json = (const char*) json;
         e->len = len;
         e->lds = caj_xpu_json_lds(e->json, len);
+        caj_xpu_json_lane_lds(e->json, len, e->laneLds);
     }
     __atomic_add_fetch(&g_xpu_manifest_gen, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_xpu_cuda_lock);
@@ -1682,6 +1703,7 @@ struct caj_xpu_lds_slot {
     uint32_t gen;       // g_xpu_manifest_gen when filled
     int filled;
     uint64_t lds;
+    uint64_t laneLds[3];
 };
 static struct caj_xpu_lds_slot g_xpu_lds_slots[CAJ_XPU_LDS_SLOTS];
 
@@ -1690,6 +1712,8 @@ static struct caj_xpu_lds_slot g_xpu_lds_slots[CAJ_XPU_LDS_SLOTS];
 static uint64_t caj_xpu_manifest_lds(const char* name, int backend) {
     size_t n = strcspn(name, "$");
     if (n >= sizeof(g_xpu_manifests[0].name)) return 0;
+    const uint32_t laneMap = backend == CAJ_XPU_VULKAN ? (uint32_t) __cajeta_xpu_vk_lane_map() : 0u;
+    uint64_t lane[3] = {0, 0, 0};
     uint64_t h = 1469598103934665603ULL ^ (uint64_t) (uint32_t) backend;
     for (size_t i = 0; i < n; i++) h = (h ^ (unsigned char) name[i]) * 1099511628211ULL;
     struct caj_xpu_lds_slot* slot = &g_xpu_lds_slots[h % CAJ_XPU_LDS_SLOTS];
@@ -1697,20 +1721,25 @@ static uint64_t caj_xpu_manifest_lds(const char* name, int backend) {
     pthread_mutex_lock(&g_xpu_cuda_lock);
     if (slot->filled && slot->hash == h && slot->gen == g_xpu_manifest_gen) {
         v = slot->lds;
+        memcpy(lane, slot->laneLds, sizeof(lane));
     } else {
         for (int i = 0; i < g_xpu_manifest_count; i++) {
             const struct cajeta_xpu_manifest* e = &g_xpu_manifests[i];
             if (e->backend != backend || !e->json || strncmp(e->name, name, n) != 0 || e->name[n])
                 continue;
             v = e->lds;
+            memcpy(lane, e->laneLds, sizeof(lane));
             break;
         }
         slot->hash = h;
         slot->gen = g_xpu_manifest_gen;
         slot->filled = 1;
         slot->lds = v;
+        memcpy(slot->laneLds, lane, sizeof(lane));
     }
     pthread_mutex_unlock(&g_xpu_cuda_lock);
+    for (int i = 0; i < 3; i++)
+        if ((laneMap & (1u << i)) && lane[i] <= v) v -= lane[i];
     return v;
 }
 

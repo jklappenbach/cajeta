@@ -1,0 +1,20 @@
+#version 450
+// The Vulkan lane-map probe (gpu-kernel-parity spec 4.3): whether this lane's components of a
+// 16x16 accumulator are the staged view, component e at row-major cell 32 * e + lane.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer In { ELEM v[]; } inb;
+layout(set = 0, binding = 1) buffer Out { uint o[]; } outb;
+layout(set = 0, binding = 2) buffer St { ELEM s[]; } stb;
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m;
+    coopMatLoad(m, inb.v, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    uint n = uint(m.length());
+    if (lane == 0u) outb.o[0] = n;
+    for (uint e = 0u; e < n && e < 8u; ++e) outb.o[1u + lane * 8u + e] = uint(m[e]);
+    for (uint e = 0u; e < n; ++e) m[e] = ELEM(lane * 8u + e);
+    coopMatStore(m, stb.s, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+}

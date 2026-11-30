@@ -73,6 +73,7 @@ namespace xpu {
         // not zero, and nothing may read it as a claim.
         std::optional<unsigned> spillStoreBytes;
         std::optional<unsigned> ldsStaticBytes;  // static group segment bytes
+        std::optional<std::array<unsigned, 3>> ldsLaneMapBytes;  // of ldsStaticBytes, the staging a probed lane map drops (float32, int32, float16)
         std::optional<std::string> ldsDynamicParam;   // the sizing parameter
         // A pinned block records its residency, an argument block feasibleBlocks.
         std::optional<unsigned> threadsPerGroup;
@@ -97,7 +98,7 @@ namespace xpu {
 
         bool hasFootprint() const {
             return waveWidth || vectorWidth || vgpr || sgpr || spillBytes || spillStoreBytes
-                || ldsStaticBytes
+                || ldsStaticBytes || ldsLaneMapBytes
                 || ldsDynamicParam || threadsPerGroup || residentGroupsPerCu
                 || !feasibleBlocks.empty() || occupancyLimiter;
         }

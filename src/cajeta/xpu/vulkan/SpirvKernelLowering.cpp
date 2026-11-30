@@ -726,6 +726,62 @@ public:
 
 #if CAJETA_HAS_SPV_COOP_MATRIX
     bool coopMatrixStagedElements() const override { return true; }
+
+    /** The lane-map bit of a 16x16 accumulator of `elemTy` in the probed mask, 0 for a shape the probe does not cover. */
+    static uint32_t laneMapBit(llvm::Type* elemTy, uint32_t rows, uint32_t cols, uint32_t use) {
+        if (rows != 16 || cols != 16 || use != 2) return 0;
+        if (elemTy->isFloatTy()) return kLaneMapF32;
+        if (elemTy->isIntegerTy(32)) return kLaneMapI32;
+        if (elemTy->isHalfTy()) return kLaneMapF16;
+        return 0;
+    }
+
+    llvm::Value* coopMatrixLaneMapHolds(llvm::IRBuilderBase& b, llvm::Module& m, llvm::Type* elemTy,
+                                        uint32_t rows, uint32_t cols, uint32_t use) override {
+        uint32_t bit = laneMapBit(elemTy, rows, cols, use);
+        if (bit == 0) return nullptr;
+        constexpr unsigned kPrivateAS = 10;
+        llvm::Type* i32 = b.getInt32Ty();
+        const std::string gname = "cajeta_spec_" + std::to_string(kLaneMapSpecId);
+        llvm::GlobalVariable* gv = m.getGlobalVariable(gname, true);
+        if (!gv) {
+            gv = new llvm::GlobalVariable(m, i32, false, llvm::GlobalValue::InternalLinkage,
+                                          llvm::ConstantInt::get(i32, 0), gname, nullptr,
+                                          llvm::GlobalValue::NotThreadLocal, kPrivateAS);
+            gv->setAlignment(llvm::MaybeAlign(4));
+        }
+        llvm::LoadInst* ld = b.CreateLoad(i32, gv, "lanemap");
+        ld->setVolatile(true);
+        return b.CreateICmpNE(b.CreateAnd(ld, b.getInt32(bit)), b.getInt32(0), "lanemap.holds");
+    }
+
+    /** Marks a lane extract or insert as a pure value op, so the optimizer folds and drops it like a vector one. */
+    static void pureLaneCall(llvm::CallInst* c) {
+        c->setDoesNotAccessMemory();
+        c->setDoesNotThrow();
+        c->addFnAttr(llvm::Attribute::WillReturn);
+        c->addFnAttr(llvm::Attribute::NoSync);
+    }
+
+    llvm::Value* coopMatrixLaneGet(llvm::IRBuilderBase& b, llvm::Module& m, llvm::Value* mat,
+                                   unsigned e, llvm::Type* elemTy) override {
+        llvm::Function* f = llvm::Intrinsic::getOrInsertDeclaration(
+            &m, llvm::Intrinsic::spv_extractelt, {elemTy, mat->getType(), b.getInt32Ty()});
+        llvm::CallInst* c = b.CreateCall(f, {mat, b.getInt32(e)}, "cm.lane.get");
+        pureLaneCall(c);
+        return c;
+    }
+
+    llvm::Value* coopMatrixLaneSet(llvm::IRBuilderBase& b, llvm::Module& m, llvm::Value* mat,
+                                   llvm::Value* v, unsigned e) override {
+        llvm::Function* f = llvm::Intrinsic::getOrInsertDeclaration(
+            &m, llvm::Intrinsic::spv_insertelt,
+            {mat->getType(), mat->getType(), v->getType(), b.getInt32Ty()});
+        llvm::CallInst* c = b.CreateCall(f, {mat, v, b.getInt32(e)}, "cm.lane.set");
+        pureLaneCall(c);
+        return c;
+    }
+
     bool coopMatrixEpilogueSupported() const override { return true; }
     bool coopMatrixFromWordsSupported() const override { return true; }
     bool coopMatrixFromWordsIsLaneFragment() const override { return false; }

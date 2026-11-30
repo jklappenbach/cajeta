@@ -182,6 +182,22 @@ public final class Device {
     }
 
     /**
+     * The Vulkan lane-map probe's answer: one bit per 16x16 accumulator type (1 float32, 2 int32,
+     * 4 float16) whose per-element access reads registers here; a clear bit stages through
+     * workgroup memory. 0 off Vulkan.
+     *
+     * @EntryPoint
+     */
+    public static int32 vulkanLaneMap() {
+        return Device.nativeVulkanLaneMap();
+    }
+
+    /** The Vulkan driver's VkDriverId (3 is Mesa's RADV), or 0 off Vulkan. @EntryPoint */
+    public static int32 vulkanDriverId() {
+        return Device.nativeVulkanDriverId();
+    }
+
+    /**
      * The active device's total visible memory, in bytes — the number a
      * residency or working-set budget derives from. Per backend: CUDA
      * reports the device's total memory; HIP reports `hipMemGetInfo`'s
@@ -258,6 +274,12 @@ public final class Device {
 
     @Native("__cajeta_xpu_vk_last_virtual_subgroup")
     private static int32 nativeLastVirtualSubgroup();
+
+    @Native("__cajeta_xpu_vk_lane_map")
+    private static int32 nativeVulkanLaneMap();
+
+    @Native("__cajeta_xpu_vk_driver_id")
+    private static int32 nativeVulkanDriverId();
 
     // Sets the forced backend id; returns 0 when selection already ran.
     @Native("__cajeta_xpu_force_backend")
