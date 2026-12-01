@@ -90,6 +90,17 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
             return v;
         }
 
+        /** The most workgroup memory any targeted Vulkan device offers (RADV 64 KB, NVIDIA 48 KB); a kernel needing more is refused at build. */
+        constexpr unsigned kVulkanSharedCeiling = 65536;
+
+        /** The workgroup bytes the device module needs on its best path: all of it less the staging only lane-map branches use. */
+        unsigned bestPathWorkgroupBytes(const llvm::Module& m) {
+            unsigned n = workgroupBytes(m);
+            if (auto lane = laneMapBytes(m))
+                for (unsigned b : *lane) n -= std::min(n, b);
+            return n;
+        }
+
         // A virtual variant that cannot lower leaves the native kernel registered, so it is a note.
         void noteVirtualSkipped(const std::string& name, const std::string& why) {
             fprintf(stderr, "cajeta: note: [xpu-virtual-skipped] %s: %s\n", name.c_str(), why.c_str());
@@ -178,6 +189,14 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
                     }
             }
 
+            if (unsigned need = bestPathWorkgroupBytes(devMod); need > kVulkanSharedCeiling) {
+                const std::string why = "it needs " + std::to_string(need)
+                    + " bytes of shared memory a workgroup and no targeted Vulkan device offers more than "
+                    + std::to_string(kVulkanSharedCeiling);
+                if (virtualSubgroup || portableTiles || mixedDot) noteVirtualSkipped(regName, why);
+                else reportUnloweredKernel(*method, regName, "vulkan", why);
+                return false;
+            }
             std::string codegenFailure;
             std::vector<uint8_t> spirv = emitSpirv(devMod, *tm, &codegenFailure);
             if (spirv.empty()) {

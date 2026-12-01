@@ -1,5 +1,6 @@
 // A kernel whose shared memory exceeds the device's limit reads as unavailable and its
-// launch is refused by name before the driver sees it (xpu-kernel-adaptor 1.8.6).
+// launch is refused by name before the driver sees it (xpu-kernel-adaptor 1.8.6). On vulkan one
+// over the 64 KB build ceiling has no device code at all (gpu-kernel-parity 16.1.1).
 
 #include <gtest/gtest.h>
 
@@ -15,7 +16,6 @@ namespace {
 
 const char* kSource =
     "package test;\n"
-    "import cajeta.lang.Optional;\n"
     "import cajeta.xpu.Barrier;\n"
     "import cajeta.xpu.Device;\n"
     "import cajeta.xpu.KernelBuffer;\n"
@@ -42,7 +42,7 @@ const char* kSource =
     "        Barrier.workgroup();\n"
     "        if (i < n) { out[i] = buf[63 - i] + 1.0f; }\n"
     "    }\n"
-    "    /** 0 when the 96 KB kernel's manifest records it (else +1000), it reads as\n"
+    "    /** 0 when the 96 KB kernel has no manifest (else +1000), it reads as\n"
     "     *  unavailable (+1), its launch throws (+4) and counts one failure (+8), and\n"
     "     *  the 1 KB kernel is available (+2) and writes right (+16); -1 when the\n"
     "     *  device allows 96 KB a block or does not say. */\n"
@@ -52,11 +52,7 @@ const char* kSource =
     "        if (limit <= 0 || limit >= 98304) { return -1; }\n"
     "        int64 r = 0;\n"
     "        KernelManifest m = big.manifest();\n"
-    "        if (m == null) { r = r + 1000; }\n"
-    "        else {\n"
-    "            Optional<int32> lds = m.ldsStaticBytes();\n"
-    "            if (!lds.isPresent() || lds.get() < 98304) { r = r + 1000; }\n"
-    "        }\n"
+    "        if (m != null) { r = r + 1000; }\n"
     "        if (Device.kernelAvailable(\"big\")) { r = r + 1; }\n"
     "        if (!Device.kernelAvailable(\"small\")) { r = r + 2; }\n"
     "        uint32 n = 64;\n"
@@ -89,7 +85,7 @@ const char* kSource =
 
 } // namespace
 
-TEST(XpuSharedMemoryLimit, aVulkanKernelOverTheSharedLimitIsUnavailableAndRefused) {
+TEST(XpuSharedMemoryLimit, aVulkanKernelOverTheSharedCeilingHasNoDeviceCodeAndIsRefused) {
     CAJETA_SKIP_IF_NO_VULKAN();
     CajetaJit::Options o;
     o.xpuBackends = {cajeta::xpu::Backend::Spirv};
@@ -99,6 +95,6 @@ TEST(XpuSharedMemoryLimit, aVulkanKernelOverTheSharedLimitIsUnavailableAndRefuse
     ASSERT_NE(probe, nullptr);
     const int64_t r = probe();
     if (r == -1) GTEST_SKIP() << "the device allows 96 KB of shared memory a block or does not say";
-    EXPECT_EQ(r, 0) << "+1000 manifest, +1 available, +2 small unavailable, +4 no throw, "
+    EXPECT_EQ(r, 0) << "+1000 a manifest, +1 available, +2 small unavailable, +4 no throw, "
                        "+8 failure count, +16 small wrong";
 }

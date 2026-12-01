@@ -391,6 +391,47 @@ TEST(XpuKernelGate, anUnheldKernelOverTheSharedMemoryLimitFailsTheBuild) {
     EXPECT_NE(b.log.find("cajeta: error: [xpu-kernel-skipped] big: no amdgpu device code"), std::string::npos) << b.log;
 }
 
+namespace {
+
+std::string ldsProgramOf(unsigned bytes, const std::string& ann) {
+    std::string p = ldsProgram(ann);
+    const std::string n = std::to_string(bytes), last = std::to_string(bytes - 1);
+    p.replace(p.find("70000"), 5, n);
+    p.replace(p.find("69999"), 5, last);
+    return p;
+}
+
+const char* VK_HELD = "    @Unlowered(backend = \"vulkan\", tracked = \"gpu-kernel-parity 16.2.1\")\n";
+
+}  // namespace
+
+// gpu-kernel-parity 16.1.1: on vulkan a kernel whose shared memory exceeds 64 KB, the most any
+// targeted Vulkan device offers, is refused at build by name; a hold keeps it a note.
+TEST(XpuKernelGate, aVulkanKernelOverTheSharedMemoryCeilingKeepsItsHold) {
+    if (!haveCompiler()) GTEST_SKIP() << "compiler binary not built";
+    Built b = build(ldsProgram(VK_HELD), "vulkan");
+    EXPECT_EQ(b.rc, 0) << b.log;
+    EXPECT_EQ(b.log.find("STALE"), std::string::npos) << b.log;
+    EXPECT_NE(b.log.find("cajeta: note: [xpu-kernel-skipped] big: no vulkan device code"), std::string::npos) << b.log;
+    EXPECT_NE(b.log.find("70000 bytes of shared memory"), std::string::npos) << b.log;
+    EXPECT_NE(b.log.find("65536"), std::string::npos) << b.log;
+    EXPECT_EQ(b.log.find("[xpu-kernel-skipped] good"), std::string::npos) << b.log;
+}
+
+TEST(XpuKernelGate, anUnheldVulkanKernelOverTheSharedMemoryCeilingFailsTheBuild) {
+    if (!haveCompiler()) GTEST_SKIP() << "compiler binary not built";
+    Built b = build(ldsProgram(""), "vulkan");
+    EXPECT_NE(b.rc, 0) << b.log;
+    EXPECT_NE(b.log.find("cajeta: error: [xpu-kernel-skipped] big: no vulkan device code"), std::string::npos) << b.log;
+}
+
+TEST(XpuKernelGate, aVulkanKernelUnderTheSharedMemoryCeilingBuilds) {
+    if (!haveCompiler()) GTEST_SKIP() << "compiler binary not built";
+    Built b = build(ldsProgramOf(60000, ""), "vulkan");
+    EXPECT_EQ(b.rc, 0) << b.log;
+    EXPECT_EQ(b.log.find("[xpu-kernel-skipped]"), std::string::npos) << b.log;
+}
+
 // diagnostic-location 4.2.1: under --diag-format=json the refusal is a diagnostic at the kernel's
 // declaration whose artifact names the kernel and its backend, with no stray text line.
 TEST(XpuKernelGate, theRefusalIsAKernelArtifactAtItsDeclarationUnderJson) {
