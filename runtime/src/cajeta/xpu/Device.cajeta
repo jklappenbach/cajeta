@@ -419,6 +419,14 @@ public final class Device {
         return Device.nativeLaunchCount(b, (int64) b.count());
     }
 
+    /** Launches of `kernel` in this process that ran on the rung `rung` ("$pt", "$v8", "$d2", ...) instead of its own
+     *  module; zero when it never took that rung. Monotonic. */
+    public static int64 rungLaunches(String kernel, String rung) {
+        int8[] k #= kernel.toBytes();
+        int8[] r #= rung.toBytes();
+        return Device.nativeRungLaunches(k, (int64) k.count(), r, (int64) r.count());
+    }
+
     /**
      * The kernel a compiler variant stands for (`gemm` for `gemm$pt` or `gemm$v8$pt`), or an
      * empty string when `name` is not a variant. Pure: no device touch.
@@ -443,6 +451,9 @@ public final class Device {
 
     @Native("__cajeta_xpu_kernel_launch_count")
     private static int64 nativeLaunchCount(int8[] name, int64 len);
+
+    @Native("__cajeta_xpu_rung_launch_count")
+    private static int64 nativeRungLaunches(int8[] name, int64 len, int8[] rung, int64 rlen);
 
     /**
      * Process-wide count of kernel dispatches that FAILED to run —

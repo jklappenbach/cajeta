@@ -899,10 +899,14 @@ static int caj_vk_has_fault_binding(const void* spirv, uint64_t len, uint32_t bi
     return caj_vk_declares_binding(spirv, len, binding);
 }
 
+void cajeta_xpu_rung_note(const char* name, const char* rung);
+int64_t __cajeta_xpu_launch_failures(void);
+
 // The runtime's own fault-record buffer for Vulkan, made once, host-mapped.
 static int64_t g_vk_align_fault;
 
-// True the first time `kernel` is named by a rung note in this process.
+// True the first time `kernel` is named by a rung note in this process; past 64 kernels, false (their rung-row
+// lines at exit name them).
 static int cajeta_xpu_first_rung_note(const char* kernel) {
     static char seen[64][128];
     static int nseen = 0;
@@ -915,6 +919,8 @@ static int cajeta_xpu_first_rung_note(const char* kernel) {
         strncpy(seen[nseen], kernel, sizeof(seen[nseen]) - 1);
         seen[nseen][sizeof(seen[nseen]) - 1] = '\0';
         ++nseen;
+    } else if (first) {
+        first = 0;
     }
     pthread_mutex_unlock(&mu);
     return first;
@@ -1214,7 +1220,8 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
         spirv = baseSpirv;
         len = baseLen;
     }
-    if (built)
+    if (built) {
+        const int64_t failedBefore = __cajeta_xpu_launch_failures();
         cajeta_xpu_vk_launch(spirv, len, launchName, bindings, bkinds, nb,
                              (unsigned) gridX, (unsigned) gridY, (unsigned) gridZ,
                              (unsigned) (blockX > 0 ? blockX : 1),
@@ -1222,6 +1229,11 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
                              (unsigned) (blockZ > 0 ? blockZ : 1),
                              (unsigned) (sharedBytes > 0 ? sharedBytes : 0),
                              (int) specCount, specValues);
+        size_t kl = strlen(kernelName);
+        if (launchName != kernelName && strncmp(launchName, kernelName, kl) == 0 && launchName[kl] == '$'
+                && __cajeta_xpu_launch_failures() == failedBefore)
+            cajeta_xpu_rung_note(kernelName, launchName + kl);
+    }
     if (built && alignChecked) {
         uint32_t rec[4] = {0, 0, 0, 0};
         cajeta_xpu_vk_flush();

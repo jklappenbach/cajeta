@@ -618,6 +618,69 @@ int64_t __cajeta_xpu_kernel_launch_count(void* nameArr, int64_t len) {
     return n;
 }
 
+// Launches that took a rung (gpu-kernel-parity 14.3.1): one row per kernel and rung, counted where the
+// launcher switches to the variant, and printed as `rung-row` lines on the runtime's exit chain.
+#ifndef CAJETA_XPU_RUNGS_MAX
+#define CAJETA_XPU_RUNGS_MAX 1024
+#endif
+static struct { char name[256]; char rung[32]; int64_t launches; } g_xpu_rungs[CAJETA_XPU_RUNGS_MAX];
+static int g_xpu_rung_count = 0;
+static int g_xpu_rung_reported = 0;
+static pthread_mutex_t g_xpu_rung_lock = PTHREAD_MUTEX_INITIALIZER;
+void __cajeta_atexit_push(void (*fn)(void*), void* arg);
+
+static void cajeta_xpu_rung_report(void* arg) {
+    (void) arg;
+    pthread_mutex_lock(&g_xpu_rung_lock);
+    for (int i = 0; i < g_xpu_rung_count; ++i)
+        fprintf(stderr, "rung-row\t%s\t%s\t%lld\n", g_xpu_rungs[i].name, g_xpu_rungs[i].rung,
+                (long long) g_xpu_rungs[i].launches);
+    pthread_mutex_unlock(&g_xpu_rung_lock);
+}
+
+/** One launch of `name` that ran on the rung `rung`. */
+void cajeta_xpu_rung_note(const char* name, const char* rung) {
+    if (!name || !name[0] || !rung || !rung[0]) return;
+    pthread_mutex_lock(&g_xpu_rung_lock);
+    for (int i = 0; i < g_xpu_rung_count; ++i) {
+        if (strcmp(g_xpu_rungs[i].name, name) == 0 && strcmp(g_xpu_rungs[i].rung, rung) == 0) {
+            g_xpu_rungs[i].launches++;
+            pthread_mutex_unlock(&g_xpu_rung_lock);
+            return;
+        }
+    }
+    if (g_xpu_rung_count < CAJETA_XPU_RUNGS_MAX) {
+        snprintf(g_xpu_rungs[g_xpu_rung_count].name, sizeof(g_xpu_rungs[0].name), "%s", name);
+        snprintf(g_xpu_rungs[g_xpu_rung_count].rung, sizeof(g_xpu_rungs[0].rung), "%s", rung);
+        g_xpu_rungs[g_xpu_rung_count].launches = 1;
+        g_xpu_rung_count++;
+    }
+    int first = !g_xpu_rung_reported;
+    g_xpu_rung_reported = 1;
+    pthread_mutex_unlock(&g_xpu_rung_lock);
+    if (first) __cajeta_atexit_push(cajeta_xpu_rung_report, NULL);
+}
+
+/** Launches of `name` on the rung `rung`; both are int8[] payloads at +8. */
+int64_t __cajeta_xpu_rung_launch_count(void* nameArr, int64_t len, void* rungArr, int64_t rlen) {
+    if (!nameArr || !rungArr || len <= 0 || len > 255 || rlen <= 0 || rlen > 31) return 0;
+    char name[256];
+    char rung[32];
+    memcpy(name, (const char*) nameArr + 8, (size_t) len);
+    name[len] = '\0';
+    memcpy(rung, (const char*) rungArr + 8, (size_t) rlen);
+    rung[rlen] = '\0';
+    int64_t n = 0;
+    pthread_mutex_lock(&g_xpu_rung_lock);
+    for (int i = 0; i < g_xpu_rung_count; ++i)
+        if (strcmp(g_xpu_rungs[i].name, name) == 0 && strcmp(g_xpu_rungs[i].rung, rung) == 0) {
+            n = g_xpu_rungs[i].launches;
+            break;
+        }
+    pthread_mutex_unlock(&g_xpu_rung_lock);
+    return n;
+}
+
 // The registry the LAUNCH consults, enumerated: distinct kernel names that
 // have device code for the active backend. CPU keeps thunks, the others keep
 // one module per (name, backend), with backend -1 serving anyone. Defined
