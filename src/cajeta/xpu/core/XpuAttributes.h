@@ -24,6 +24,8 @@ namespace xpu {
         // @Unfused keeps every float multiply and add rounding on its own on a
         // GPU backend, where a kernel's `a * b + c` otherwise may fuse to an fma.
         static constexpr const char* Unfused      = "Unfused";
+        // @Float64Pairs lets a device without f64 run the kernel on f32 (hi, lo) pairs, about 49 bits.
+        static constexpr const char* Float64Pairs = "Float64Pairs";
         // @Occupancy overrides the automatic workgroup budgeting; no-op where unsupported.
         static constexpr const char* Occupancy    = "Occupancy";
         // The kernel gate's tracked escapes (XpuKernelGate.h): a kernel with no
@@ -118,6 +120,9 @@ namespace xpu {
     }
     inline bool isUnfused(const Annotatable& a) {
         return a.findAnnotation(XpuAttr::Unfused) != nullptr;
+    }
+    inline bool isFloat64Pairs(const Annotatable& a) {
+        return a.findAnnotation(XpuAttr::Float64Pairs) != nullptr;
     }
     inline bool isHost(const Annotatable& a) {
         // @Host is the default; it is explicit only for the @Host @Device dual-emit case.

@@ -66,6 +66,7 @@ public static void saxpy(KernelBuffer<float32> y, KernelBuffer<float32> x,
 | `@Occupancy(maxThreads, maxWaves, minResident, maxRegisters)` | the structural launch ceiling and the register and residency pins (§3.4) |
 | `@FastMath` | IEEE arithmetic relaxed in this body (reassociation, reciprocals, approximate transcendentals, fusion) |
 | `@Unfused` | every multiply and add in this body rounds on its own; a GPU kernel otherwise may fuse `a * b + c` into one multiply-add. On a class it covers every kernel and `@Device` helper the class declares |
+| `@Float64Pairs` | a device without f64 may run this kernel on f32 (hi, lo) pairs (the `$f2` rung): about 46 to 49 bits, measured worst 2^-46 relative for a multiply, and f32's exponent range, so a value past it reads as inf or 0. Buffers keep IEEE doubles. An f64 op the rung has no form of (`%`, the transcendentals) is named at build and the kernel keeps the refusal. Without the marker such a device refuses the kernel by name |
 | `@Unlowered(backend, tracked, mayLower, hold, hostWaveBelow)` | a construct one of the kernel's targets cannot lower, declared against the plan item that tracks it (§3.6) |
 | `@Unbounded(tracked)` | a kernel launched with a non-constant block and no declared ceiling, tracked (§3.6) |
 | `@Intrinsic`, `@TargetIntrinsic`, `@TargetAsm` | the escape hatches: a body-less declaration, or per-backend arms beside a portable body that the reference interpreter runs |
@@ -521,7 +522,7 @@ answer is no.
 | `CoopMatrixF16F32Acc` | a native f16 x f16 -> f32 16x16 matrix unit | a 16x16x16 subgroup config the driver lists | RDNA3+, CDNA with matrix cores | sm_70+ | no |
 | `CoopMatrixInt8Int32Acc` | a native int8 x int8 -> int32 16x16 matrix unit | as above | as above | sm_72+ | no |
 | `CoopMatrixBf16F32AccNative` | a native bf16 x bf16 -> f32 16x16 matrix unit | as above | as above | sm_80+ | no |
-| `Float64` | f64 arithmetic in kernels | `shaderFloat64` | yes | yes | yes |
+| `Float64` | f64 arithmetic in kernels; without it a `@Float64Pairs` kernel takes `$f2` and any other is refused | `shaderFloat64` | yes | yes | yes |
 | `Float16Arithmetic` | f16 arithmetic in the device's own instructions | `shaderFloat16` | yes | sm_53+ | no |
 | `IntegerDot4x8` | an accelerated 4 x 8-bit packed signed dot product | the integer dot product properties | RDNA3+, CDNA with matrix cores | sm_61+ | no |
 | `SubgroupWidth32` | kernels can run at a 32-lane wave | the subgroup size range, or the default | not gfx9 | yes | yes |
@@ -698,7 +699,7 @@ run. An order-dependent red is an unwritten read.
 **Census.** A library's test run on a backend enumerates every registered
 kernel (`Device.registeredKernel`) and requires each to have been
 value-checked, or excused by name against a plan item. A compiler variant
-(`$vN`, `$sw`, `$pt`, `$d2`) is counted against the kernel that
+(`$vN`, `$sw`, `$pt`, `$d2`, `$f2`) is counted against the kernel that
 `Device.variantBase` names. A kernel that ran is not thereby covered. The committed tables per backend are the record of what
 each has proven.
 

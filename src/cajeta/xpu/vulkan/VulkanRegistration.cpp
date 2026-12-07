@@ -142,10 +142,13 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
         bool lastDeclaresCoop = false;   // the last native module's OpCapability CooperativeMatrixKHR
         unsigned lastLayoutWave = 0;     // the wave the last native module's tile layout assumes, 0 none
         bool lastUsesFdot2 = false;      // the last native module has an f16 dotSum
+        bool lastDeclaresFloat64 = false; // the last native module's OpCapability Float64
         auto emitVariant = [&](const MethodPtr& method, const std::string& regName,
                                bool software, bool registerKparams,
                                unsigned virtualWave = 0, unsigned virtualSubgroup = 0,
-                               bool portableTiles = false, bool mixedDot = false) -> bool {
+                               bool portableTiles = false, bool mixedDot = false,
+                               bool float64Pairs = false) -> bool {
+            const bool rung = virtualSubgroup || portableTiles || mixedDot || float64Pairs;
             if (unloweredHoldsBeforeLowering(*method, "vulkan")) {
                 if (virtualSubgroup) noteVirtualSkipped(regName, "held before lowering");
                 else reportUnloweredKernel(*method, regName, "vulkan",
@@ -163,20 +166,21 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
                     ? lowerVirtualKernel(method, devMod, *tm, regName, virtualWave, virtualSubgroup)
                     : portableTiles ? lowerKernelPortableTiles(method, devMod, regName)
                     : mixedDot ? lowerKernelMixedDot(method, devMod, regName)
+                    : float64Pairs ? lowerKernelFloat64Pairs(method, devMod, regName)
                     : lowerKernel(method, devMod, software, regName);
             } catch (cajeta::Exception& ex) {
                 // A contradicted @Access is the author's error, never a skip.
                 if (ex.getErrorId() == "CAJETA_ERROR_XPU_ACCESS_CONTRADICTED"
                         || ex.getErrorId() == "CAJETA_ERROR_XPU_ACCESS_UNKNOWN") throw;
                 // XPU-N01: no device code, so a launch would find no kernel.
-                if (virtualSubgroup || portableTiles || mixedDot) noteVirtualSkipped(regName, ex.getMessage());
+                if (rung) noteVirtualSkipped(regName, ex.getMessage());
                 else reportUnloweredKernel(*method, regName, "vulkan", ex.getMessage());
                 return false;
             }
             if (!kfn) return false;
             // Access modes come off the lowered IR, before SPIR-V codegen.
             KernelAccessSummary access = classifyKernelAccess(*kfn, method);
-            if (!virtualSubgroup && !portableTiles && !software && !mixedDot) {
+            if (!rung && !software) {
                 lastLayoutWave = 0;
                 lastUsesFdot2 = false;
                 for (llvm::Function& f : devMod)
@@ -193,14 +197,14 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
                 const std::string why = "it needs " + std::to_string(need)
                     + " bytes of shared memory a workgroup and no targeted Vulkan device offers more than "
                     + std::to_string(kVulkanSharedCeiling);
-                if (virtualSubgroup || portableTiles || mixedDot) noteVirtualSkipped(regName, why);
+                if (rung) noteVirtualSkipped(regName, why);
                 else reportUnloweredKernel(*method, regName, "vulkan", why);
                 return false;
             }
             std::string codegenFailure;
             std::vector<uint8_t> spirv = emitSpirv(devMod, *tm, &codegenFailure);
             if (spirv.empty()) {
-                if (!codegenFailure.empty() && (virtualSubgroup || portableTiles || mixedDot))
+                if (!codegenFailure.empty() && rung)
                     noteVirtualSkipped(regName, "LLVM SPIR-V codegen: " + codegenFailure);
                 else if (!codegenFailure.empty())
                     reportUnloweredKernel(*method, regName, "vulkan",
@@ -208,13 +212,18 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
                 return false;
             }
 
+            if (float64Pairs && spirvDeclaresCapability(spirv, 10)) {
+                noteVirtualSkipped(regName, "the module still declares Float64");
+                return false;
+            }
             if (mixedDot && !spirvDeclaresCapability(spirv, 6912)) {
                 noteVirtualSkipped(regName, "no f16 dot pair reached the mixed-float dot");
                 return false;
             }
-            if (!virtualSubgroup && !portableTiles && !software && !mixedDot) {
+            if (!rung && !software) {
                 constexpr uint32_t kOpCapability = 17, kCapCooperativeMatrixKHR = 6022;
                 lastDeclaresCoop = false;
+                lastDeclaresFloat64 = spirvDeclaresCapability(spirv, 10);
                 const uint32_t* w = reinterpret_cast<const uint32_t*>(spirv.data());
                 const size_t nw = spirv.size() / 4;
                 for (size_t i = 5; i < nw;) {
@@ -341,6 +350,11 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
             if (lastUsesFdot2)
                 emitVariant(method, entryName + "$d2", /*software=*/false,
                             /*registerKparams=*/false, 0, 0, false, /*mixedDot=*/true);
+            // A @Float64Pairs kernel on f64 also gets a "<name>$f2" variant on f32 pairs, which a
+            // device without f64 launches instead.
+            if (lastDeclaresFloat64 && isFloat64Pairs(*method))
+                emitVariant(method, entryName + "$f2", /*software=*/false,
+                            /*registerKparams=*/false, 0, 0, false, false, /*float64Pairs=*/true);
             // A ray-query kernel also gets a "<name>$sw" software-BVH variant.
             if (usesRayQuery(method))
                 emitVariant(method, entryName + "$sw", /*software=*/true,

@@ -859,6 +859,26 @@ static int32_t caj_vk_last_virtual = 0;
 // Whether a SPIR-V module declares a descriptor at `binding` (OpDecorate
 // Binding): a checked `align:` build's fault record sits at the first binding
 // after the kernel's own (kernel-load-alignment 5.2.2).
+// The "<name>$f2" variant (f64 on f32 pairs, gpu-kernel-parity 14.1.2.2) when the compiler built one and this
+// device has every capability it declares; fills `out` with its name and the image.
+static int caj_vk_float64_rung(const char* launchName, char* out, size_t outLen, const void** spirv,
+                               uint64_t* len) {
+    snprintf(out, outLen, "%s$f2", launchName);
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    struct cajeta_xpu_module* fe = cajeta_xpu_find_module(out, CAJ_XPU_VULKAN);
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
+    const char* lacks = NULL;
+    if (!fe || !fe->image || fe->len < 4 || fe->vkRefused
+            || __cajeta_xpu_vk_spv_missing_capability((const uint32_t*) fe->image, (size_t) (fe->len / 4),
+                                                      g_xpu_vk.caps, &lacks)) {
+        out[0] = 0;
+        return 0;
+    }
+    *spirv = fe->image;
+    *len = fe->len;
+    return 1;
+}
+
 static int caj_vk_declares_binding(const void* spirv, uint64_t len, uint32_t binding) {
     const uint32_t* w = (const uint32_t*) spirv;
     const uint64_t nw = len / 4;
@@ -1017,6 +1037,8 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
     // A device without a capability the module declares launches the "<name>$pt" variant, the
     // same kernel on the portable tile, when the compiler built one; the switch is named once.
     char ptName[160];
+    char f2Name[160];
+    f2Name[0] = 0;
     if (__atomic_load_n(&caj_vk_last_virtual, __ATOMIC_ACQUIRE) == 0) {
         const char* capName = NULL;
         uint32_t missingCap = __cajeta_xpu_vk_spv_missing_capability((const uint32_t*) spirv,
@@ -1048,6 +1070,11 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
                 launchName = ptName;
                 spirv = pe->image;
                 len = pe->len;
+            } else if (caj_vk_float64_rung(launchName, f2Name, sizeof(f2Name), &spirv, &len)) {
+                if (cajeta_xpu_first_rung_note(launchName))
+                    fprintf(stderr, "cajeta: note: [xpu-rung] %s runs on f32 pairs (@Float64Pairs): this "
+                            "device has not enabled %s\n", launchName, lacked ? lacked : "Float64");
+                launchName = f2Name;
             } else {
                 cajeta_xpu_note_launch_refusal(launchName, CAJ_XPU_VULKAN);
                 g_xpu_refusal_reason = 12;
@@ -1068,7 +1095,7 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
     uint64_t baseLen = len;
     struct cajeta_xpu_module* d2mod = NULL;
     if (__atomic_load_n(&caj_vk_last_virtual, __ATOMIC_ACQUIRE) == 0
-            && (g_xpu_vk.caps & CAJ_VK_CAP_MIXEDDOT) && launchName != ptName) {
+            && (g_xpu_vk.caps & CAJ_VK_CAP_MIXEDDOT) && launchName != ptName && launchName != f2Name) {
         snprintf(d2Name, sizeof(d2Name), "%s$d2", launchName);
         pthread_mutex_lock(&g_xpu_cuda_lock);
         struct cajeta_xpu_module* de = cajeta_xpu_find_module(d2Name, CAJ_XPU_VULKAN);

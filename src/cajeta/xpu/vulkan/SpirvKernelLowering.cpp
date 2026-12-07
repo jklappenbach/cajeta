@@ -5,6 +5,7 @@
 
 #include <map>
 #include "SpirvBackend.h"
+#include "SpirvFloat64Pairs.h"
 #include "SpirvInterface.h"
 #include "SpirvVirtualWave.h"
 
@@ -1820,6 +1821,22 @@ llvm::Function* lowerKernelMixedDot(const MethodPtr& method, llvm::Module& devic
                                     const std::string& entryName) {
     SpirvMixedDotTarget target;
     return cajeta::xpu::lowerKernel(method, deviceModule, target, entryName);
+}
+
+// The "<name>$f2" target: the native kernel, then its f64 values rewritten as f32 pairs.
+class SpirvFloat64PairsTarget : public SpirvTarget {
+public:
+    bool fallbackRung() const override { return true; }
+};
+
+llvm::Function* lowerKernelFloat64Pairs(const MethodPtr& method, llvm::Module& deviceModule,
+                                        const std::string& entryName) {
+    SpirvFloat64PairsTarget target;
+    llvm::Function* f = cajeta::xpu::lowerKernel(method, deviceModule, target, entryName);
+    std::string whyNot;
+    if (f && !lowerFloat64ToPairs(*f, whyNot))
+        throw cajeta::Exception("XPU kernel lowering: unsupported construct — " + whyNot, "XPU-N01");
+    return f;
 }
 
 llvm::Function* lowerKernelPortableTiles(const MethodPtr& method, llvm::Module& deviceModule,
