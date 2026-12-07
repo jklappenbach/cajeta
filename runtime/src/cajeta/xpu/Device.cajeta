@@ -623,6 +623,10 @@ public final class Device {
             why = "this device has no matrix unit for the kernel's tile, and the portable "
                 + "tile lays it out over 32 lanes, wider than this device's subgroups";
         }
+        if (reason == 12) {
+            why = "the kernel declares SPIR-V capability " + Device.nativeLastLaunchDetail(0)
+                + ", which this device has not enabled, and no rung keeps the kernel's results";
+        }
         if (reason == 10) {
             why = "not a target: the kernel's @Kernel(targets) leave this backend out, "
                 + "so it was not built for it";

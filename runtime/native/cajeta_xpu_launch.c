@@ -1013,8 +1013,9 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
     char ptName[160];
     if (__atomic_load_n(&caj_vk_last_virtual, __ATOMIC_ACQUIRE) == 0) {
         const char* capName = NULL;
-        if (__cajeta_xpu_vk_spv_missing_capability((const uint32_t*) spirv, (size_t) (len / 4),
-                                                   g_xpu_vk.caps, &capName)) {
+        uint32_t missingCap = __cajeta_xpu_vk_spv_missing_capability((const uint32_t*) spirv,
+                                                                    (size_t) (len / 4), g_xpu_vk.caps, &capName);
+        if (missingCap) {
             snprintf(ptName, sizeof(ptName), "%s$pt", launchName);
             pthread_mutex_lock(&g_xpu_cuda_lock);
             struct cajeta_xpu_module* pe = cajeta_xpu_find_module(ptName, CAJ_XPU_VULKAN);
@@ -1041,6 +1042,15 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
                 launchName = ptName;
                 spirv = pe->image;
                 len = pe->len;
+            } else {
+                cajeta_xpu_note_launch_refusal(launchName, CAJ_XPU_VULKAN);
+                g_xpu_refusal_reason = 12;
+                g_xpu_refusal_detail[0] = (int64_t) missingCap;
+                fprintf(stderr,
+                        "cajeta.xpu: [xpu-launch-refused] %s declares SPIR-V capability %s (%u), which "
+                        "this Vulkan device has not enabled, and no rung keeps its results\n",
+                        launchName, lacked ? lacked : "?", (unsigned) missingCap);
+                return;
             }
         }
     }

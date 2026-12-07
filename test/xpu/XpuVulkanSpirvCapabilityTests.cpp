@@ -21,6 +21,7 @@ constexpr uint32_t kInt8 = 1u << 1;
 constexpr uint32_t kInt64 = 1u << 3;
 constexpr uint32_t kStorage16 = 1u << 5;
 constexpr uint32_t kCoopMat = 1u << 6;
+constexpr uint32_t kFloat64 = 1u << 15;
 
 // A module header, the capabilities given, OpMemoryModel, then a stray
 // OpCapability the prologue scan must not reach.
@@ -46,6 +47,16 @@ TEST(XpuVulkanSpirvCapabilityTests, float16DeclaredButNotEnabledIsNamed) {
     EXPECT_EQ(9u, __cajeta_xpu_vk_spv_missing_capability(w.data(), w.size(), kInt8 | kInt64, &name));
     ASSERT_NE(nullptr, name);
     EXPECT_STREQ("Float16", name);
+}
+
+// gpu-kernel-parity 14.1.2.1: a module doing f64 arithmetic on a device without shaderFloat64 is refused by name.
+TEST(XpuVulkanSpirvCapabilityTests, float64DeclaredButNotEnabledIsNamed) {
+    auto w = module({1, 10 /*Float64*/});
+    const char* name = nullptr;
+    EXPECT_EQ(10u, __cajeta_xpu_vk_spv_missing_capability(w.data(), w.size(), kFloat16 | kInt8 | kInt64, &name));
+    ASSERT_NE(nullptr, name);
+    EXPECT_STREQ("Float64", name);
+    EXPECT_EQ(0u, __cajeta_xpu_vk_spv_missing_capability(w.data(), w.size(), kFloat64, &name));
 }
 
 TEST(XpuVulkanSpirvCapabilityTests, enabledCapabilitiesPass) {

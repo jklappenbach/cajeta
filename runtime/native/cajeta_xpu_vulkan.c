@@ -38,6 +38,7 @@
 #define CAJ_VK_CAP_COOP_S8       (1u << 12)   // s8 x s8 -> s32
 #define CAJ_VK_CAP_COOP_BF16     (1u << 13)   // bf16 x bf16 -> f32
 #define CAJ_VK_CAP_COOP_F16F16   (1u << 14)   // f16 x f16 -> f16
+#define CAJ_VK_CAP_FLOAT64       (1u << 15)   // shaderFloat64, unless CAJETA_XPU_DENY names float64
 
 // The first OpCapability in the module prologue of `w` that `have` lacks, or
 // 0; *name gets the capability's name. Capabilities the runtime does not
@@ -124,6 +125,7 @@ uint32_t __cajeta_xpu_vk_spv_missing_capability(const uint32_t* w, size_t nwords
         { 39,   CAJ_VK_CAP_INT8,          "Int8" },
         { 22,   CAJ_VK_CAP_INT16,         "Int16" },
         { 11,   CAJ_VK_CAP_INT64,         "Int64" },
+        { 10,   CAJ_VK_CAP_FLOAT64,       "Float64" },
         { 4448, CAJ_VK_CAP_STORAGE8,      "StorageBuffer8BitAccess" },
         { 4449, CAJ_VK_CAP_STORAGE8,      "UniformAndStorageBuffer8BitAccess" },
         { 4433, CAJ_VK_CAP_STORAGE16,     "StorageBuffer16BitAccess" },
@@ -947,7 +949,7 @@ static int cajeta_xpu_vulkan_init_locked(void) {
         wantInt8 = qi8.shaderInt8 ? 1 : 0;
         wantFloat16 = qi8.shaderFloat16 ? 1 : 0;
         g_xpu_vk.float16Arith = wantFloat16;
-        g_xpu_vk.float64 = qf2.features.shaderFloat64 ? 1 : 0;
+        g_xpu_vk.float64 = qf2.features.shaderFloat64 && !cajeta_xpu_denied("float64") ? 1 : 0;
         wantInt64 = qf2.features.shaderInt64 ? 1 : 0;
         wantInt16 = qf2.features.shaderInt16 ? 1 : 0;
 #if defined(VK_VERSION_1_3)
@@ -1170,6 +1172,10 @@ static int cajeta_xpu_vulkan_init_locked(void) {
         coreFeats.shaderInt16 = VK_TRUE;
         dci.pEnabledFeatures = &coreFeats;
     }
+    if (g_xpu_vk.float64) {
+        coreFeats.shaderFloat64 = VK_TRUE;
+        dci.pEnabledFeatures = &coreFeats;
+    }
     // CAJETA_XPU_VK_ROBUST=1 clamps OOB reads instead of hanging: a triage arm.
     if (getenv("CAJETA_XPU_VK_ROBUST")) {
         coreFeats.robustBufferAccess = VK_TRUE;
@@ -1289,6 +1295,7 @@ static int cajeta_xpu_vulkan_init_locked(void) {
     if (wantInt8) g_xpu_vk.caps |= CAJ_VK_CAP_INT8;
     if (wantInt16) g_xpu_vk.caps |= CAJ_VK_CAP_INT16;
     if (wantInt64) g_xpu_vk.caps |= CAJ_VK_CAP_INT64;
+    if (g_xpu_vk.float64) g_xpu_vk.caps |= CAJ_VK_CAP_FLOAT64;
     if (qs8.storageBuffer8BitAccess || qs8.uniformAndStorageBuffer8BitAccess)
         g_xpu_vk.caps |= CAJ_VK_CAP_STORAGE8;
     if (qs16.storageBuffer16BitAccess || qs16.uniformAndStorageBuffer16BitAccess)
