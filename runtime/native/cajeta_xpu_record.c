@@ -160,9 +160,8 @@ static const char* caj_record_backend_name(int b) {
 }
 
 // The wave width the backend built `name` at, from its manifest, or 0.
-static int caj_record_wave(const char* name, int backend) {
+static int caj_record_wave_locked(const char* name, int backend) {
     int w = 0;
-    pthread_mutex_lock(&g_xpu_cuda_lock);
     for (int i = 0; i < g_xpu_manifest_count; i++) {
         struct cajeta_xpu_manifest* e = &g_xpu_manifests[i];
         if (e->backend != backend || strncmp(e->name, name, sizeof(e->name)) != 0 || !e->json)
@@ -173,6 +172,12 @@ static int caj_record_wave(const char* name, int backend) {
             if (memcmp(e->json + j, key, kl) == 0) { w = atoi(e->json + j + kl); break; }
         break;
     }
+    return w;
+}
+
+static int caj_record_wave(const char* name, int backend) {
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    int w = caj_record_wave_locked(name, backend);
     pthread_mutex_unlock(&g_xpu_cuda_lock);
     return w;
 }

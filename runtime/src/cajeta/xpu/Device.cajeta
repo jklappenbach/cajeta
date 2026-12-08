@@ -427,8 +427,8 @@ public final class Device {
         return Device.nativeRungLaunches(k, (int64) k.count(), r, (int64) r.count());
     }
 
-    /** The rung `kernel` takes on the active Vulkan device, resolved when it opened: "native", "$d2", "$pt", "$f2" or
-     *  "refused"; empty when the active backend is not Vulkan or no such kernel is registered. Selects the backend. */
+    /** The rung `kernel` takes on the active Vulkan device, resolved when it opened: "native", "$d2", "$pt", "$f2",
+     *  "$v<N>" or "refused"; empty when the backend is not Vulkan or no such kernel is registered. Selects the backend. */
     public static #String kernelRung(String kernel) {
         int8[] k #= kernel.toBytes();
         int8[] out #= heap int8[16];

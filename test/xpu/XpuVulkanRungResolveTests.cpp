@@ -9,17 +9,20 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <sys/stat.h>
 
 namespace {
 
 const char* kSource = R"CJ(
 package test;
+import cajeta.xpu.Barrier;
 import cajeta.xpu.CooperativeMatrix;
 import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelManifest;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
 import cajeta.xpu.XpuLaunchException;
 public class R {
     @Kernel @Occupancy(maxThreads = 32)
@@ -42,6 +45,21 @@ public class R {
     public static void pairsF64(KernelBuffer<float64> y, KernelBuffer<float64> x) {
         uint32 t = KernelThread.x();
         y[t] = x[t] * 2.0;
+    }
+    @Kernel
+    public static void waveEpi(KernelBuffer<float32> rowIn, KernelBuffer<float32> out) {
+        Shared<float32> rowF = shared float32[16];
+        uint32 lane = KernelThread.x();
+        if (lane < 16) { rowF[lane] = rowIn[lane]; }
+        Barrier.workgroup();
+        CooperativeMatrix<float32,16,16,2> facc;
+        facc.splat(0.0f);
+        facc.rank1Accum(rowF, rowF);
+        facc.store(out, 0, 0, 16);
+    }
+    public static int64 waveRung() {
+        System.stderr.println("got=" + Device.kernelRung("waveEpi"));
+        return 0;
     }
     // Prints each kernel's rung, then the manifest's, then the launches counted; nothing launches.
     public static int64 rungs() {
@@ -102,4 +120,21 @@ TEST(XpuVulkanRungResolveTests, aCapableDeviceNamesTheKernelNative) {
 TEST(XpuVulkanRungResolveTests, theF2SuffixNamesItsBase) {
     std::string err;
     EXPECT_EQ(runEntry("bases", err), "pairsF64|resolveS8|") << err;
+}
+
+TEST(XpuVulkanRungResolveTests, aNarrowDeviceNamesTheVirtualWaveItLaunches) {
+    const char* lvp = "/usr/share/vulkan/icd.d/lvp_icd.json";
+    struct stat st;
+    if (stat(lvp, &st) != 0) GTEST_SKIP() << "no llvmpipe ICD";
+    setenv("VK_ICD_FILENAMES", lvp, 1);
+    if (!cajeta::xpu::test::vulkanAvailable()) {
+        unsetenv("VK_ICD_FILENAMES");
+        GTEST_SKIP() << "llvmpipe did not open";
+    }
+    setenv("CAJETA_XPU_DENY", "coopmatrix", 1);
+    std::string err;
+    const std::string got = runEntry("waveRung", err);
+    unsetenv("CAJETA_XPU_DENY");
+    unsetenv("VK_ICD_FILENAMES");
+    EXPECT_EQ(got, "$v8") << err;
 }

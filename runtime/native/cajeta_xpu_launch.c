@@ -985,6 +985,23 @@ static int caj_vk_rung_base(const char* name) {
     return !d || strcmp(d, "$sw") == 0;
 }
 
+static int caj_record_wave_locked(const char* name, int backend);
+
+// The virtual-wave variant `e` launches on this device ("$v<N>", the launcher's first choice), or 0 with `out` empty.
+static int caj_vk_virtual_rung_locked(const struct cajeta_xpu_module* e, char* out, size_t outLen) {
+    out[0] = '\0';
+    int wave = caj_record_wave_locked(e->name, CAJ_XPU_VULKAN);
+    if (wave < 2 || caj_vk_wave_runnable((uint32_t) wave)) return 0;
+    uint32_t sg = caj_vk_virtual_width((uint32_t) wave);
+    if (sg < 4 || sg == (uint32_t) wave) return 0;
+    char vn[300];
+    snprintf(vn, sizeof(vn), "%s$v%u", e->name, sg);
+    const struct cajeta_xpu_module* v = cajeta_xpu_find_module(vn, CAJ_XPU_VULKAN);
+    if (!v || !v->image || v->len < 4) return 0;
+    snprintf(out, outLen, "$v%u", sg);
+    return 1;
+}
+
 static const char* caj_vk_rung_name(int rung) {
     switch (rung) {
         case CAJ_VK_RUNG_NATIVE: return "native";
@@ -1004,8 +1021,11 @@ static void cajeta_xpu_vk_rung_pick_report(void* arg) {
     for (int i = 0; i < g_xpu_module_count; ++i) {
         struct cajeta_xpu_module* m = &g_xpu_modules[i];
         if (m->backend != CAJ_XPU_VULKAN || !caj_vk_rung_base(m->name) || !m->image || m->len < 4) continue;
+        char vr[16];
         int r = caj_vk_rung_locked(m);
-        if (r != CAJ_VK_RUNG_NATIVE)
+        if (caj_vk_virtual_rung_locked(m, vr, sizeof(vr)))
+            fprintf(stderr, "rung-pick\t%s\t%s\n", m->name, vr);
+        else if (r != CAJ_VK_RUNG_NATIVE)
             fprintf(stderr, "rung-pick\t%s\t%s\n", m->name, caj_vk_rung_name(r));
     }
     pthread_mutex_unlock(&g_xpu_cuda_lock);
@@ -1025,7 +1045,7 @@ static void cajeta_xpu_vk_resolve_rungs_locked(void) {
     }
 }
 
-/** The rung `name` takes on the active Vulkan device ("native", "$d2", "$pt", "$f2", "refused") into `outArr` (int8[]
+/** The rung `name` takes on the active Vulkan device ("native", "$d2", "$pt", "$f2", "$v<N>", "refused") into `outArr` (int8[]
  *  payload at +8); 0 when the active backend is not Vulkan or no such kernel is registered. Selects the backend. */
 int64_t __cajeta_xpu_kernel_rung(void* nameArr, int64_t len, void* outArr, int64_t cap) {
     if (!nameArr || len <= 0 || len > 255 || !outArr || cap <= 0) return 0;
@@ -1033,11 +1053,13 @@ int64_t __cajeta_xpu_kernel_rung(void* nameArr, int64_t len, void* outArr, int64
     memcpy(name, (const char*) nameArr + 8, (size_t) len);
     name[len] = '\0';
     const char* r = "";
+    char vr[16];
     pthread_mutex_lock(&g_xpu_cuda_lock);
     if (cajeta_xpu_select_locked() == CAJ_XPU_VULKAN) {
         cajeta_xpu_vk_resolve_rungs_locked();
         struct cajeta_xpu_module* e = cajeta_xpu_find_module(name, CAJ_XPU_VULKAN);
-        if (e && e->image && e->len >= 4) r = caj_vk_rung_name(caj_vk_rung_locked(e));
+        if (e && e->image && e->len >= 4)
+            r = caj_vk_virtual_rung_locked(e, vr, sizeof(vr)) ? vr : caj_vk_rung_name(caj_vk_rung_locked(e));
     }
     pthread_mutex_unlock(&g_xpu_cuda_lock);
     int64_t n = (int64_t) strlen(r);
