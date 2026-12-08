@@ -508,6 +508,8 @@ private:
         // `waveW` is the width the layout was derived for (see coopDistributeW).
         bool distributed = false;
         uint32_t waveW = 0, perLane = 0;
+        // The layout width is set at pipeline build (coopLayoutFloor); perLane is then the capacity at the floor.
+        bool runtimeLayout = false;
         // One copy a wave in workgroup-shared memory (softwareTileOncePerWave): `shareW` lanes share
         // it, `waveStore` holds every wave's copy, and the wave's first lane runs the verbs.
         uint32_t shareW = 0;
@@ -550,6 +552,10 @@ private:
     // the layout is derived for. Set by scanCoopMatrixTiers, which is the only
     // place that sees all the tiles and all the verbs at once.
     uint32_t coopDistributeW = 0;
+    // Non-zero when that width is set at pipeline build instead (the "$pt" target): the narrowest it may be.
+    uint32_t coopLayoutFloor = 0;
+    // The pipeline-build width, loaded once at the kernel's entry.
+    llvm::Value* coopLayoutV = nullptr;
     // Spike (4A.7): while emitting a DISTRIBUTED tile on a vectorizing backend,
     // emit the tile's constant-trip inner loops (perLane, K) fully UNROLLED
     // instead of as counted loops. LoopVectorize only widens the INNERMOST loop;
@@ -4880,6 +4886,7 @@ private:
             const std::set<std::pair<uint32_t, uint32_t>>& shapes,
             bool verbsOk, bool needsDistribution, bool anyPortable) {
         coopDistributeW = 0;
+        coopLayoutFloor = 0;
         if (!anyPortable || !verbsOk || shapes.size() != 1) return;
         // Distribute when the kernel NEEDS it -- it uses a verb with no
         // replicated lowering (fromWords, or a WaveVector.ofLane epilogue
@@ -4912,6 +4919,9 @@ private:
         coopDistributeW = W;
         fn->addFnAttr("cajeta.layout-wave", std::to_string(W));
         target.prepareDistributedCoopMatrix(fn, W);
+        // ofLane and fromWords hand each lane one column, so they need a lane per column.
+        if (target.distributedLayoutAtPipelineBuild())
+            coopLayoutFloor = needsDistribution ? C : std::min(8u, C);
     }
 
     // Decide the cooperative-matrix tier for the KERNEL rather than per tile:
@@ -5097,6 +5107,11 @@ private:
                 s.perLane = (s.use == 1)
                     ? s.rows
                     : (uint32_t) (slots / s.waveW);
+                if (coopLayoutFloor != 0) {
+                    s.runtimeLayout = true;
+                    const uint32_t f = coopLayoutFloor;
+                    s.perLane = (s.use == 1) ? s.rows * std::max(1u, s.cols / f) : (uint32_t) (slots / f);
+                }
                 slots = s.perLane;
             }
             s.matrixType = llvm::ArrayType::get(elem, slots);
@@ -6381,6 +6396,328 @@ private:
         return builder.CreateAdd(offset, sel);
     }
 
+    // ---- distributed tile, width set at pipeline build ("$pt") ---------- //
+    // A lane's place in a layout of L lanes: `lane` within its L-lane segment of the subgroup, `seg` that segment's
+    // first lane, c = lane % cols and g = lane / cols, G lanes a column or cpl columns a lane, and `own` for the
+    // first segment of each 32-thread wave, the one whose cells the kernel sees.
+    struct PtLane { llvm::Value *L, *lane, *seg, *c, *g, *G, *cpl, *own; };
+
+    llvm::Value* ptLayoutWidth() {
+        if (!coopLayoutV) {
+            llvm::BasicBlock& entry = fn->getEntryBlock();
+            llvm::IRBuilder<> eb(&entry, entry.getFirstInsertionPt());
+            coopLayoutV = target.distributedLayoutWidth(eb, mod, coopLayoutFloor);
+        }
+        return coopLayoutV;
+    }
+
+    llvm::Value* ptFlatThread() {
+        llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+        auto asI32 = [&](llvm::Value* x) { return builder.CreateZExtOrTrunc(x, i32); };
+        llvm::Value* dx = asI32(groupDim(0));
+        llvm::Value* dy = asI32(groupDim(1));
+        return builder.CreateAdd(
+            asI32(varying(target.threadId(builder, mod, 0))),
+            builder.CreateMul(builder.CreateAdd(
+                asI32(varying(target.threadId(builder, mod, 1))),
+                builder.CreateMul(asI32(varying(target.threadId(builder, mod, 2))), dy)), dx),
+            "pt.flat");
+    }
+
+    // The uniform part of the layout: L, G and cpl.
+    PtLane ptGeometry(const CoopMatrixSlot& s) {
+        llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+        auto k = [&](uint32_t v) { return llvm::ConstantInt::get(i32, v); };
+        PtLane id{};
+        id.L = ptLayoutWidth();
+        llvm::Value* wide = builder.CreateICmpUGE(id.L, k(s.cols));
+        id.G = builder.CreateSelect(wide, builder.CreateUDiv(id.L, k(s.cols)), k(1), "pt.G");
+        id.cpl = builder.CreateSelect(wide, k(1), builder.CreateUDiv(k(s.cols), id.L), "pt.cpl");
+        return id;
+    }
+
+    PtLane ptLane(const CoopMatrixSlot& s) {
+        llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+        auto k = [&](uint32_t v) { return llvm::ConstantInt::get(i32, v); };
+        PtLane id = ptGeometry(s);
+        llvm::Value* raw = builder.CreateZExtOrTrunc(varying(target.waveLaneId(builder, mod)), i32);
+        id.lane = builder.CreateAnd(raw, builder.CreateSub(id.L, k(1)), "pt.lane");
+        id.seg = builder.CreateSub(raw, id.lane, "pt.seg");
+        id.c = builder.CreateURem(id.lane, k(s.cols));
+        id.g = builder.CreateUDiv(id.lane, k(s.cols));
+        id.own = builder.CreateICmpULT(builder.CreateAnd(ptFlatThread(), k(31)), id.L, "pt.own");
+        return id;
+    }
+
+    // The cells this lane holds of `s`: a K x cpl column slice for B, R*C/L for A and the accumulator.
+    llvm::Value* ptPerLane(const CoopMatrixSlot& s, const PtLane& id) {
+        llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+        if (s.use == 1) return builder.CreateMul(llvm::ConstantInt::get(i32, s.rows), id.cpl, "pt.n");
+        return builder.CreateUDiv(llvm::ConstantInt::get(i32, s.rows * s.cols), id.L, "pt.n");
+    }
+
+    // The (row, col) of element `i`: A strides L cells, B holds column c + j*L for every k, the accumulator
+    // holds rows g + rr*G of those columns.
+    void ptRowCol(const CoopMatrixSlot& s, const PtLane& id, llvm::Value* i, llvm::Value*& r, llvm::Value*& c) {
+        llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+        llvm::Value* kc = llvm::ConstantInt::get(i32, s.cols);
+        if (s.use == 0) {
+            llvm::Value* lin = builder.CreateAdd(builder.CreateMul(i, id.L), id.lane);
+            r = builder.CreateUDiv(lin, kc);
+            c = builder.CreateURem(lin, kc);
+            return;
+        }
+        llvm::Value* q = builder.CreateUDiv(i, id.cpl);
+        llvm::Value* j = builder.CreateURem(i, id.cpl);
+        c = builder.CreateAdd(id.c, builder.CreateMul(j, id.L));
+        r = s.use == 1 ? q : builder.CreateAdd(id.g, builder.CreateMul(q, id.G));
+    }
+
+    void emitCountedLoopV(llvm::Value* count, const std::function<void(llvm::Value*)>& body) {
+        llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+        llvm::Value* iv = entryAlloca(i32, "pt.iv");
+        builder.CreateStore(llvm::ConstantInt::get(i32, 0), iv);
+        auto* head = llvm::BasicBlock::Create(ctx, "pt.head", fn);
+        auto* bodyBB = llvm::BasicBlock::Create(ctx, "pt.body", fn);
+        auto* exit = llvm::BasicBlock::Create(ctx, "pt.exit", fn);
+        builder.CreateBr(head);
+        builder.SetInsertPoint(head);
+        llvm::Value* cur = builder.CreateLoad(i32, iv, "pt.i");
+        builder.CreateCondBr(builder.CreateICmpULT(cur, count), bodyBB, exit);
+        builder.SetInsertPoint(bodyBB);
+        body(cur);
+        builder.CreateStore(builder.CreateAdd(cur, llvm::ConstantInt::get(i32, 1)), iv);
+        builder.CreateBr(head);
+        builder.SetInsertPoint(exit);
+    }
+
+    // Runs `body` on the lanes of the owning segment only.
+    void ptOwnerOnly(const PtLane& id, const std::function<void()>& body) {
+        auto* doBB = llvm::BasicBlock::Create(ctx, "pt.owner", fn);
+        auto* after = llvm::BasicBlock::Create(ctx, "pt.after", fn);
+        builder.CreateCondBr(id.own, doBB, after);
+        builder.SetInsertPoint(doBB);
+        body();
+        builder.CreateBr(after);
+        builder.SetInsertPoint(after);
+    }
+
+    /** The distributed verbs over a layout width set at pipeline build; false for a verb it does not lower. mma reads
+     *  A[row][k] at element i of lane g*K + k at 16 lanes or more, else element (rr*K + k) / L of lane (rr*K + k) % L;
+     *  both forms are emitted and the build-time width leaves one. */
+    bool lowerCoopMatrixDistributedAtBuild(const CoopMatrixSlot& slot, const std::string& name,
+                                           const std::shared_ptr<MethodCallExpression>& mc, llvm::Value*& result) {
+        const auto& args = mc->getParameters();
+        llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+        llvm::Type* i64 = llvm::Type::getInt64Ty(ctx);
+        llvm::Type* elem = slot.elemType;
+        const uint32_t K = slot.rows;
+        result = llvm::ConstantInt::get(i32, 0);
+        const bool laneFree = name == "splat" || name == "addScaledPow2" || name == "get" || name == "set";
+        PtLane id = laneFree ? ptGeometry(slot) : ptLane(slot);
+        llvm::Value* n = ptPerLane(slot, id);
+
+        if (name == "splat") {
+            if (args.size() != 1) unsupported("CooperativeMatrix.splat expects (value)");
+            llvm::Value* val = coerceTo(lowerExpr(args[0].expression), elem);
+            emitCountedLoopV(n, [&](llvm::Value* i) { builder.CreateStore(val, distElemPtr(slot, i)); });
+            return true;
+        }
+        if (name == "addScaledPow2") {
+            CoopMatrixSlot src = addScaledSource(slot, args);
+            llvm::Value* sc = addScaledFactor(args, elem);
+            llvm::IRBuilderBase::FastMathFlagGuard guard(builder);
+            builder.setFastMathFlags(llvm::FastMathFlags());
+            emitCountedLoopV(n, [&](llvm::Value* i) {
+                llvm::Value* a = builder.CreateLoad(elem, distElemPtr(slot, i), "as.a");
+                llvm::Value* x = builder.CreateLoad(elem, distElemPtr(src, i), "as.x");
+                builder.CreateStore(builder.CreateFAdd(a, builder.CreateFMul(sc, x, "as.m"), "as"),
+                                    distElemPtr(slot, i));
+            });
+            return true;
+        }
+        if (name == "elements" || name == "get" || name == "set" || name == "row" || name == "col") {
+            if (name == "elements") {
+                if (!args.empty()) unsupported("CooperativeMatrix.elements takes no arguments");
+                result = builder.CreateSelect(id.own, n, llvm::ConstantInt::get(i32, 0), "pt.elements");
+                return true;
+            }
+            if (args.empty()) unsupported("CooperativeMatrix." + name + " expects (i, ...)");
+            llvm::Value* i = coerceTo(lowerExpr(args[0].expression), i32, false);
+            if (name == "get") {
+                if (args.size() != 1) unsupported("CooperativeMatrix.get expects (i)");
+                result = builder.CreateLoad(elem, distElemPtr(slot, i), "cm.get");
+                return true;
+            }
+            if (name == "set") {
+                if (args.size() != 2) unsupported("CooperativeMatrix.set expects (i, value)");
+                builder.CreateStore(coerceTo(lowerExpr(args[1].expression), elem, slot.elemSigned),
+                                    distElemPtr(slot, i));
+                return true;
+            }
+            llvm::Value* r = nullptr;
+            llvm::Value* c = nullptr;
+            ptRowCol(slot, id, i, r, c);
+            result = name == "row" ? r : c;
+            return true;
+        }
+        if (name == "load" || name == "store") {
+            if (positionalArgs(mc) != 4)
+                unsupported("CooperativeMatrix." + name + " expects (Buffer, offset, layout, stride)");
+            llvm::Value* base = nullptr; llvm::Type* bElem = nullptr;
+            if (!resolveBufferBase(args[0].expression, base, bElem))
+                unsupported("CooperativeMatrix." + name + ": argument must be a Buffer kernel parameter");
+            llvm::Value* offset = coerceTo(lowerExpr(args[1].expression), i32);
+            llvm::Value* layout = coerceTo(lowerExpr(args[2].expression), i32);
+            llvm::Value* stride = coerceTo(lowerExpr(args[3].expression), i32);
+            const bool isLoad = (name == "load");
+            auto cells = [&]() {
+                emitCountedLoopV(n, [&](llvm::Value* i) {
+                    llvm::Value* r = nullptr; llvm::Value* c = nullptr;
+                    ptRowCol(slot, id, i, r, c);
+                    llvm::Value* bidx = maybeSwizzle(
+                        base, builder.CreateZExt(distBufIdx(r, c, layout, stride, offset), i64));
+                    llvm::Value* bptr = target.bufferElementPtr(builder, mod, base, bElem, bidx);
+                    llvm::Value* tptr = distElemPtr(slot, i);
+                    if (isLoad)
+                        builder.CreateStore(coerceTo(builder.CreateLoad(bElem, bptr, "cm.ld"), elem), tptr);
+                    else
+                        builder.CreateStore(coerceTo(builder.CreateLoad(elem, tptr, "cm.st"), bElem), bptr);
+                });
+            };
+            if (isLoad) cells();
+            else ptOwnerOnly(id, cells);
+            return true;
+        }
+        if (name == "mma") {
+            if (args.size() != 2) unsupported("CooperativeMatrix.mma expects (a, b)");
+            CoopMatrixSlot a = resolveCoopMatrixArg(args[0].expression);
+            CoopMatrixSlot b = resolveCoopMatrixArg(args[1].expression);
+            if (!a.distributed || !b.distributed || !a.runtimeLayout || !b.runtimeLayout)
+                unsupported("CooperativeMatrix.mma: distributed accumulator with a non-distributed operand");
+            cajeta::xpu::recordNativeOp(builder, "mma", "software-tile.distributed");
+            llvm::Type* acc = slot.elemType;
+            const bool fp = acc->isFloatingPointTy();
+            llvm::Type* compTy = fp ? softwareTileComputeType(acc) : acc;
+            llvm::Value* kK = llvm::ConstantInt::get(i32, K);
+            auto accumulate = [&](llvm::Value* i, const std::function<llvm::Value*(llvm::Value*)>& aAt,
+                                  const std::function<llvm::Value*(llvm::Value*)>& bIdx) {
+                llvm::Value* sumPtr = entryAlloca(compTy, "pt.dsum");
+                builder.CreateStore(coerceTo(builder.CreateLoad(acc, distElemPtr(slot, i)), compTy), sumPtr);
+                emitCountedLoop(K, [&](llvm::Value* k) {
+                    llvm::Value* av = coerceTo(aAt(k), compTy, a.elemSigned);
+                    llvm::Value* bv = coerceTo(builder.CreateLoad(b.elemType, distElemPtr(b, bIdx(k)), "pt.b"),
+                                               compTy, b.elemSigned);
+                    llvm::Value* prod = fp ? builder.CreateFMul(av, bv) : builder.CreateMul(av, bv);
+                    llvm::Value* cur = builder.CreateLoad(compTy, sumPtr);
+                    builder.CreateStore(fp ? builder.CreateFAdd(cur, prod) : builder.CreateAdd(cur, prod), sumPtr);
+                });
+                builder.CreateStore(coerceTo(builder.CreateLoad(compTy, sumPtr), acc), distElemPtr(slot, i));
+            };
+            auto* wideBB = llvm::BasicBlock::Create(ctx, "pt.mma.wide", fn);
+            auto* narrowBB = llvm::BasicBlock::Create(ctx, "pt.mma.narrow", fn);
+            auto* doneBB = llvm::BasicBlock::Create(ctx, "pt.mma.done", fn);
+            builder.CreateCondBr(builder.CreateICmpUGE(id.L, llvm::ConstantInt::get(i32, slot.cols)), wideBB,
+                                 narrowBB);
+            builder.SetInsertPoint(wideBB);
+            emitCountedLoopV(n, [&](llvm::Value* i) {
+                llvm::Value* aLocal = builder.CreateLoad(a.elemType, distElemPtr(a, i), "pt.a");
+                accumulate(i, [&](llvm::Value* k) {
+                    llvm::Value* src = builder.CreateAdd(id.seg, builder.CreateAdd(builder.CreateMul(id.g, kK), k));
+                    return waveShuffleValue(aLocal, src, a.elemType);
+                }, [&](llvm::Value* k) { return k; });
+            });
+            builder.CreateBr(doneBB);
+            builder.SetInsertPoint(narrowBB);
+            emitCountedLoopV(n, [&](llvm::Value* i) {
+                llvm::Value* rr = builder.CreateUDiv(i, id.cpl);
+                llvm::Value* j = builder.CreateURem(i, id.cpl);
+                accumulate(i, [&](llvm::Value* k) {
+                    llvm::Value* lin = builder.CreateAdd(builder.CreateMul(rr, kK), k);
+                    llvm::Value* aLocal = builder.CreateLoad(
+                        a.elemType, distElemPtr(a, builder.CreateUDiv(lin, id.L)), "pt.a");
+                    return waveShuffleValue(aLocal, builder.CreateAdd(id.seg, builder.CreateURem(lin, id.L)),
+                                            a.elemType);
+                }, [&](llvm::Value* k) { return builder.CreateAdd(builder.CreateMul(k, id.cpl), j); });
+            });
+            builder.CreateBr(doneBB);
+            builder.SetInsertPoint(doneBB);
+            return true;
+        }
+        if (name == "scaledAccumI32") {
+            if (args.size() != 2) unsupported("CooperativeMatrix.scaledAccumI32 expects (iacc, colS)");
+            CoopMatrixSlot iacc = resolveCoopMatrixArg(args[0].expression);
+            if (!iacc.distributed || !iacc.runtimeLayout || iacc.rows != slot.rows || iacc.cols != slot.cols)
+                unsupported("CooperativeMatrix.scaledAccumI32: iacc must share the receiver's distributed layout");
+            if (slot.use != 2 || iacc.use != 2)
+                unsupported("CooperativeMatrix.scaledAccumI32: accumulator tiles (Use=2) only");
+            if (!slot.elemType->isIntegerTy(32) || !iacc.elemType->isIntegerTy(32))
+                unsupported("CooperativeMatrix.scaledAccumI32: both the receiver and iacc must be int32 "
+                            "accumulators");
+            emitCountedLoopV(n, [&](llvm::Value* i) {
+                llvm::Value* r = nullptr; llvm::Value* c = nullptr;
+                ptRowCol(slot, id, i, r, c);
+                llvm::Value* cs = distColFactor(args[1].expression, c, /*toFp=*/false);
+                llvm::Value* av = builder.CreateLoad(elem, distElemPtr(slot, i), "i32epi.av");
+                llvm::Value* prod = builder.CreateMul(av, cs);
+                llvm::Value* fptr = distElemPtr(iacc, i);
+                llvm::Value* cur = builder.CreateLoad(iacc.elemType, fptr, "i32epi.cur");
+                builder.CreateStore(builder.CreateAdd(cur, prod), fptr);
+            });
+            return true;
+        }
+        if (name == "scaledAccumInto" || name == "rank1Accum" || name == "scaledAccumInto2") {
+            const bool scaled = (name != "rank1Accum");
+            const bool dual = (name == "scaledAccumInto2");
+            const size_t want = dual ? 5 : (scaled ? 3 : 2);
+            if (args.size() != want)
+                unsupported(std::string("CooperativeMatrix.") + name +
+                            (dual ? " expects (facc, rowF, colF, rowG, colG)"
+                                  : (scaled ? " expects (facc, rowF, colF)" : " expects (rowF, colF)")));
+            CoopMatrixSlot facc = slot;
+            if (scaled) {
+                facc = resolveCoopMatrixArg(args[0].expression);
+                if (!facc.distributed || !facc.runtimeLayout || facc.rows != slot.rows || facc.cols != slot.cols)
+                    unsupported("CooperativeMatrix.scaledAccumInto: the float accumulator must share the "
+                                "receiver's distributed layout");
+            }
+            if (slot.use != 2 || facc.use != 2)
+                unsupported(std::string("CooperativeMatrix.") + name + ": accumulator tiles (Use=2) only");
+            if (!facc.elemType->isFloatTy())
+                unsupported(std::string("CooperativeMatrix.") + name + ": the target accumulator must be float32");
+            const size_t ri = scaled ? 1 : 0;
+            llvm::Value* rB = nullptr; llvm::Type* rE = nullptr;
+            if (!resolveBufferBaseOrSlice(args[ri].expression, rB, rE))
+                unsupported(std::string("CooperativeMatrix.") + name + ": rowF must be a Shared<float32> vector");
+            llvm::Value* gB = nullptr; llvm::Type* gE = nullptr;
+            if (dual && !resolveBufferBaseOrSlice(args[ri + 2].expression, gB, gE))
+                unsupported("CooperativeMatrix.scaledAccumInto2: rowG must be a Shared<float32> vector");
+            emitCountedLoopV(n, [&](llvm::Value* i) {
+                llvm::Value* r = nullptr; llvm::Value* c = nullptr;
+                ptRowCol(slot, id, i, r, c);
+                llvm::Value* cv = distColFactor(args[ri + 1].expression, c, /*toFp=*/true);
+                llvm::Value* rv = builder.CreateLoad(
+                    rE, target.bufferElementPtr(builder, mod, rB, rE, builder.CreateZExt(r, i64)), "epi.rf");
+                llvm::Value* term = builder.CreateFMul(rv, cv);
+                if (scaled) {
+                    llvm::Value* mcv = toFloat(builder.CreateLoad(elem, distElemPtr(slot, i)));
+                    term = builder.CreateFMul(term, mcv);
+                }
+                if (dual) {
+                    llvm::Value* gv = distColFactor(args[ri + 3].expression, c, /*toFp=*/true);
+                    llvm::Value* rg = builder.CreateLoad(
+                        gE, target.bufferElementPtr(builder, mod, gB, gE, builder.CreateZExt(r, i64)), "epi.rg");
+                    term = builder.CreateFAdd(term, builder.CreateFMul(rg, gv));
+                }
+                llvm::Value* fptr = distElemPtr(facc, i);
+                llvm::Value* cur = builder.CreateLoad(facc.elemType, fptr, "epi.cur");
+                builder.CreateStore(builder.CreateFAdd(cur, term), fptr);
+            });
+            return true;
+        }
+        return false;
+    }
+
     /**
      * splat / load / store / mma on a tile spread across the wave. Each lane
      * touches its own share, so the work and the scratch both fall by the wave
@@ -6393,6 +6730,8 @@ private:
                                     const std::string& name,
                                     const std::shared_ptr<MethodCallExpression>& mc,
                                     llvm::Value*& result) {
+        if (slot.runtimeLayout && name != "fromWords")
+            return lowerCoopMatrixDistributedAtBuild(slot, name, mc, result);
         // Spike (4A.7): on the vectorizing CPU backend, emit the distributed
         // tile's inner loops unrolled so the work-item loop is innermost for
         // LoopVectorize; NVPTX unrolls too, so the per-lane slices promote to
@@ -7690,6 +8029,7 @@ private:
         std::string tierSig;
         if (takesFragment)
             tierSig = coopDistributeW ? ".w" + std::to_string(coopDistributeW)
+                                          + (coopLayoutFloor ? "f" + std::to_string(coopLayoutFloor) : "")
                                       : (coopStraddleDemote ? ".sw" : ".nat");
         DeviceFnKey key{m.get(), tierSig};
         if (auto it = deviceFns->find(key); it != deviceFns->end()) {
@@ -7733,7 +8073,7 @@ private:
         sub.setDeviceContext(owner, deviceFns);
         sub.setBlockLimit(blockLimit_);
         sub.setStagingSubgroups(stagingSubgroups_);
-        if (takesFragment) sub.inheritCoopState(coopDistributeW, coopStraddleDemote);
+        if (takesFragment) sub.inheritCoopState(coopDistributeW, coopStraddleDemote, coopLayoutFloor);
         sub.lowerBody(m);
 
         (*deviceFns)[key] = hfn;
@@ -8068,9 +8408,10 @@ private:
     // A helper lowered for a caller's fragments takes the caller's tile tier
     // as given: its own tier scan would see no declared tile and decide a
     // different layout for the parameters.
-    void inheritCoopState(uint32_t distributeW, bool straddleDemote) {
+    void inheritCoopState(uint32_t distributeW, bool straddleDemote, uint32_t layoutFloor) {
         coopDistributeW = distributeW;
         coopStraddleDemote = straddleDemote;
+        coopLayoutFloor = layoutFloor;
         inheritedCoopState = true;
     }
 

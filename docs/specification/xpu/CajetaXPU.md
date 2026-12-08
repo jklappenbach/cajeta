@@ -706,10 +706,21 @@ each has proven.
 **Rungs.** On Vulkan, each registered kernel's rung is resolved once, when the
 device opens, from the capabilities the device has and the variants the
 compiler built. `Device.kernelRung(name)` and `KernelManifest.rung()` name it,
-whether or not the kernel ever launches: `native`, `$d2`, `$pt`, `$f2`, or
+whether or not the kernel ever launches: `native`, `$d2`, `$pt`, `$f2`, `$v<N>`
+(a virtual wave, taken first on a device that cannot run the kernel's wave), or
 `refused`. At exit the runtime prints a `rung-row` line per kernel and rung that
 launched, with the count. Under `CAJETA_XPU_RUNG_REPORT=1` it also prints a
 `rung-pick` line for each kernel resolved to anything but `native`.
+
+**The portable tile's width.** `$pt` spreads each tile over 32 lanes where the
+device runs 32-lane subgroups, over 16 or 8 lanes where it runs only those, and
+over 32-lane segments of a wider fixed subgroup. The width is set when the
+pipeline is built, so one image serves every device. Kernels are written for a
+32-thread wave: below 32 lanes each wave holds two or four copies of the tile,
+and only the first copy's lanes own cells (`store`, `elements`, `get`, `set`,
+`row`, `col`), so a per-element update applies once. A kernel that uses
+`WaveVector.ofLane` or `fromWords` needs at least 16 lanes and is refused by
+name on an 8-lane device.
 
 **A route change is gated by the answer alone.** Speed does not gate it. An inference
 library's route change passes only when its greedy walk agrees with the

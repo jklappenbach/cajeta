@@ -3600,6 +3600,53 @@ static int caj_vk_wave_runnable(uint32_t w) {
             || (g_xpu_vk.minSubgroupSize == w && g_xpu_vk.maxSubgroupSize == w));
 }
 
+// The default of SpecId `id`'s OpSpecConstant in a module, or 0 when it declares none.
+static uint32_t caj_vk_spv_spec_default(const void* spirv, uint64_t len, uint32_t id) {
+    const uint32_t* w = (const uint32_t*) spirv;
+    const uint64_t nw = len / 4;
+    uint32_t target = 0;
+    for (uint64_t i = 5; i < nw;) {
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFF;
+        if (wc == 0 || i + wc > nw) return 0;
+        if (op == 71 && wc >= 4 && w[i + 2] == 1 && w[i + 3] == id) target = w[i + 1];
+        if (op == 50 && wc >= 4 && target && w[i + 2] == target) return w[i + 3];
+        if (op == 54) return 0;
+        i += wc;
+    }
+    return 0;
+}
+
+// The "$pt" layout width for a module whose floor is `floor`, with the subgroup width it runs over in `*subgroup`:
+// 32 where 32 runs, else the widest of 16 and 8 that runs, else 32-lane segments of a wider fixed subgroup;
+// CAJETA_XPU_VK_PT_LAYOUT and CAJETA_XPU_VK_PT_SUBGROUP force either. 0 when no width reaches the floor.
+static uint32_t caj_vk_pt_layout(uint32_t floor, uint32_t* subgroup) {
+    const char* fp = getenv("CAJETA_XPU_VK_PT_SUBGROUP");
+    const char* fl = getenv("CAJETA_XPU_VK_PT_LAYOUT");
+    uint32_t P = 0;
+    if (fp && *fp) {
+        uint32_t want = (uint32_t) strtoul(fp, NULL, 10);
+        if (want >= 4 && (want & (want - 1)) == 0 && caj_vk_wave_runnable(want)) P = want;
+        static int said = 0;
+        if (!P && !said) {
+            said = 1;
+            fprintf(stderr, "cajeta.xpu: note: CAJETA_XPU_VK_PT_SUBGROUP=%s: this device cannot pin %s-lane "
+                    "subgroups\n", fp, fp);
+        }
+    }
+    static const uint32_t order[] = {32u, 16u, 8u, 64u, 128u};
+    for (size_t k = 0; !P && k < sizeof(order) / sizeof(order[0]); ++k)
+        if (caj_vk_wave_runnable(order[k])) P = order[k];
+    if (!P) return 0;
+    uint32_t L = P < 32u ? P : 32u;
+    if (fl && *fl) {
+        uint32_t want = (uint32_t) strtoul(fl, NULL, 10);
+        if (want >= 4 && want <= L && (want & (want - 1)) == 0) L = want;
+    }
+    if (L < (floor ? floor : 32u)) return 0;
+    if (subgroup) *subgroup = P;
+    return L;
+}
+
 static struct caj_vk_pipe* caj_vk_pipe_get(
         const void* spirv, uint64_t len, const char* entry,
         const uint8_t* kinds, int n,
@@ -3696,9 +3743,9 @@ static struct caj_vk_pipe* caj_vk_pipe_get(
     {
         // Spec constants: SpecId 0/1/2 = block dims, 3 = dynamic shared length in
         // 4-byte elements, 4+i = user Spec slot i — all baked in at creation.
-        enum { CAJ_VK_FIRST_USER_SPEC_ID = 4, CAJ_VK_LANE_MAP_SPEC_ID = 1000 };
-        uint32_t specData[66];
-        VkSpecializationMapEntry specEntries[66];
+        enum { CAJ_VK_FIRST_USER_SPEC_ID = 4, CAJ_VK_LANE_MAP_SPEC_ID = 1000, CAJ_VK_PT_LAYOUT_SPEC_ID = 1001 };
+        uint32_t specData[67];
+        VkSpecializationMapEntry specEntries[67];
         specData[0] = bx; specData[1] = by; specData[2] = bz;
         specData[3] = sharedBytes / 4u;
         for (int i = 0; i < 4; ++i)
@@ -3715,10 +3762,16 @@ static struct caj_vk_pipe* caj_vk_pipe_get(
         specEntries[4 + nUser] = (VkSpecializationMapEntry){
             CAJ_VK_LANE_MAP_SPEC_ID, (uint32_t) ((4 + nUser) * sizeof(uint32_t)),
             sizeof(uint32_t) };
+        uint32_t ptSubgroup = 0;
+        const uint32_t ptFloor = caj_vk_spv_spec_default(spirv, len, CAJ_VK_PT_LAYOUT_SPEC_ID);
+        const uint32_t ptLayout = ptFloor ? caj_vk_pt_layout(ptFloor, &ptSubgroup) : 0;
+        specData[5 + nUser] = ptLayout ? ptLayout : ptFloor;
+        specEntries[5 + nUser] = (VkSpecializationMapEntry){
+            CAJ_VK_PT_LAYOUT_SPEC_ID, (uint32_t) ((5 + nUser) * sizeof(uint32_t)), sizeof(uint32_t) };
         VkSpecializationInfo specInfo;
-        specInfo.mapEntryCount = (uint32_t) (5 + nUser);
+        specInfo.mapEntryCount = (uint32_t) (6 + nUser);
         specInfo.pMapEntries = specEntries;
-        specInfo.dataSize = (size_t) (5 + nUser) * sizeof(uint32_t);
+        specInfo.dataSize = (size_t) (6 + nUser) * sizeof(uint32_t);
         specInfo.pData = specData;
 
         VkComputePipelineCreateInfo cpci;
@@ -3740,6 +3793,7 @@ static struct caj_vk_pipe* caj_vk_pipe_get(
         const char* virt = entry ? strstr(entry, "$v") : NULL;
         if (virt && virt[2] >= '0' && virt[2] <= '9') declared = atoi(virt + 2);
         if (declared >= 2) want = (uint32_t) declared;
+        else if (ptLayout) want = ptSubgroup;
         else if (entry && strstr(entry, "W64") && g_xpu_vk.maxSubgroupSize >= 64u) want = 64u;
         if (g_xpu_vk.sizeCtlFeature && want >= g_xpu_vk.minSubgroupSize
                 && want <= g_xpu_vk.maxSubgroupSize) {

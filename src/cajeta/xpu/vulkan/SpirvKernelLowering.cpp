@@ -1800,6 +1800,22 @@ public:
     bool coopMatrixStagedElements() const override { return false; }
     bool coopMatrixEpilogueSupported() const override { return false; }
     bool coopMatrixFromWordsSupported() const override { return false; }
+    bool distributedLayoutAtPipelineBuild() const override { return true; }
+    llvm::Value* distributedLayoutWidth(llvm::IRBuilderBase& b, llvm::Module& m, unsigned floor) override {
+        constexpr unsigned kPrivateAS = 10;
+        llvm::Type* i32 = b.getInt32Ty();
+        const std::string gname = "cajeta_spec_" + std::to_string(kPtLayoutSpecId);
+        llvm::GlobalVariable* gv = m.getGlobalVariable(gname, true);
+        if (!gv) {
+            gv = new llvm::GlobalVariable(m, i32, false, llvm::GlobalValue::InternalLinkage,
+                                          llvm::ConstantInt::get(i32, floor), gname, nullptr,
+                                          llvm::GlobalValue::NotThreadLocal, kPrivateAS);
+            gv->setAlignment(llvm::MaybeAlign(4));
+        }
+        llvm::LoadInst* ld = b.CreateLoad(i32, gv, "pt.layout");
+        ld->setVolatile(true);
+        return ld;
+    }
 };
 
 // The "<name>$d2" target: each f16 pair of a dotSum is OpDot, widened and added to the f32

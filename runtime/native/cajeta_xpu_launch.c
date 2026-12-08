@@ -962,6 +962,7 @@ static struct cajeta_xpu_module* caj_vk_runnable_variant_locked(const char* name
 // Resolves `e`'s rung from the device's capabilities and the variants the compiler built. Caller holds the lock.
 static int caj_vk_rung_locked(struct cajeta_xpu_module* e) {
     if (e->vkRung) return e->vkRung;
+    struct cajeta_xpu_module* pe = NULL;
     const char* capName = NULL;
     uint32_t miss = e->image && e->len >= 4
         ? __cajeta_xpu_vk_spv_missing_capability((const uint32_t*) e->image, (size_t) (e->len / 4),
@@ -970,8 +971,9 @@ static int caj_vk_rung_locked(struct cajeta_xpu_module* e) {
     if (!miss)
         e->vkRung = (g_xpu_vk.caps & CAJ_VK_CAP_MIXEDDOT) && caj_vk_runnable_variant_locked(e->name, "$d2")
             ? CAJ_VK_RUNG_D2 : CAJ_VK_RUNG_NATIVE;
-    else if (caj_vk_runnable_variant_locked(e->name, "$pt"))
-        e->vkRung = caj_vk_wave_runnable(32u) ? CAJ_VK_RUNG_PT : CAJ_VK_RUNG_NEEDS32;
+    else if ((pe = caj_vk_runnable_variant_locked(e->name, "$pt")))
+        e->vkRung = caj_vk_pt_layout(caj_vk_spv_spec_default(pe->image, pe->len, 1001u), NULL)
+            ? CAJ_VK_RUNG_PT : CAJ_VK_RUNG_NEEDS32;
     else if (caj_vk_runnable_variant_locked(e->name, "$f2"))
         e->vkRung = CAJ_VK_RUNG_F2;
     else
@@ -1150,12 +1152,17 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
     struct cajeta_xpu_module* d2mod = NULL;
     if (__atomic_load_n(&caj_vk_last_virtual, __ATOMIC_ACQUIRE) == 0 && rung != CAJ_VK_RUNG_NATIVE) {
         if (rung == CAJ_VK_RUNG_NEEDS32) {
+            snprintf(rungName, sizeof(rungName), "%s$pt", launchName);
+            pthread_mutex_lock(&g_xpu_cuda_lock);
+            struct cajeta_xpu_module* pe = cajeta_xpu_find_module(rungName, CAJ_XPU_VULKAN);
+            uint32_t floor = pe && pe->image ? caj_vk_spv_spec_default(pe->image, pe->len, 1001u) : 0;
+            pthread_mutex_unlock(&g_xpu_cuda_lock);
             cajeta_xpu_note_launch_refusal(launchName, CAJ_XPU_VULKAN);
             g_xpu_refusal_reason = 11;
             fprintf(stderr,
                     "cajeta.xpu: [xpu-launch-refused] %s needs the portable tile, which lays "
-                    "the tile out over 32 lanes, and this Vulkan device runs subgroups of %u "
-                    "to %u lanes%s\n", launchName, g_xpu_vk.minSubgroupSize,
+                    "the tile out over at least %u lanes, and this Vulkan device runs subgroups of %u "
+                    "to %u lanes%s\n", launchName, floor ? floor : 32u, g_xpu_vk.minSubgroupSize,
                     g_xpu_vk.maxSubgroupSize, g_xpu_vk.sizeCtlFeature ? "" : " with no size control");
             return;
         }
@@ -1185,9 +1192,19 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
             if (rung != CAJ_VK_RUNG_D2 && cajeta_xpu_first_rung_note(launchName)) {
                 __cajeta_xpu_vk_spv_missing_capability((const uint32_t*) spirv, (size_t) (len / 4), g_xpu_vk.caps,
                                                        &lacked);
+                char how[96] = "f32 pairs (@Float64Pairs)";
+                if (rung == CAJ_VK_RUNG_PT) {
+                    uint32_t P = 0;
+                    uint32_t L = caj_vk_pt_layout(caj_vk_spv_spec_default(vimg, vlen, 1001u), &P);
+                    if (L && P > L)
+                        snprintf(how, sizeof(how), "the portable tile over %u lanes of %u-lane subgroups", L, P);
+                    else if (L)
+                        snprintf(how, sizeof(how), "the portable tile over %u lanes", L);
+                    else
+                        snprintf(how, sizeof(how), "the portable tile");
+                }
                 fprintf(stderr, "cajeta: note: [xpu-rung] %s runs on %s: this device has not enabled %s\n",
-                        launchName, rung == CAJ_VK_RUNG_PT ? "the portable tile" : "f32 pairs (@Float64Pairs)",
-                        lacked ? lacked : "a capability it declares");
+                        launchName, how, lacked ? lacked : "a capability it declares");
             }
             launchName = vn;
             spirv = vimg;

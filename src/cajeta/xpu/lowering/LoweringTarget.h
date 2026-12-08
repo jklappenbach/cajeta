@@ -74,6 +74,8 @@ namespace xpu {
         static constexpr unsigned kFirstUserSpecId = 4;
         /** The SpecId of the device-open lane-map probe's mask (one bit per covered fragment), outside the user range. */
         static constexpr unsigned kLaneMapSpecId = 1000;
+        /** The SpecId of the "$pt" layout width; its default in the module is the narrowest width the kernel allows. */
+        static constexpr unsigned kPtLayoutSpecId = 1001;
         static constexpr uint32_t kLaneMapF32 = 1, kLaneMapI32 = 2, kLaneMapF16 = 4;
         /** The attribute on a staging array some access uses outside a lane-map branch, so the probe's answer cannot drop it. */
         static constexpr const char* kStagingUnconditional = "cajeta.staging-unconditional";
@@ -917,6 +919,14 @@ namespace xpu {
         // needs it to have no frame at all. AMDGPU keeps its loops until the
         // change is measured on a part.
         virtual bool distributedCoopMatrixUnrollsLoops() const { return false; }
+
+        // Whether the distributed tile's layout width is set at pipeline build (the Vulkan "$pt" target), so one
+        // image runs over 8, 16 or 32 lanes; only the first width-wide segment of each 32-thread wave owns cells.
+        virtual bool distributedLayoutAtPipelineBuild() const { return false; }
+        // That width as an i32, at least `floor`; called only where distributedLayoutAtPipelineBuild() is true.
+        virtual llvm::Value* distributedLayoutWidth(llvm::IRBuilderBase&, llvm::Module&, unsigned /*floor*/) {
+            return nullptr;
+        }
 
         // Does a replicated software tile in a `@Wave(width = N)` kernel run once a wave here: one copy
         // of the tile a wave in workgroup-shared memory, its verbs run by the wave's first lane?
