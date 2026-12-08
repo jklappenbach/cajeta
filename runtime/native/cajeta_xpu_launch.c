@@ -859,26 +859,6 @@ static int32_t caj_vk_last_virtual = 0;
 // Whether a SPIR-V module declares a descriptor at `binding` (OpDecorate
 // Binding): a checked `align:` build's fault record sits at the first binding
 // after the kernel's own (kernel-load-alignment 5.2.2).
-// The "<name>$f2" variant (f64 on f32 pairs, gpu-kernel-parity 14.1.2.2) when the compiler built one and this
-// device has every capability it declares; fills `out` with its name and the image.
-static int caj_vk_float64_rung(const char* launchName, char* out, size_t outLen, const void** spirv,
-                               uint64_t* len) {
-    snprintf(out, outLen, "%s$f2", launchName);
-    pthread_mutex_lock(&g_xpu_cuda_lock);
-    struct cajeta_xpu_module* fe = cajeta_xpu_find_module(out, CAJ_XPU_VULKAN);
-    pthread_mutex_unlock(&g_xpu_cuda_lock);
-    const char* lacks = NULL;
-    if (!fe || !fe->image || fe->len < 4 || fe->vkRefused
-            || __cajeta_xpu_vk_spv_missing_capability((const uint32_t*) fe->image, (size_t) (fe->len / 4),
-                                                      g_xpu_vk.caps, &lacks)) {
-        out[0] = 0;
-        return 0;
-    }
-    *spirv = fe->image;
-    *len = fe->len;
-    return 1;
-}
-
 static int caj_vk_declares_binding(const void* spirv, uint64_t len, uint32_t binding) {
     const uint32_t* w = (const uint32_t*) spirv;
     const uint64_t nw = len / 4;
@@ -962,6 +942,110 @@ int32_t __cajeta_xpu_vk_last_virtual_subgroup(void) {
     return __atomic_load_n(&caj_vk_last_virtual, __ATOMIC_ACQUIRE);
 }
 
+// A Vulkan kernel's rung on the open device (gpu-kernel-parity 14.2.1); 0 is unresolved.
+enum { CAJ_VK_RUNG_NATIVE = 1, CAJ_VK_RUNG_D2, CAJ_VK_RUNG_PT, CAJ_VK_RUNG_F2, CAJ_VK_RUNG_NEEDS32,
+       CAJ_VK_RUNG_NONE };
+
+// Whether `name`'s variant `suffix` is registered for Vulkan with every capability this device has.
+static struct cajeta_xpu_module* caj_vk_runnable_variant_locked(const char* name, const char* suffix) {
+    char vn[300];
+    snprintf(vn, sizeof(vn), "%s%s", name, suffix);
+    struct cajeta_xpu_module* v = cajeta_xpu_find_module(vn, CAJ_XPU_VULKAN);
+    const char* lacks = NULL;
+    if (!v || !v->image || v->len < 4
+            || __cajeta_xpu_vk_spv_missing_capability((const uint32_t*) v->image, (size_t) (v->len / 4),
+                                                      g_xpu_vk.caps, &lacks))
+        return NULL;
+    return v;
+}
+
+// Resolves `e`'s rung from the device's capabilities and the variants the compiler built. Caller holds the lock.
+static int caj_vk_rung_locked(struct cajeta_xpu_module* e) {
+    if (e->vkRung) return e->vkRung;
+    const char* capName = NULL;
+    uint32_t miss = e->image && e->len >= 4
+        ? __cajeta_xpu_vk_spv_missing_capability((const uint32_t*) e->image, (size_t) (e->len / 4),
+                                                 g_xpu_vk.caps, &capName)
+        : 0;
+    if (!miss)
+        e->vkRung = (g_xpu_vk.caps & CAJ_VK_CAP_MIXEDDOT) && caj_vk_runnable_variant_locked(e->name, "$d2")
+            ? CAJ_VK_RUNG_D2 : CAJ_VK_RUNG_NATIVE;
+    else if (caj_vk_runnable_variant_locked(e->name, "$pt"))
+        e->vkRung = caj_vk_wave_runnable(32u) ? CAJ_VK_RUNG_PT : CAJ_VK_RUNG_NEEDS32;
+    else if (caj_vk_runnable_variant_locked(e->name, "$f2"))
+        e->vkRung = CAJ_VK_RUNG_F2;
+    else
+        e->vkRung = CAJ_VK_RUNG_NONE;
+    return e->vkRung;
+}
+
+// Whether a registered Vulkan name is a kernel a launch starts from (no rung suffix, or a "$sw" one).
+static int caj_vk_rung_base(const char* name) {
+    const char* d = strrchr(name, '$');
+    return !d || strcmp(d, "$sw") == 0;
+}
+
+static const char* caj_vk_rung_name(int rung) {
+    switch (rung) {
+        case CAJ_VK_RUNG_NATIVE: return "native";
+        case CAJ_VK_RUNG_D2:     return "$d2";
+        case CAJ_VK_RUNG_PT:     return "$pt";
+        case CAJ_VK_RUNG_F2:     return "$f2";
+        case CAJ_VK_RUNG_NEEDS32:
+        case CAJ_VK_RUNG_NONE:   return "refused";
+        default:                 return "";
+    }
+}
+
+// Under CAJETA_XPU_RUNG_REPORT=1, one `rung-pick` line at exit per Vulkan kernel resolved to anything but native.
+static void cajeta_xpu_vk_rung_pick_report(void* arg) {
+    (void) arg;
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    for (int i = 0; i < g_xpu_module_count; ++i) {
+        struct cajeta_xpu_module* m = &g_xpu_modules[i];
+        if (m->backend != CAJ_XPU_VULKAN || !caj_vk_rung_base(m->name) || !m->image || m->len < 4) continue;
+        int r = caj_vk_rung_locked(m);
+        if (r != CAJ_VK_RUNG_NATIVE)
+            fprintf(stderr, "rung-pick\t%s\t%s\n", m->name, caj_vk_rung_name(r));
+    }
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
+}
+
+// At device open: every registered Vulkan kernel's rung. Caller holds the lock.
+static void cajeta_xpu_vk_resolve_rungs_locked(void) {
+    for (int i = 0; i < g_xpu_module_count; ++i)
+        if (g_xpu_modules[i].backend == CAJ_XPU_VULKAN && caj_vk_rung_base(g_xpu_modules[i].name)
+                && g_xpu_modules[i].image && g_xpu_modules[i].len >= 4)
+            caj_vk_rung_locked(&g_xpu_modules[i]);
+    static int reportPushed = 0;
+    const char* rep = getenv("CAJETA_XPU_RUNG_REPORT");
+    if (!reportPushed && rep && rep[0] == '1') {
+        reportPushed = 1;
+        __cajeta_atexit_push(cajeta_xpu_vk_rung_pick_report, NULL);
+    }
+}
+
+/** The rung `name` takes on the active Vulkan device ("native", "$d2", "$pt", "$f2", "refused") into `outArr` (int8[]
+ *  payload at +8); 0 when the active backend is not Vulkan or no such kernel is registered. Selects the backend. */
+int64_t __cajeta_xpu_kernel_rung(void* nameArr, int64_t len, void* outArr, int64_t cap) {
+    if (!nameArr || len <= 0 || len > 255 || !outArr || cap <= 0) return 0;
+    char name[256];
+    memcpy(name, (const char*) nameArr + 8, (size_t) len);
+    name[len] = '\0';
+    const char* r = "";
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    if (cajeta_xpu_select_locked() == CAJ_XPU_VULKAN) {
+        cajeta_xpu_vk_resolve_rungs_locked();
+        struct cajeta_xpu_module* e = cajeta_xpu_find_module(name, CAJ_XPU_VULKAN);
+        if (e && e->image && e->len >= 4) r = caj_vk_rung_name(caj_vk_rung_locked(e));
+    }
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
+    int64_t n = (int64_t) strlen(r);
+    if (n > cap) n = cap;
+    memcpy((char*) outArr + 8, r, (size_t) n);
+    return n;
+}
+
 // Vulkan launch: translate argv into descriptor bindings — buffers to their storage
 // buffers, scalars to transient SSBOs — then dispatch. Vulkan's entry takes no params.
 static void cajeta_xpu_launch_vulkan(const char* kernelName,
@@ -1001,6 +1085,7 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
     struct cajeta_xpu_module* e = cajeta_xpu_find_module(launchName, CAJ_XPU_VULKAN);
     const void* spirv = e ? e->image : NULL;
     uint64_t len = e ? e->len : 0;
+    const int rung = e && spirv && len >= 4 ? caj_vk_rung_locked(e) : 0;
     pthread_mutex_unlock(&g_xpu_cuda_lock);
     if (!spirv || len < 4) {
         cajeta_xpu_note_launch_refusal(launchName, CAJ_XPU_VULKAN);
@@ -1034,81 +1119,58 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
             __atomic_store_n(&caj_vk_last_virtual, (int32_t) sg, __ATOMIC_RELEASE);
         }
     }
-    // A device without a capability the module declares launches the "<name>$pt" variant, the
-    // same kernel on the portable tile, when the compiler built one; the switch is named once.
-    char ptName[160];
-    char f2Name[160];
-    f2Name[0] = 0;
-    if (__atomic_load_n(&caj_vk_last_virtual, __ATOMIC_ACQUIRE) == 0) {
-        const char* capName = NULL;
-        uint32_t missingCap = __cajeta_xpu_vk_spv_missing_capability((const uint32_t*) spirv,
-                                                                    (size_t) (len / 4), g_xpu_vk.caps, &capName);
-        if (missingCap) {
-            snprintf(ptName, sizeof(ptName), "%s$pt", launchName);
-            pthread_mutex_lock(&g_xpu_cuda_lock);
-            struct cajeta_xpu_module* pe = cajeta_xpu_find_module(ptName, CAJ_XPU_VULKAN);
-            pthread_mutex_unlock(&g_xpu_cuda_lock);
-            const char* lacked = capName;
-            const char* ptLacks = NULL;
-            if (pe && pe->image && pe->len >= 4
-                    && !__cajeta_xpu_vk_spv_missing_capability((const uint32_t*) pe->image,
-                                                               (size_t) (pe->len / 4), g_xpu_vk.caps,
-                                                               &ptLacks)) {
-                if (!caj_vk_wave_runnable(32u)) {
-                    cajeta_xpu_note_launch_refusal(launchName, CAJ_XPU_VULKAN);
-                    g_xpu_refusal_reason = 11;
-                    fprintf(stderr,
-                            "cajeta.xpu: [xpu-launch-refused] %s needs the portable tile, which lays "
-                            "the tile out over 32 lanes, and this Vulkan device runs subgroups of %u "
-                            "to %u lanes%s\n", launchName, g_xpu_vk.minSubgroupSize,
-                            g_xpu_vk.maxSubgroupSize, g_xpu_vk.sizeCtlFeature ? "" : " with no size control");
-                    return;
-                }
-                if (cajeta_xpu_first_rung_note(launchName))
-                    fprintf(stderr, "cajeta: note: [xpu-rung] %s runs on the portable tile: this "
-                            "device has not enabled %s\n", launchName, lacked ? lacked : "a capability it declares");
-                launchName = ptName;
-                spirv = pe->image;
-                len = pe->len;
-            } else if (caj_vk_float64_rung(launchName, f2Name, sizeof(f2Name), &spirv, &len)) {
-                if (cajeta_xpu_first_rung_note(launchName))
-                    fprintf(stderr, "cajeta: note: [xpu-rung] %s runs on f32 pairs (@Float64Pairs): this "
-                            "device has not enabled %s\n", launchName, lacked ? lacked : "Float64");
-                launchName = f2Name;
-            } else {
-                cajeta_xpu_note_launch_refusal(launchName, CAJ_XPU_VULKAN);
-                g_xpu_refusal_reason = 12;
-                g_xpu_refusal_detail[0] = (int64_t) missingCap;
-                fprintf(stderr,
-                        "cajeta.xpu: [xpu-launch-refused] %s declares SPIR-V capability %s (%u), which "
-                        "this Vulkan device has not enabled, and no rung keeps its results\n",
-                        launchName, lacked ? lacked : "?", (unsigned) missingCap);
-                return;
-            }
-        }
-    }
-    // A device with the mixed-float dot launches the "<name>$d2" variant, whose f16 dotSum
-    // pairs are one OpFDot2MixAcc32VALVE each, when the compiler built one and it builds.
-    char d2Name[160];
+    // The rung resolved at device open: "<name>$pt" (the portable tile) or "<name>$f2" (f32 pairs) for a device
+    // lacking a capability the module declares, "<name>$d2" for one with the mixed-float dot.
+    char rungName[300];
     const char* baseName = launchName;
     const void* baseSpirv = spirv;
     uint64_t baseLen = len;
     struct cajeta_xpu_module* d2mod = NULL;
-    if (__atomic_load_n(&caj_vk_last_virtual, __ATOMIC_ACQUIRE) == 0
-            && (g_xpu_vk.caps & CAJ_VK_CAP_MIXEDDOT) && launchName != ptName && launchName != f2Name) {
-        snprintf(d2Name, sizeof(d2Name), "%s$d2", launchName);
+    if (__atomic_load_n(&caj_vk_last_virtual, __ATOMIC_ACQUIRE) == 0 && rung != CAJ_VK_RUNG_NATIVE) {
+        if (rung == CAJ_VK_RUNG_NEEDS32) {
+            cajeta_xpu_note_launch_refusal(launchName, CAJ_XPU_VULKAN);
+            g_xpu_refusal_reason = 11;
+            fprintf(stderr,
+                    "cajeta.xpu: [xpu-launch-refused] %s needs the portable tile, which lays "
+                    "the tile out over 32 lanes, and this Vulkan device runs subgroups of %u "
+                    "to %u lanes%s\n", launchName, g_xpu_vk.minSubgroupSize,
+                    g_xpu_vk.maxSubgroupSize, g_xpu_vk.sizeCtlFeature ? "" : " with no size control");
+            return;
+        }
+        const char* lacked = NULL;
+        if (rung == CAJ_VK_RUNG_NONE) {
+            const uint32_t missingCap = __cajeta_xpu_vk_spv_missing_capability(
+                (const uint32_t*) spirv, (size_t) (len / 4), g_xpu_vk.caps, &lacked);
+            cajeta_xpu_note_launch_refusal(launchName, CAJ_XPU_VULKAN);
+            g_xpu_refusal_reason = 12;
+            g_xpu_refusal_detail[0] = (int64_t) missingCap;
+            fprintf(stderr,
+                    "cajeta.xpu: [xpu-launch-refused] %s declares SPIR-V capability %s (%u), which "
+                    "this Vulkan device has not enabled, and no rung keeps its results\n",
+                    launchName, lacked ? lacked : "?", (unsigned) missingCap);
+            return;
+        }
+        char* vn = rungName;
+        snprintf(vn, sizeof(rungName), "%s%s", launchName,
+                 rung == CAJ_VK_RUNG_PT ? "$pt" : rung == CAJ_VK_RUNG_F2 ? "$f2" : "$d2");
         pthread_mutex_lock(&g_xpu_cuda_lock);
-        struct cajeta_xpu_module* de = cajeta_xpu_find_module(d2Name, CAJ_XPU_VULKAN);
+        struct cajeta_xpu_module* ve = cajeta_xpu_find_module(vn, CAJ_XPU_VULKAN);
+        const int refused = ve ? ve->vkRefused : 1;
+        const void* vimg = ve ? ve->image : NULL;
+        const uint64_t vlen = ve ? ve->len : 0;
         pthread_mutex_unlock(&g_xpu_cuda_lock);
-        const char* d2Lacks = NULL;
-        if (de && de->image && de->len >= 4 && !de->vkRefused
-                && !__cajeta_xpu_vk_spv_missing_capability((const uint32_t*) de->image,
-                                                           (size_t) (de->len / 4), g_xpu_vk.caps,
-                                                           &d2Lacks)) {
-            launchName = d2Name;
-            spirv = de->image;
-            len = de->len;
-            d2mod = de;
+        if (vimg && vlen >= 4 && !(rung == CAJ_VK_RUNG_D2 && refused)) {
+            if (rung != CAJ_VK_RUNG_D2 && cajeta_xpu_first_rung_note(launchName)) {
+                __cajeta_xpu_vk_spv_missing_capability((const uint32_t*) spirv, (size_t) (len / 4), g_xpu_vk.caps,
+                                                       &lacked);
+                fprintf(stderr, "cajeta: note: [xpu-rung] %s runs on %s: this device has not enabled %s\n",
+                        launchName, rung == CAJ_VK_RUNG_PT ? "the portable tile" : "f32 pairs (@Float64Pairs)",
+                        lacked ? lacked : "a capability it declares");
+            }
+            launchName = vn;
+            spirv = vimg;
+            len = vlen;
+            if (rung == CAJ_VK_RUNG_D2) d2mod = ve;
         }
     }
     if (declaredWave >= 2 && !caj_vk_wave_runnable((uint32_t) declaredWave)) {
@@ -1559,6 +1621,14 @@ static void cajeta_xpu_register_module_impl(const char* kernelName,
         e->lastSpecCount = -1;
         e->placeState = 0;
         e->vkRefused = 0;
+        e->vkRung = 0;
+        const char* cut = strrchr(kernelName, '$');
+        if (cut) {
+            char base[256];
+            snprintf(base, sizeof(base), "%.*s", (int) (cut - kernelName), kernelName);
+            struct cajeta_xpu_module* b = cajeta_xpu_find_module(base, backend);
+            if (b) b->vkRung = 0;
+        }
     }
     g_xpu_registry_gen++;
     pthread_mutex_unlock(&g_xpu_cuda_lock);

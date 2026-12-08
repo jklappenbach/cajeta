@@ -421,6 +421,8 @@ static void caj_vk_buffer_sharing(VkBufferCreateInfo* bci) {
 
 static void caj_vk_lane_map_ready(void);
 
+static void cajeta_xpu_vk_resolve_rungs_locked(void);
+
 static int cajeta_xpu_vulkan_init_locked(void) {
     if (g_xpu_vk.loaded == 1) return 1;
     if (g_xpu_vk.loaded == -1) return 0;
@@ -1498,6 +1500,7 @@ static int cajeta_xpu_vulkan_init_locked(void) {
     }
     g_xpu_vk.loaded = 1;
     g_xpu_vk.laneMapDone = (g_xpu_vk.caps & CAJ_VK_CAP_COOPMAT) ? 0 : 1;
+    cajeta_xpu_vk_resolve_rungs_locked();
     return 1;
 }
 

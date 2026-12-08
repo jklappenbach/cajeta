@@ -26,6 +26,8 @@ struct cajeta_xpu_module {
     // A Vulkan "$d2" variant whose pipeline would not build (a validation layer that
     // predates the mixed-float dot refuses it): launches take the base kernel.
     int vkRefused;
+    // The Vulkan rung this kernel takes on the open device (CAJ_VK_RUNG_*), 0 until resolved.
+    int vkRung;
 };
 // An overflow is reported at registration (cajeta_xpu_register_module_impl).
 #define CAJETA_XPU_MAX_MODULES 1024
@@ -704,12 +706,12 @@ int64_t __cajeta_xpu_kernel_registry_name(int32_t index, void* outArr, int64_t c
     return (int64_t) len;
 }
 
-// Whether name[from, to) is a suffix the launcher appends: "sw", "pt", "d2" or "v<digits>".
+// Whether name[from, to) is a suffix the launcher appends: "sw", "pt", "d2", "f2" or "v<digits>".
 static int cajeta_xpu_variant_suffix(const char* name, int64_t from, int64_t to) {
     int64_t n = to - from;
     const char* s = name + from;
     if (n == 2 && ((s[0] == 's' && s[1] == 'w') || (s[0] == 'p' && s[1] == 't')
-                   || (s[0] == 'd' && s[1] == '2'))) return 1;
+                   || (s[0] == 'd' && s[1] == '2') || (s[0] == 'f' && s[1] == '2'))) return 1;
     if (n < 2 || s[0] != 'v') return 0;
     for (int64_t i = 1; i < n; ++i) if (s[i] < '0' || s[i] > '9') return 0;
     return 1;

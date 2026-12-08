@@ -507,7 +507,7 @@ report.
 | clocks and bandwidth | `clockKHz()`, `memoryClockKHz()`, `memoryBusWidthBits()`, `peakBandwidthGBps()` |
 | identity and neighbours | `uuid()`, `driverVersion()`, `foreignLoadPercent()` |
 | capabilities | `supports(Capability)`, from the driver: see the table below |
-| the registry | `kernelAvailable(name)`, `kernelUsable(name)`, `kernelUnusableReason(name)`, `registeredKernelCount()`, `registeredKernel(i)`, `variantBase(name)`, `kernelLaunchCount(name)`, `launchFailures()`, `checkLaunch()` |
+| the registry | `kernelAvailable(name)`, `kernelUsable(name)`, `kernelUnusableReason(name)`, `registeredKernelCount()`, `registeredKernel(i)`, `variantBase(name)`, `kernelRung(name)`, `rungLaunches(name, rung)`, `kernelLaunchCount(name)`, `launchFailures()`, `checkLaunch()` |
 
 `Device.supports(Capability)` answers for the active device. A program reads it after its
 first device touch (a launch or an allocation): before that no backend is active and every
@@ -702,6 +702,14 @@ value-checked, or excused by name against a plan item. A compiler variant
 (`$vN`, `$sw`, `$pt`, `$d2`, `$f2`) is counted against the kernel that
 `Device.variantBase` names. A kernel that ran is not thereby covered. The committed tables per backend are the record of what
 each has proven.
+
+**Rungs.** On Vulkan, each registered kernel's rung is resolved once, when the
+device opens, from the capabilities the device has and the variants the
+compiler built. `Device.kernelRung(name)` and `KernelManifest.rung()` name it,
+whether or not the kernel ever launches: `native`, `$d2`, `$pt`, `$f2`, or
+`refused`. At exit the runtime prints a `rung-row` line per kernel and rung that
+launched, with the count. Under `CAJETA_XPU_RUNG_REPORT=1` it also prints a
+`rung-pick` line for each kernel resolved to anything but `native`.
 
 **A route change is gated by the answer alone.** Speed does not gate it. An inference
 library's route change passes only when its greedy walk agrees with the
