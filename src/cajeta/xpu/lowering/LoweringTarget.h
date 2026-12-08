@@ -927,6 +927,8 @@ namespace xpu {
         virtual llvm::Value* distributedLayoutWidth(llvm::IRBuilderBase&, llvm::Module&, unsigned /*floor*/) {
             return nullptr;
         }
+        // Raises the module's narrowest allowed layout width to `floor`.
+        virtual void raiseDistributedLayoutFloor(llvm::Module&, unsigned /*floor*/) {}
 
         // Does a replicated software tile in a `@Wave(width = N)` kernel run once a wave here: one copy
         // of the tile a wave in workgroup-shared memory, its verbs run by the wave's first lane?

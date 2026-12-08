@@ -720,7 +720,9 @@ pipeline is built, so one image serves every device. Kernels are written for a
 and only the first copy's lanes own cells (`store`, `elements`, `get`, `set`,
 `row`, `col`), so a per-element update applies once. A kernel that uses
 `WaveVector.ofLane` or `fromWords` needs at least 16 lanes and is refused by
-name on an 8-lane device.
+name on an 8-lane device. A kernel that stores a tile into `Shared` memory
+needs 32: its other lanes may read the cells back with no barrier, which holds
+only while the whole wave is one subgroup.
 
 **A route change is gated by the answer alone.** Speed does not gate it. An inference
 library's route change passes only when its greedy walk agrees with the

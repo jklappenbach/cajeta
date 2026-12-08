@@ -6502,7 +6502,8 @@ private:
         builder.SetInsertPoint(after);
     }
 
-    /** The distributed verbs over a layout width set at pipeline build; false for a verb it does not lower. mma reads
+    /** The distributed verbs over a layout width set at pipeline build; false for a verb it does not lower. A store
+     *  into Shared memory raises the floor to 32: the kernel's other lanes may read it with no barrier. mma reads
      *  A[row][k] at element i of lane g*K + k at 16 lanes or more, else element (rr*K + k) / L of lane (rr*K + k) % L;
      *  both forms are emitted and the build-time width leaves one. */
     bool lowerCoopMatrixDistributedAtBuild(const CoopMatrixSlot& slot, const std::string& name,
@@ -6587,6 +6588,8 @@ private:
             };
             if (isLoad) cells();
             else ptOwnerOnly(id, cells);
+            if (!isLoad && base->getType()->isPointerTy() && base->getType()->getPointerAddressSpace() == kSharedAS)
+                target.raiseDistributedLayoutFloor(mod, 32);
             return true;
         }
         if (name == "mma") {

@@ -1816,6 +1816,13 @@ public:
         ld->setVolatile(true);
         return ld;
     }
+    void raiseDistributedLayoutFloor(llvm::Module& m, unsigned floor) override {
+        llvm::GlobalVariable* gv = m.getGlobalVariable("cajeta_spec_" + std::to_string(kPtLayoutSpecId), true);
+        if (!gv) return;
+        auto* cur = llvm::dyn_cast<llvm::ConstantInt>(gv->getInitializer());
+        if (cur && cur->getZExtValue() >= floor) return;
+        gv->setInitializer(llvm::ConstantInt::get(gv->getValueType(), floor));
+    }
 };
 
 // The "<name>$d2" target: each f16 pair of a dotSum is OpDot, widened and added to the f32
