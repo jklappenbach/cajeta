@@ -1241,9 +1241,15 @@ public:
         llvm::DominatorTree dt(src_);
         llvm::PostDominatorTree pdt(src_);
         llvm::LoopInfo li(dt);
+        li_ = &li;
         analyse(dt, pdt, li);
         if (!findRegions(dt, pdt, li, whyNot)) return false;
         if (!emit(whyNot)) return false;
+        if (maskedTerminator_) {
+            *whyNot = std::string("a ") + maskedTerminator_->getOpcodeName() + " in a masked region, or a loop with "
+                      "no single latch";
+            return false;
+        }
         if (regionEscape_) {
             *whyNot = "a lane-divergent region with an edge out other than at its exit";
             return false;
@@ -1259,7 +1265,12 @@ public:
             std::string t;
             llvm::raw_string_ostream os(t);
             unmapped_->print(os);
-            *whyNot = "an operand with no lockstep value in `" + t + "`";
+            os << "` (operand ";
+            if (unmappedOp_) unmappedOp_->printAsOperand(os, false);
+            if (auto* oi = llvm::dyn_cast_or_null<llvm::Instruction>(unmappedOp_))
+                os << " in " << oi->getParent()->getName();
+            os << ")";
+            *whyNot = "an operand with no lockstep value in `" + t;
             return false;
         }
         return true;
@@ -1271,7 +1282,9 @@ private:
         std::vector<llvm::BasicBlock*> entries;   // the region blocks `from` branches to
         llvm::BasicBlock* exit;                   // the immediate post-dominator; not in the region
         std::set<llvm::BasicBlock*> blocks;
+        bool masked = false;                      // holds a wave op or barrier: linearized under lane masks
     };
+    using Mask = std::vector<llvm::Value*>;
 
     bool varies(const llvm::Value* v) const { return varying_.count(v) != 0; }
 
@@ -1416,10 +1429,7 @@ private:
                 *whyNot = "a lane-dependent branch with no common exit";
                 return false;
             }
-            if (regionHasWaveOrBarrier(r.blocks)) {
-                *whyNot = "a wave op or barrier under lane-divergent control flow";
-                return false;
-            }
+            r.masked = regionHasWaveOrBarrier(r.blocks);
             for (llvm::BasicBlock* b : r.blocks) inRegion_.insert(b);
             regionFrom_[r.from] = regions_.size();
             regions_.push_back(std::move(r));
@@ -1438,9 +1448,9 @@ private:
 
     llvm::Value* lane(llvm::Value* v, unsigned k) {
         if (auto* a = llvm::dyn_cast<llvm::Argument>(v)) return argValue(a, k);
-        if (!varies(v)) return uni(v);
         auto it = lanes_.find(v);
-        return it == lanes_.end() ? nullptr : it->second[k];
+        if (it != lanes_.end()) return it->second[k];
+        return uni(v);
     }
 
     // The slot function's coordinates: (slot, tid.y, tid.z, ctaid xyz, ntid xyz, nctaid xyz) as the slot loop passed.
@@ -1463,6 +1473,7 @@ private:
             llvm::Value* nv = k < 0 ? uni(op) : lane(op, (unsigned) k);
             if (!nv) {
                 unmapped_ = in;
+                unmappedOp_ = op;
                 nv = llvm::PoisonValue::get(op->getType());
             }
             c->setOperand(i, nv);
@@ -1624,6 +1635,348 @@ private:
                     }
     }
 
+    // ---- lane masks (9.2.7.4) ---------------------------------------- //
+    Mask allOn() const { return Mask(c_, llvm::ConstantInt::getTrue(ctx_)); }
+
+    Mask lanesOf(llvm::Value* cond) {
+        Mask m(c_);
+        for (unsigned k = 0; k < c_; ++k) {
+            llvm::Value* v = lane(cond, k);
+            if (!v) { unmappedValue_ = cond; v = llvm::ConstantInt::getFalse(ctx_); }
+            m[k] = v;
+        }
+        return m;
+    }
+
+    Mask andM(llvm::IRBuilder<>& b, const Mask& x, const Mask& y) {
+        Mask m(c_);
+        for (unsigned k = 0; k < c_; ++k) m[k] = b.CreateAnd(x[k], y[k]);
+        return m;
+    }
+    Mask orM(llvm::IRBuilder<>& b, const Mask& x, const Mask& y) {
+        Mask m(c_);
+        for (unsigned k = 0; k < c_; ++k) m[k] = b.CreateOr(x[k], y[k]);
+        return m;
+    }
+    Mask notM(llvm::IRBuilder<>& b, const Mask& x) {
+        Mask m(c_);
+        for (unsigned k = 0; k < c_; ++k) m[k] = b.CreateNot(x[k]);
+        return m;
+    }
+    llvm::Value* anyOf(llvm::IRBuilder<>& b, const Mask& x) {
+        llvm::Value* r = x[0];
+        for (unsigned k = 1; k < c_; ++k) r = b.CreateOr(r, x[k]);
+        return r;
+    }
+
+    // `body` once a lane whose mask bit is set, in lane order; each result (poison where the lane is off).
+    std::vector<llvm::Value*> guardedLanes(llvm::IRBuilder<>& b, const Mask& m, llvm::Type* ty,
+                                           const std::function<llvm::Value*(llvm::IRBuilder<>&, unsigned)>& body) {
+        std::vector<llvm::Value*> out(c_, nullptr);
+        for (unsigned k = 0; k < c_; ++k) {
+            llvm::BasicBlock* cur = b.GetInsertBlock();
+            llvm::BasicBlock* on = llvm::BasicBlock::Create(ctx_, "m.on", &dst_);
+            llvm::BasicBlock* join = llvm::BasicBlock::Create(ctx_, "m.join", &dst_);
+            b.CreateCondBr(m[k], on, join);
+            b.SetInsertPoint(on);
+            llvm::Value* r = body(b, k);
+            llvm::BasicBlock* onEnd = b.GetInsertBlock();
+            b.CreateBr(join);
+            b.SetInsertPoint(join);
+            if (!ty->isVoidTy()) {
+                llvm::PHINode* phi = b.CreatePHI(ty, 2);
+                phi->addIncoming(r, onEnd);
+                phi->addIncoming(llvm::PoisonValue::get(ty), cur);
+                out[k] = phi;
+            }
+        }
+        return out;
+    }
+
+    // `body` once when any lane's mask bit is set; its result (poison when none is).
+    llvm::Value* guardedOnce(llvm::IRBuilder<>& b, const Mask& m, llvm::Type* ty,
+                             const std::function<llvm::Value*(llvm::IRBuilder<>&)>& body) {
+        llvm::BasicBlock* cur = b.GetInsertBlock();
+        llvm::BasicBlock* on = llvm::BasicBlock::Create(ctx_, "m.any", &dst_);
+        llvm::BasicBlock* join = llvm::BasicBlock::Create(ctx_, "m.anyjoin", &dst_);
+        b.CreateCondBr(anyOf(b, m), on, join);
+        b.SetInsertPoint(on);
+        llvm::Value* r = body(b);
+        llvm::BasicBlock* onEnd = b.GetInsertBlock();
+        b.CreateBr(join);
+        b.SetInsertPoint(join);
+        if (ty->isVoidTy()) return nullptr;
+        llvm::PHINode* phi = b.CreatePHI(ty, 2);
+        phi->addIncoming(r, onEnd);
+        phi->addIncoming(llvm::PoisonValue::get(ty), cur);
+        return phi;
+    }
+
+    void setLanes(llvm::Value* v, std::vector<llvm::Value*> ls) {
+        varying_.insert(v);
+        lanes_[v] = std::move(ls);
+    }
+
+    // `in` under mask `m`: memory, atomics and calls only on set lanes; wave ops through their masked variants.
+    void emitMaskedInst(llvm::IRBuilder<>& b, llvm::Instruction* in, const Mask& m) {
+        auto anyVaries = [&]() {
+            for (llvm::Value* op : in->operands())
+                if (varies(op)) return true;
+            return false;
+        };
+        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(in)) {
+            if (varies(ld->getPointerOperand()) || varies(ld)) {
+                setLanes(ld, guardedLanes(b, m, ld->getType(), [&](llvm::IRBuilder<>& lb, unsigned k) {
+                    return cloneAt(lb, ld, (int) k);
+                }));
+            } else {
+                uni_[ld] = guardedOnce(b, m, ld->getType(), [&](llvm::IRBuilder<>& lb) {
+                    return cloneAt(lb, ld, -1);
+                });
+            }
+            return;
+        }
+        if (llvm::isa<llvm::StoreInst>(in) || llvm::isa<llvm::AtomicRMWInst>(in)
+                || llvm::isa<llvm::AtomicCmpXchgInst>(in)) {
+            const bool perLane = anyVaries() || !llvm::isa<llvm::StoreInst>(in);
+            if (perLane) {
+                auto r = guardedLanes(b, m, in->getType(), [&](llvm::IRBuilder<>& lb, unsigned k) {
+                    return cloneAt(lb, in, (int) k);
+                });
+                if (!in->getType()->isVoidTy()) setLanes(in, r);
+            } else {
+                guardedOnce(b, m, in->getType(), [&](llvm::IRBuilder<>& lb) { return cloneAt(lb, in, -1); });
+            }
+            return;
+        }
+        if (auto* cl = llvm::dyn_cast<llvm::CallInst>(in)) {
+            llvm::Function* cf = cl->getCalledFunction();
+            if (cf && isVirtualStub(cf)) {
+                std::vector<llvm::Value*> args;
+                for (llvm::Value* a : cl->args()) args.push_back(vectorOf(b, a));
+                auto* mt = llvm::FixedVectorType::get(llvm::Type::getInt1Ty(ctx_), c_);
+                llvm::Value* mv = llvm::PoisonValue::get(mt);
+                for (unsigned k = 0; k < c_; ++k) mv = b.CreateInsertElement(mv, m[k], uint64_t(k));
+                args.push_back(mv);
+                variantOf(cf);
+                llvm::Function* mk = m_.getFunction(cf->getName().str() + "_Mv" + std::to_string(c_));
+                llvm::Value* r = b.CreateCall(mk, args, cl->getName());
+                std::vector<llvm::Value*> ls;
+                for (unsigned k = 0; k < c_; ++k) ls.push_back(b.CreateExtractElement(r, uint64_t(k)));
+                setLanes(cl, ls);
+                return;
+            }
+            if (isBarrierMarker(cf)) {
+                emitLockstep(b, in);
+                return;
+            }
+            if (cf && !cf->isIntrinsic()) {
+                auto r = guardedLanes(b, m, in->getType(), [&](llvm::IRBuilder<>& lb, unsigned k) {
+                    return cloneAt(lb, in, (int) k);
+                });
+                if (!in->getType()->isVoidTy()) setLanes(in, r);
+                return;
+            }
+        }
+        emitLockstep(b, in);
+    }
+
+    void addEdge(llvm::IRBuilder<>& b, llvm::BasicBlock* y, llvm::BasicBlock* x, const Mask& m) {
+        edgeM_[{y, x}] = m;
+        if (!loopStack_.empty() && loopStack_.back()->contains(y) && !loopStack_.back()->contains(x)) return;
+        auto it = blockM_.find(x);
+        blockM_[x] = it == blockM_.end() ? m : orM(b, it->second, m);
+    }
+
+    // The lane values of `phi` in block `x`: for each lane, the incoming value along the edge that lane took.
+    std::vector<llvm::Value*> joinLanes(llvm::IRBuilder<>& b, llvm::PHINode* phi, llvm::BasicBlock* x) {
+        std::vector<llvm::Value*> out(c_);
+        for (unsigned k = 0; k < c_; ++k) {
+            llvm::Value* r = llvm::PoisonValue::get(phi->getType());
+            for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+                llvm::BasicBlock* y = phi->getIncomingBlock(i);
+                auto em = edgeM_.find({y, x});
+                if (em == edgeM_.end()) continue;
+                auto ov = edgeVal_.find({phi, y});
+                llvm::Value* v = ov != edgeVal_.end() ? ov->second[k] : lane(phi->getIncomingValue(i), k);
+                if (!v) { unmappedValue_ = phi->getIncomingValue(i); continue; }
+                r = b.CreateSelect(em->second[k], v, r);
+            }
+            out[k] = r;
+        }
+        return out;
+    }
+
+    void emitMaskedBlock(llvm::IRBuilder<>& b, llvm::BasicBlock* x, const std::set<llvm::BasicBlock*>& scope,
+                         llvm::BasicBlock* exit) {
+        Mask m = blockM_.count(x) ? blockM_[x] : Mask(c_, llvm::ConstantInt::getFalse(ctx_));
+        for (llvm::Instruction& in : *x) {
+            if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&in)) {
+                if (!lanes_.count(phi)) setLanes(phi, joinLanes(b, phi, x));
+                continue;
+            }
+            if (in.isTerminator()) break;
+            emitMaskedInst(b, &in, m);
+        }
+        auto* br = llvm::dyn_cast<llvm::BranchInst>(x->getTerminator());
+        if (!br) { maskedTerminator_ = x->getTerminator(); return; }
+        if (!br->isConditional()) {
+            addEdge(b, x, br->getSuccessor(0), m);
+            return;
+        }
+        Mask c = lanesOf(br->getCondition());
+        addEdge(b, x, br->getSuccessor(0), andM(b, m, c));
+        addEdge(b, x, br->getSuccessor(1), andM(b, m, notM(b, c)));
+        (void) scope;
+        (void) exit;
+    }
+
+    void emitMaskedSeq(llvm::IRBuilder<>& b, const std::set<llvm::BasicBlock*>& scope, llvm::BasicBlock* exit,
+                       llvm::Loop* within) {
+        llvm::ReversePostOrderTraversal<llvm::Function*> rpo(&src_);
+        std::set<llvm::BasicBlock*> done;
+        for (llvm::BasicBlock* x : rpo) {
+            if (!scope.count(x) || done.count(x)) continue;
+            llvm::Loop* outer = nullptr;
+            for (llvm::Loop* l = li_->getLoopFor(x); l && l != within; l = l->getParentLoop())
+                if (scope.count(l->getHeader())) outer = l;
+            if (outer && outer->getHeader() == x) {
+                emitMaskedLoop(b, outer, scope, exit);
+                for (llvm::BasicBlock* lb : outer->blocks()) done.insert(lb);
+                continue;
+            }
+            if (outer) continue;
+            emitMaskedBlock(b, x, scope, exit);
+            done.insert(x);
+        }
+    }
+
+    // Loop `l` under masks: it runs while any lane is active; a lane's exit and the values it leaves with are kept
+    // from the iteration it left.
+    void emitMaskedLoop(llvm::IRBuilder<>& b, llvm::Loop* l, const std::set<llvm::BasicBlock*>& scope,
+                        llvm::BasicBlock* exit) {
+        llvm::BasicBlock* header = l->getHeader();
+        llvm::BasicBlock* latch = l->getLoopLatch();
+        if (!latch) { maskedTerminator_ = header->getTerminator(); return; }
+        Mask entry = blockM_.count(header) ? blockM_[header] : Mask(c_, llvm::ConstantInt::getFalse(ctx_));
+        llvm::BasicBlock* pre = b.GetInsertBlock();
+        llvm::BasicBlock* hd = llvm::BasicBlock::Create(ctx_, "ml.head", &dst_);
+        b.CreateBr(hd);
+        b.SetInsertPoint(hd);
+        llvm::Type* i1 = llvm::Type::getInt1Ty(ctx_);
+        Mask active(c_);
+        std::vector<llvm::PHINode*> activePhi(c_);
+        for (unsigned k = 0; k < c_; ++k) {
+            activePhi[k] = b.CreatePHI(i1, 2, "ml.active");
+            activePhi[k]->addIncoming(entry[k], pre);
+            active[k] = activePhi[k];
+        }
+        struct HeaderPhi { llvm::PHINode* src; std::vector<llvm::PHINode*> lanes; };
+        std::vector<HeaderPhi> hphis;
+        for (llvm::PHINode& p : header->phis()) {
+            HeaderPhi h{&p, {}};
+            for (unsigned k = 0; k < c_; ++k) {
+                llvm::PHINode* np = b.CreatePHI(p.getType(), 2, p.getName());
+                for (unsigned i = 0; i < p.getNumIncomingValues(); ++i)
+                    if (!l->contains(p.getIncomingBlock(i))) {
+                        llvm::Value* v = lane(p.getIncomingValue(i), k);
+                        np->addIncoming(v ? v : llvm::PoisonValue::get(p.getType()), pre);
+                    }
+                h.lanes.push_back(np);
+            }
+            setLanes(&p, std::vector<llvm::Value*>(h.lanes.begin(), h.lanes.end()));
+            hphis.push_back(h);
+        }
+        llvm::SmallVector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>, 4> exits;
+        l->getExitEdges(exits);
+        struct ExitAcc { llvm::BasicBlock* y; llvm::BasicBlock* e; std::vector<llvm::PHINode*> mask;
+                         std::vector<std::pair<llvm::PHINode*, std::vector<llvm::PHINode*>>> vals; };
+        std::vector<ExitAcc> accs;
+        for (auto& [y, e] : exits) {
+            ExitAcc a{y, e, {}, {}};
+            for (unsigned k = 0; k < c_; ++k) {
+                llvm::PHINode* pm = b.CreatePHI(i1, 2, "ml.left");
+                pm->addIncoming(llvm::ConstantInt::getFalse(ctx_), pre);
+                a.mask.push_back(pm);
+            }
+            for (llvm::PHINode& p : e->phis()) {
+                std::vector<llvm::PHINode*> v;
+                for (unsigned k = 0; k < c_; ++k) {
+                    llvm::PHINode* pv = b.CreatePHI(p.getType(), 2, p.getName() + ".left");
+                    pv->addIncoming(llvm::PoisonValue::get(p.getType()), pre);
+                    v.push_back(pv);
+                }
+                a.vals.push_back({&p, v});
+            }
+            accs.push_back(std::move(a));
+        }
+        blockM_[header] = active;
+        loopStack_.push_back(l);
+        std::set<llvm::BasicBlock*> body(l->block_begin(), l->block_end());
+        for (llvm::BasicBlock* bb : body) if (bb != header) blockM_.erase(bb);
+        emitMaskedSeq(b, body, header, l);
+        loopStack_.pop_back();
+        Mask cont = edgeM_.count({latch, header}) ? edgeM_[{latch, header}] : Mask(c_, llvm::ConstantInt::getFalse(ctx_));
+        llvm::BasicBlock* tail = b.GetInsertBlock();
+        for (unsigned k = 0; k < c_; ++k) activePhi[k]->addIncoming(cont[k], tail);
+        for (HeaderPhi& h : hphis)
+            for (unsigned k = 0; k < c_; ++k) {
+                llvm::Value* v = lane(h.src->getIncomingValueForBlock(latch), k);
+                h.lanes[k]->addIncoming(v ? v : llvm::PoisonValue::get(h.src->getType()), tail);
+            }
+        std::vector<Mask> finalMask;
+        std::vector<std::vector<std::vector<llvm::Value*>>> finalVals;
+        for (ExitAcc& a : accs) {
+            Mask now = edgeM_.count({a.y, a.e}) ? edgeM_[{a.y, a.e}] : Mask(c_, llvm::ConstantInt::getFalse(ctx_));
+            Mask fm(c_);
+            for (unsigned k = 0; k < c_; ++k) {
+                fm[k] = b.CreateOr(a.mask[k], now[k]);
+                a.mask[k]->addIncoming(fm[k], tail);
+            }
+            std::vector<std::vector<llvm::Value*>> fv;
+            for (auto& [p, v] : a.vals) {
+                std::vector<llvm::Value*> lanesNow(c_);
+                for (unsigned k = 0; k < c_; ++k) {
+                    llvm::Value* x = lane(p->getIncomingValueForBlock(a.y), k);
+                    if (!x) x = llvm::PoisonValue::get(p->getType());
+                    lanesNow[k] = b.CreateSelect(now[k], x, v[k]);
+                    v[k]->addIncoming(lanesNow[k], tail);
+                }
+                fv.push_back(lanesNow);
+            }
+            finalMask.push_back(fm);
+            finalVals.push_back(fv);
+        }
+        llvm::BasicBlock* after = llvm::BasicBlock::Create(ctx_, "ml.done", &dst_);
+        b.CreateCondBr(anyOf(b, cont), hd, after);
+        b.SetInsertPoint(after);
+        for (size_t i = 0; i < accs.size(); ++i) {
+            ExitAcc& a = accs[i];
+            edgeM_[{a.y, a.e}] = finalMask[i];
+            auto it = blockM_.find(a.e);
+            blockM_[a.e] = it == blockM_.end() ? finalMask[i] : orM(b, it->second, finalMask[i]);
+            for (size_t j = 0; j < a.vals.size(); ++j) edgeVal_[{a.vals[j].first, a.y}] = finalVals[i][j];
+        }
+        (void) scope;
+        (void) exit;
+    }
+
+    // Region `r` linearized under lane masks, from the current block; the lane values of its exit's phis recorded.
+    void emitMaskedRegion(llvm::IRBuilder<>& b, Region& r) {
+        Mask on = allOn();
+        auto* br = llvm::dyn_cast<llvm::BranchInst>(r.from->getTerminator());
+        if (br && br->isConditional() && r.entries.size() == 2 && r.entries[0] != r.entries[1]
+                && !(r.entries.size() == 1)) {
+            Mask c = lanesOf(br->getCondition());
+            addEdge(b, r.from, br->getSuccessor(0), andM(b, on, c));
+            addEdge(b, r.from, br->getSuccessor(1), andM(b, on, notM(b, c)));
+        } else {
+            addEdge(b, r.from, r.entries.front(), on);
+        }
+        emitMaskedSeq(b, r.blocks, r.exit, nullptr);
+        for (llvm::PHINode& p : r.exit->phis()) exitVals_[&p] = joinLanes(b, &p, r.exit);
+    }
+
     bool emit(std::string* whyNot) {
         llvm::ReversePostOrderTraversal<llvm::Function*> rpo(&src_);
         bool missing = false;
@@ -1660,6 +2013,15 @@ private:
             }
             llvm::Instruction* term = sb->getTerminator();
             auto rit = regionFrom_.find(sb);
+            if (rit != regionFrom_.end() && regions_[rit->second].masked) {
+                Region& r = regions_[rit->second];
+                emitMaskedRegion(b, r);
+                llvm::BasicBlock* end = b.GetInsertBlock();
+                b.CreateBr(dstOf(r.exit));
+                regionEnd[r.exit] = end;
+                lastOf[sb] = end;
+                continue;
+            }
             if (rit != regionFrom_.end()) {
                 Region& r = regions_[rit->second];
                 llvm::BasicBlock* cur = b.GetInsertBlock();
@@ -1735,7 +2097,14 @@ private:
     std::map<const llvm::PHINode*, std::vector<llvm::Value*>> exitVals_;
     llvm::Instruction* unmapped_ = nullptr;
     llvm::Value* unmappedValue_ = nullptr;
+    llvm::Value* unmappedOp_ = nullptr;
     bool regionEscape_ = false;
+    llvm::Instruction* maskedTerminator_ = nullptr;
+    llvm::LoopInfo* li_ = nullptr;
+    std::map<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>, Mask> edgeM_;
+    std::map<llvm::BasicBlock*, Mask> blockM_;
+    std::map<std::pair<const llvm::PHINode*, llvm::BasicBlock*>, std::vector<llvm::Value*>> edgeVal_;
+    std::vector<llvm::Loop*> loopStack_;
 };
 
 } // namespace
@@ -1769,6 +2138,11 @@ llvm::Function* buildLockstepEntry(llvm::Function* slotFn, llvm::Module& m, cons
         fpm.addPass(llvm::LCSSAPass());
         fpm.addPass(llvm::EarlyCSEPass());
         fpm.run(*work, fam);
+    }
+    if (const char* dir = std::getenv("CAJETA_XPU_VK_WFV_DUMP")) {
+        std::error_code ec;
+        llvm::raw_fd_ostream os(std::string(dir) + "/" + entryName + ".wfv-in.ll", ec);
+        if (!ec) work->print(os);
     }
     auto* entry = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), false),
                                          llvm::Function::ExternalLinkage, entryName, &m);
