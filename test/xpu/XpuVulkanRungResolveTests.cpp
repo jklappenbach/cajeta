@@ -57,6 +57,34 @@ public class R {
         facc.rank1Accum(rowF, rowF);
         facc.store(out, 0, 0, 16);
     }
+    @Kernel @Wave(width = 32) @Occupancy(maxThreads = 32)
+    public static void waveS8(KernelBuffer<int32> y, KernelBuffer<int8> a, KernelBuffer<int8> b) {
+        CooperativeMatrix<int8,16,16,0> ta;
+        CooperativeMatrix<int8,16,16,1> tb;
+        CooperativeMatrix<int32,16,16,2> acc;
+        ta.load(a, 0, 0, 16);
+        tb.load(b, 0, 0, 16);
+        acc.splat(0);
+        acc.mma(ta, tb);
+        acc.store(y, 0, 0, 16);
+    }
+    // Prints waveS8's rung, launches it, and prints whether the launch was refused.
+    public static int64 declaredWaveRung() {
+        String r #= Device.kernelRung("waveS8");
+        KernelBuffer<int8> a = heap KernelBuffer<int8>(256);
+        KernelBuffer<int8> b = heap KernelBuffer<int8>(256);
+        KernelBuffer<int32> y = heap KernelBuffer<int32>(256);
+        KernelStream s #= KernelStream.current();
+        String how = "ran";
+        try {
+            waveS8.launch(s, grid: [1], block: [32])(y, a, b);
+            s.sync();
+        } catch (XpuLaunchException ex) {
+            how = "refused";
+        }
+        System.stderr.println("got=" + r + "|" + how);
+        return 0;
+    }
     public static int64 waveRung() {
         System.stderr.println("got=" + Device.kernelRung("waveEpi"));
         return 0;
@@ -137,4 +165,24 @@ TEST(XpuVulkanRungResolveTests, aNarrowDeviceNamesTheVirtualWaveItLaunches) {
     unsetenv("CAJETA_XPU_DENY");
     unsetenv("VK_ICD_FILENAMES");
     EXPECT_EQ(got, "$v8") << err;
+}
+
+TEST(XpuVulkanRungResolveTests, aDeclaredWaveTheDeviceCannotRunIsReportedRefused) {
+    const char* lvp = "/usr/share/vulkan/icd.d/lvp_icd.json";
+    struct stat st;
+    if (stat(lvp, &st) != 0) GTEST_SKIP() << "no llvmpipe ICD";
+    setenv("VK_ICD_FILENAMES", lvp, 1);
+    if (!cajeta::xpu::test::vulkanAvailable()) {
+        unsetenv("VK_ICD_FILENAMES");
+        GTEST_SKIP() << "llvmpipe did not open";
+    }
+    setenv("CAJETA_XPU_DENY", "coopmatrix", 1);
+    setenv("CAJETA_XPU_VK_VIRTUAL", "0", 1);
+    std::string err;
+    const std::string got = runEntry("declaredWaveRung", err);
+    unsetenv("CAJETA_XPU_VK_VIRTUAL");
+    unsetenv("CAJETA_XPU_DENY");
+    unsetenv("VK_ICD_FILENAMES");
+    EXPECT_EQ(got, "refused|refused") << err;
+    EXPECT_EQ(err.find("[xpu-rung] waveS8 runs on"), std::string::npos) << err;
 }

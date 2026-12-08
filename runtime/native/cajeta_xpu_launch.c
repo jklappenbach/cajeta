@@ -989,18 +989,19 @@ static int caj_vk_rung_base(const char* name) {
 
 static int caj_record_wave_locked(const char* name, int backend);
 
-// The virtual-wave variant `e` launches on this device ("$v<N>", the launcher's first choice), or 0 with `out` empty.
+// The rung `e` reports when its wave decides it: "$v<N>" (the launcher's first choice) when the device cannot run
+// the wave and that variant exists, "refused" when it does not; 0 with `out` empty when the wave runs.
 static int caj_vk_virtual_rung_locked(const struct cajeta_xpu_module* e, char* out, size_t outLen) {
     out[0] = '\0';
     int wave = caj_record_wave_locked(e->name, CAJ_XPU_VULKAN);
     if (wave < 2 || caj_vk_wave_runnable((uint32_t) wave)) return 0;
     uint32_t sg = caj_vk_virtual_width((uint32_t) wave);
-    if (sg < 4 || sg == (uint32_t) wave) return 0;
     char vn[300];
     snprintf(vn, sizeof(vn), "%s$v%u", e->name, sg);
-    const struct cajeta_xpu_module* v = cajeta_xpu_find_module(vn, CAJ_XPU_VULKAN);
-    if (!v || !v->image || v->len < 4) return 0;
-    snprintf(out, outLen, "$v%u", sg);
+    const struct cajeta_xpu_module* v = sg >= 4 && sg != (uint32_t) wave ? cajeta_xpu_find_module(vn, CAJ_XPU_VULKAN)
+                                                                         : NULL;
+    if (v && v->image && v->len >= 4) snprintf(out, outLen, "$v%u", sg);
+    else snprintf(out, outLen, "refused");
     return 1;
 }
 
@@ -1189,7 +1190,8 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
         const uint64_t vlen = ve ? ve->len : 0;
         pthread_mutex_unlock(&g_xpu_cuda_lock);
         if (vimg && vlen >= 4 && !(rung == CAJ_VK_RUNG_D2 && refused)) {
-            if (rung != CAJ_VK_RUNG_D2 && cajeta_xpu_first_rung_note(launchName)) {
+            const int waveRefused = declaredWave >= 2 && !caj_vk_wave_runnable((uint32_t) declaredWave);
+            if (rung != CAJ_VK_RUNG_D2 && !waveRefused && cajeta_xpu_first_rung_note(launchName)) {
                 __cajeta_xpu_vk_spv_missing_capability((const uint32_t*) spirv, (size_t) (len / 4), g_xpu_vk.caps,
                                                        &lacked);
                 char how[96] = "f32 pairs (@Float64Pairs)";
