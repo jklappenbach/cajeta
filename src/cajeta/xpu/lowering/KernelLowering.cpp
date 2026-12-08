@@ -6491,6 +6491,18 @@ private:
         builder.SetInsertPoint(exit);
     }
 
+    // A workgroup barrier when the layout is narrower than 32 lanes (a condition uniform across the workgroup).
+    void ptNarrowBarrier(const PtLane& id) {
+        auto* doBB = llvm::BasicBlock::Create(ctx, "pt.narrow", fn);
+        auto* after = llvm::BasicBlock::Create(ctx, "pt.narrow.after", fn);
+        builder.CreateCondBr(builder.CreateICmpULT(id.L, llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx), 32)),
+                             doBB, after);
+        builder.SetInsertPoint(doBB);
+        target.workgroupBarrier(builder, mod);
+        builder.CreateBr(after);
+        builder.SetInsertPoint(after);
+    }
+
     // Runs `body` on the lanes of the owning segment only.
     void ptOwnerOnly(const PtLane& id, const std::function<void()>& body) {
         auto* doBB = llvm::BasicBlock::Create(ctx, "pt.owner", fn);
@@ -6502,8 +6514,8 @@ private:
         builder.SetInsertPoint(after);
     }
 
-    /** The distributed verbs over a layout width set at pipeline build; false for a verb it does not lower. A store
-     *  into Shared memory raises the floor to 32: the kernel's other lanes may read it with no barrier. mma reads
+    /** The distributed verbs over a layout width set at pipeline build; false for a verb it does not lower. Below 32
+     *  lanes a tile store into Shared is fenced by workgroup barriers on both sides. mma reads
      *  A[row][k] at element i of lane g*K + k at 16 lanes or more, else element (rr*K + k) / L of lane (rr*K + k) % L;
      *  both forms are emitted and the build-time width leaves one. */
     bool lowerCoopMatrixDistributedAtBuild(const CoopMatrixSlot& slot, const std::string& name,
@@ -6586,10 +6598,18 @@ private:
                         builder.CreateStore(coerceTo(builder.CreateLoad(elem, tptr, "cm.st"), bElem), bptr);
                 });
             };
-            if (isLoad) cells();
-            else ptOwnerOnly(id, cells);
-            if (!isLoad && base->getType()->isPointerTy() && base->getType()->getPointerAddressSpace() == kSharedAS)
-                target.raiseDistributedLayoutFloor(mod, 32);
+            const bool staged = !isLoad && base->getType()->isPointerTy()
+                && base->getType()->getPointerAddressSpace() == kSharedAS;
+            if (staged) {
+                target.markDistributedSharedStaging(mod);
+                ptNarrowBarrier(id);
+            }
+            if (isLoad) {
+                cells();
+            } else {
+                ptOwnerOnly(id, cells);
+                if (staged) ptNarrowBarrier(id);
+            }
             return true;
         }
         if (name == "mma") {

@@ -972,7 +972,7 @@ static int caj_vk_rung_locked(struct cajeta_xpu_module* e) {
         e->vkRung = (g_xpu_vk.caps & CAJ_VK_CAP_MIXEDDOT) && caj_vk_runnable_variant_locked(e->name, "$d2")
             ? CAJ_VK_RUNG_D2 : CAJ_VK_RUNG_NATIVE;
     else if ((pe = caj_vk_runnable_variant_locked(e->name, "$pt")))
-        e->vkRung = caj_vk_pt_layout(caj_vk_spv_spec_default(pe->image, pe->len, 1001u), NULL)
+        e->vkRung = caj_vk_pt_layout(caj_vk_pt_floor(pe->image, pe->len), NULL)
             ? CAJ_VK_RUNG_PT : CAJ_VK_RUNG_NEEDS32;
     else if (caj_vk_runnable_variant_locked(e->name, "$f2"))
         e->vkRung = CAJ_VK_RUNG_F2;
@@ -1156,7 +1156,7 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
             snprintf(rungName, sizeof(rungName), "%s$pt", launchName);
             pthread_mutex_lock(&g_xpu_cuda_lock);
             struct cajeta_xpu_module* pe = cajeta_xpu_find_module(rungName, CAJ_XPU_VULKAN);
-            uint32_t floor = pe && pe->image ? caj_vk_spv_spec_default(pe->image, pe->len, 1001u) : 0;
+            uint32_t floor = pe && pe->image ? caj_vk_pt_floor(pe->image, pe->len) : 0;
             pthread_mutex_unlock(&g_xpu_cuda_lock);
             cajeta_xpu_note_launch_refusal(launchName, CAJ_XPU_VULKAN);
             g_xpu_refusal_reason = 11;
@@ -1189,6 +1189,20 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
         const void* vimg = ve ? ve->image : NULL;
         const uint64_t vlen = ve ? ve->len : 0;
         pthread_mutex_unlock(&g_xpu_cuda_lock);
+        if (rung == CAJ_VK_RUNG_PT && vimg && vlen >= 4 && caj_vk_pt_stages_shared(vimg, vlen)) {
+            const int64_t threads = (int64_t) (blockX > 0 ? blockX : 1) * (blockY > 0 ? blockY : 1)
+                * (blockZ > 0 ? blockZ : 1);
+            if (threads != 32 && caj_vk_pt_layout(caj_vk_pt_floor(vimg, vlen), NULL) < 32u) {
+                cajeta_xpu_note_launch_refusal(launchName, CAJ_XPU_VULKAN);
+                g_xpu_refusal_reason = 11;
+                fprintf(stderr,
+                        "cajeta.xpu: [xpu-launch-refused] %s stages a tile through Shared memory, which on the "
+                        "portable tile below 32 lanes needs a block of one 32-thread wave; this launch has %lld "
+                        "threads and this Vulkan device runs subgroups of %u to %u lanes\n", launchName,
+                        (long long) threads, g_xpu_vk.minSubgroupSize, g_xpu_vk.maxSubgroupSize);
+                return;
+            }
+        }
         if (vimg && vlen >= 4 && !(rung == CAJ_VK_RUNG_D2 && refused)) {
             const int waveRefused = declaredWave >= 2 && !caj_vk_wave_runnable((uint32_t) declaredWave);
             if (rung != CAJ_VK_RUNG_D2 && !waveRefused && cajeta_xpu_first_rung_note(launchName)) {
@@ -1197,7 +1211,7 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
                 char how[96] = "f32 pairs (@Float64Pairs)";
                 if (rung == CAJ_VK_RUNG_PT) {
                     uint32_t P = 0;
-                    uint32_t L = caj_vk_pt_layout(caj_vk_spv_spec_default(vimg, vlen, 1001u), &P);
+                    uint32_t L = caj_vk_pt_layout(caj_vk_pt_floor(vimg, vlen), &P);
                     if (L && P > L)
                         snprintf(how, sizeof(how), "the portable tile over %u lanes of %u-lane subgroups", L, P);
                     else if (L)

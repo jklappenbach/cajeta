@@ -74,8 +74,10 @@ namespace xpu {
         static constexpr unsigned kFirstUserSpecId = 4;
         /** The SpecId of the device-open lane-map probe's mask (one bit per covered fragment), outside the user range. */
         static constexpr unsigned kLaneMapSpecId = 1000;
-        /** The SpecId of the "$pt" layout width; its default in the module is the narrowest width the kernel allows. */
+        /** The SpecId of the "$pt" layout width; its default is the narrowest width the kernel allows, plus
+         *  kPtStagesShared when it stages a tile through Shared memory. */
         static constexpr unsigned kPtLayoutSpecId = 1001;
+        static constexpr unsigned kPtStagesShared = 0x100;
         static constexpr uint32_t kLaneMapF32 = 1, kLaneMapI32 = 2, kLaneMapF16 = 4;
         /** The attribute on a staging array some access uses outside a lane-map branch, so the probe's answer cannot drop it. */
         static constexpr const char* kStagingUnconditional = "cajeta.staging-unconditional";
@@ -927,8 +929,8 @@ namespace xpu {
         virtual llvm::Value* distributedLayoutWidth(llvm::IRBuilderBase&, llvm::Module&, unsigned /*floor*/) {
             return nullptr;
         }
-        // Raises the module's narrowest allowed layout width to `floor`.
-        virtual void raiseDistributedLayoutFloor(llvm::Module&, unsigned /*floor*/) {}
+        // Marks the module as staging a tile through Shared memory: below 32 lanes it runs only in a one-wave block.
+        virtual void markDistributedSharedStaging(llvm::Module&) {}
 
         // Does a replicated software tile in a `@Wave(width = N)` kernel run once a wave here: one copy
         // of the tile a wave in workgroup-shared memory, its verbs run by the wave's first lane?

@@ -115,25 +115,27 @@ public class W {
     }
     @Kernel
     public static void wStage(KernelBuffer<float32> y, KernelBuffer<float32> x) {
-        Shared<float32> fs = shared float32[256];
+        Shared<float32> fs = shared float32[512];
         CooperativeMatrix<float32,16,16,2> acc;
         acc.load(x, 0, 0, 16);
         CooperativeMatrix<float32,16,16,2> acc2;
         acc2.load(x, 256, 0, 16);
         uint32 wl = KernelThread.x() & 31;
-        acc.store(fs, 0, 0, 16);
+        uint32 fo = (KernelThread.x() / 32) * 256;
+        acc.store(fs, fo, 0, 16);
         for (uint32 q = 0; q < 8; q = q + 1) {
             int64 el = (int64) (wl + 32 * q);
-            y[el] = fs[el];
+            y[el] = fs[(int64) fo + el];
         }
-        acc2.store(fs, 0, 0, 16);
+        acc2.store(fs, fo, 0, 16);
         for (uint32 q = 0; q < 8; q = q + 1) {
             int64 el = (int64) (wl + 32 * q);
-            y[el + 256] = fs[el];
+            y[el + 256] = fs[(int64) fo + el];
         }
     }
-    // -2 refused, else the cells read back from two tiles staged in turn through one Shared buffer that are wrong.
-    public static int64 runStage() {
+    // -2 refused, else the cells read back from two tiles staged in turn through one Shared buffer that are wrong;
+    // `wide` launches two waves a block instead of one.
+    public static int64 runStage(boolean wide) {
         float32[] hx = heap float32[512];
         float32[] hy = heap float32[512];
         for (int32 i = 0; i < 512; i = i + 1) { hx[i] = (float32) i * 0.5f - 7.0f; hy[i] = 1.0f; }
@@ -143,7 +145,8 @@ public class W {
         y.upload(hy);
         KernelStream s #= KernelStream.current();
         try {
-            wStage.launch(s, grid: [1], block: [32])(y, x);
+            if (wide) { wStage.launch(s, grid: [1], block: [64])(y, x); }
+            else { wStage.launch(s, grid: [1], block: [32])(y, x); }
             s.sync();
         } catch (XpuLaunchException e) {
             return -2;
@@ -153,6 +156,39 @@ public class W {
         for (int32 i = 0; i < 512; i = i + 1) { if (hy[i] != hx[i]) { bad = bad + 1; } }
         return bad;
     }
+    @Kernel
+    public static void wFromShared(KernelBuffer<float32> y, KernelBuffer<float32> x) {
+        Shared<float32> sa = shared float32[256];
+        uint32 t = KernelThread.x();
+        for (uint32 i = t; i < 256; i = i + 64) { sa[(int64) i] = x[(int64) i]; }
+        Barrier.workgroup();
+        CooperativeMatrix<float32,16,16,2> acc;
+        acc.load(sa, 0, 0, 16);
+        acc.store(y, 0, 0, 16);
+    }
+    // -2 refused, else the cells of a tile loaded from Shared in a two-wave block that are wrong.
+    public static int64 runFromShared() {
+        float32[] hx = heap float32[256];
+        float32[] hy = heap float32[256];
+        for (int32 i = 0; i < 256; i = i + 1) { hx[i] = (float32) i * 0.25f - 3.0f; hy[i] = 1.0f; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>(256);
+        KernelBuffer<float32> y = heap KernelBuffer<float32>(256);
+        x.upload(hx);
+        y.upload(hy);
+        KernelStream s #= KernelStream.current();
+        try {
+            wFromShared.launch(s, grid: [1], block: [64])(y, x);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            return -2;
+        }
+        y.download(hy);
+        int64 bad = 0;
+        for (int32 i = 0; i < 256; i = i + 1) { if (hy[i] != hx[i]) { bad = bad + 1; } }
+        return bad;
+    }
+    public static int64 runStageOne() { return W.runStage(false); }
+    public static int64 runStageTwo() { return W.runStage(true); }
     static int32 av(int32 i, int32 k) { return (i + 2 * k) % 7 - 3; }
     static int32 bv(int32 k, int32 j) { return (3 * k + j) % 5 - 2; }
     static int32 dot(int32 i, int32 j) {
@@ -259,8 +295,8 @@ int64_t runAll(std::string& err) {
 
 int64_t refusedBit(int64_t k) { return int64_t(1) << (16 + k); }
 
-// runStage under the deny: -2 refused, else the cells read back wrong.
-int64_t runStage(std::string& err) {
+// runStageOne or runStageTwo under the deny: -2 refused, else the cells read back wrong.
+int64_t runStage(const char* entry, std::string& err) {
     setenv("CAJETA_XPU_DENY", "coopmatrix", 1);
     cajeta_test::CajetaJit::Options o;
     o.xpuBackends = {cajeta::xpu::Backend::Spirv};
@@ -268,7 +304,7 @@ int64_t runStage(std::string& err) {
     int64_t got = -1;
     auto jit = cajeta_test::CajetaJit::compile(kSource, "test.W", o);
     if (jit) {
-        auto run = jit->lookup<int64_t (*)()>("runStage");
+        auto run = jit->lookup<int64_t (*)()>(entry);
         if (run) got = run();
     }
     err = testing::internal::GetCapturedStderr();
@@ -336,24 +372,55 @@ TEST(SpirvPortableTileWidthTests, llvmpipeRunsItAtEightLanes) {
     EXPECT_NE(err.find("over 8 lanes"), std::string::npos) << err;
 }
 
-TEST(SpirvPortableTileWidthTests, aTileStagedThroughSharedMemoryIsRefusedOnEightLaneSubgroups) {
+static bool openLlvmpipe() {
     const char* lvp = "/usr/share/vulkan/icd.d/lvp_icd.json";
     struct stat st;
-    if (stat(lvp, &st) != 0) GTEST_SKIP() << "no llvmpipe ICD";
+    if (stat(lvp, &st) != 0) return false;
     setenv("VK_ICD_FILENAMES", lvp, 1);
-    if (!cajeta::xpu::test::vulkanAvailable()) {
-        unsetenv("VK_ICD_FILENAMES");
-        GTEST_SKIP() << "llvmpipe did not open";
-    }
-    std::string err;
-    const int64_t got = runStage(err);
+    if (cajeta::xpu::test::vulkanAvailable()) return true;
     unsetenv("VK_ICD_FILENAMES");
-    EXPECT_EQ(got, -2) << "a 32-thread wave spans four subgroups here, and nothing orders the store before the reads\n"
+    return false;
+}
+
+TEST(SpirvPortableTileWidthTests, aTileStagedThroughSharedMemoryRunsInAOneWaveBlockOnEightLaneSubgroups) {
+    if (!openLlvmpipe()) GTEST_SKIP() << "no llvmpipe";
+    std::string err;
+    const int64_t got = runStage("runStageOne", err);
+    unsetenv("VK_ICD_FILENAMES");
+    EXPECT_EQ(got, 0) << err;
+    EXPECT_NE(err.find("over 8 lanes"), std::string::npos) << err;
+}
+
+TEST(SpirvPortableTileWidthTests, aTileStagedThroughSharedMemoryInABiggerBlockIsRefusedBelowThirtyTwoLanes) {
+    if (!openLlvmpipe()) GTEST_SKIP() << "no llvmpipe";
+    std::string err;
+    const int64_t got = runStage("runStageTwo", err);
+    unsetenv("VK_ICD_FILENAMES");
+    EXPECT_EQ(got, -2) << "a 64-thread block is two waves, and a barrier cannot order one wave's segments alone\n"
                        << err;
+    EXPECT_NE(err.find("one 32-thread wave"), std::string::npos) << err;
+}
+
+TEST(SpirvPortableTileWidthTests, aTileStagedThroughSharedMemoryRunsAtEightLanesOnRadv) {
+    if (!cajeta::xpu::test::vulkanAvailable()) GTEST_SKIP() << "no Vulkan device";
+    setenv("CAJETA_XPU_VK_PT_LAYOUT", "8", 1);
+    std::string err;
+    const int64_t got = runStage("runStageOne", err);
+    clearForces();
+    EXPECT_EQ(got, 0) << err;
 }
 
 TEST(SpirvPortableTileWidthTests, aTileStagedThroughSharedMemoryRunsAtThirtyTwoLanes) {
     if (!cajeta::xpu::test::vulkanAvailable()) GTEST_SKIP() << "no Vulkan device";
     std::string err;
-    EXPECT_EQ(runStage(err), 0) << err;
+    EXPECT_EQ(runStage("runStageOne", err), 0) << err;
+    EXPECT_EQ(runStage("runStageTwo", err), 0) << err;
+}
+
+TEST(SpirvPortableTileWidthTests, aTileLoadedFromSharedRunsInABiggerBlockOnEightLaneSubgroups) {
+    if (!openLlvmpipe()) GTEST_SKIP() << "no llvmpipe";
+    std::string err;
+    const int64_t got = runStage("runFromShared", err);
+    unsetenv("VK_ICD_FILENAMES");
+    EXPECT_EQ(got, 0) << "a tile load from Shared needs no one-wave block; the kernel's own barrier orders it\n" << err;
 }

@@ -3616,6 +3616,16 @@ static uint32_t caj_vk_spv_spec_default(const void* spirv, uint64_t len, uint32_
     return 0;
 }
 
+// The "$pt" layout floor of a module: the low byte of SpecId 1001's default (bit 8 marks Shared staging); 0 for none.
+static uint32_t caj_vk_pt_floor(const void* spirv, uint64_t len) {
+    return caj_vk_spv_spec_default(spirv, len, 1001u) & 0xFFu;
+}
+
+// Whether a module stages a tile through Shared memory, so below 32 lanes it runs only in a one-wave block.
+static int caj_vk_pt_stages_shared(const void* spirv, uint64_t len) {
+    return (caj_vk_spv_spec_default(spirv, len, 1001u) & 0x100u) != 0;
+}
+
 // The "$pt" layout width for a module whose floor is `floor`, with the subgroup width it runs over in `*subgroup`:
 // 32 where 32 runs, else the widest of 16 and 8 that runs, else 32-lane segments of a wider fixed subgroup;
 // CAJETA_XPU_VK_PT_LAYOUT and CAJETA_XPU_VK_PT_SUBGROUP force either. 0 when no width reaches the floor.
@@ -3763,7 +3773,7 @@ static struct caj_vk_pipe* caj_vk_pipe_get(
             CAJ_VK_LANE_MAP_SPEC_ID, (uint32_t) ((4 + nUser) * sizeof(uint32_t)),
             sizeof(uint32_t) };
         uint32_t ptSubgroup = 0;
-        const uint32_t ptFloor = caj_vk_spv_spec_default(spirv, len, CAJ_VK_PT_LAYOUT_SPEC_ID);
+        const uint32_t ptFloor = caj_vk_pt_floor(spirv, len);
         const uint32_t ptLayout = ptFloor ? caj_vk_pt_layout(ptFloor, &ptSubgroup) : 0;
         specData[5 + nUser] = ptLayout ? ptLayout : ptFloor;
         specEntries[5 + nUser] = (VkSpecializationMapEntry){
