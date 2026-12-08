@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 
 using cajeta_test::CajetaJit;
@@ -835,6 +836,82 @@ TEST(XpuVulkanVirtualWave, llmKernelShapesRunVirtuallyAndMatchTheCpu) {
     ShapeOutputs dev = runShapesOn(cajeta::xpu::Backend::Spirv);
     ASSERT_TRUE(dev.ran);
     EXPECT_EQ(dev.compileText.find("skipped]"), std::string::npos) << dev.compileText;
+    EXPECT_EQ(dev.stderrText.find("xpu-launch-refused"), std::string::npos) << dev.stderrText;
+    ShapeOutputs cpu = runShapesOn(cajeta::xpu::Backend::Cpu);
+    ASSERT_TRUE(cpu.ran);
+    sameBits(dev.a, cpu.a, "shapes");
+    EXPECT_EQ(dev.picks, cpu.picks);
+}
+
+namespace {
+
+// llvmpipe as the Vulkan device (8-lane subgroups, so every declared wave runs virtually) with the lockstep
+// build on; false, changing nothing, when llvmpipe is absent or pins 32.
+bool lockstepOnLlvmpipe() {
+    const char* lvp = "/usr/share/vulkan/icd.d/lvp_icd.json";
+    struct stat st;
+    if (stat(lvp, &st) != 0) return false;
+    setenv("VK_ICD_FILENAMES", lvp, 1);
+    if (cajeta::xpu::vulkan::VulkanDriver::canRunSubgroupWidth(32)) {
+        unsetenv("VK_ICD_FILENAMES");
+        return false;
+    }
+    setenv("CAJETA_XPU_VK_WFV", "1", 1);
+    setenv("CAJETA_XPU_VK_WFV_VERBOSE", "1", 1);
+    return true;
+}
+
+void lockstepOff() {
+    unsetenv("CAJETA_XPU_VK_WFV");
+    unsetenv("CAJETA_XPU_VK_WFV_VERBOSE");
+    unsetenv("VK_ICD_FILENAMES");
+}
+
+}  // namespace
+
+// gpu-kernel-parity 9.2.7: built in lockstep, the reduce, shuffles under slot- and parity-divergent branches and the
+// logical lane id match the cpu bit for bit on llvmpipe.
+TEST(XpuVulkanLockstep, lockstepRunsTheWaveKernelsAndMatchesTheCpu) {
+    if (!lockstepOnLlvmpipe()) GTEST_SKIP() << "no llvmpipe with 8-lane subgroups";
+    Outputs dev = runOn(cajeta::xpu::Backend::Spirv);
+    lockstepOff();
+    ASSERT_TRUE(dev.ran);
+    EXPECT_EQ(dev.stderrText.find("xpu-launch-refused"), std::string::npos) << dev.stderrText;
+    Outputs cpu = runOn(cajeta::xpu::Backend::Cpu);
+    ASSERT_TRUE(cpu.ran);
+    sameBits(dev.a, cpu.a, "vw32");
+    sameBits(dev.b, cpu.b, "vw64");
+}
+
+// 9.2.7: a lane-varying loop before a reduce, a reduce in a uniform loop and a reduce before a barrier, built in
+// lockstep (no fission) and matching the cpu.
+TEST(XpuVulkanLockstep, lockstepRunsLoopsAndBarriersAndMatchesTheCpu) {
+    if (!lockstepOnLlvmpipe()) GTEST_SKIP() << "no llvmpipe with 8-lane subgroups";
+    Outputs dev = runLoopsOn(cajeta::xpu::Backend::Spirv);
+    lockstepOff();
+    ASSERT_TRUE(dev.ran);
+    EXPECT_NE(dev.compileText.find(": lockstep"), std::string::npos) << dev.compileText;
+    EXPECT_EQ(dev.stderrText.find("xpu-launch-refused"), std::string::npos) << dev.stderrText;
+    Outputs cpu = runLoopsOn(cajeta::xpu::Backend::Cpu);
+    ASSERT_TRUE(cpu.ran);
+    sameBits(dev.a, cpu.a, "loops");
+}
+
+// 9.2.7: every wave verb, built in lockstep, matches the cpu.
+TEST(XpuVulkanLockstep, lockstepRunsEveryWaveVerbAndMatchesTheCpu) {
+    if (!lockstepOnLlvmpipe()) GTEST_SKIP() << "no llvmpipe with 8-lane subgroups";
+    VerbOutputs dev = runVerbsOn(cajeta::xpu::Backend::Spirv, true);
+    lockstepOff();
+    EXPECT_GT(dev.virt, 0) << "the launch did not take the virtual path";
+    expectVerbsMatchTheCpu(dev);
+}
+
+// 9.2.7: the three llm kernel shapes, built in lockstep where it can, match the cpu.
+TEST(XpuVulkanLockstep, lockstepRunsTheLlmShapesAndMatchesTheCpu) {
+    if (!lockstepOnLlvmpipe()) GTEST_SKIP() << "no llvmpipe with 8-lane subgroups";
+    ShapeOutputs dev = runShapesOn(cajeta::xpu::Backend::Spirv);
+    lockstepOff();
+    ASSERT_TRUE(dev.ran);
     EXPECT_EQ(dev.stderrText.find("xpu-launch-refused"), std::string::npos) << dev.stderrText;
     ShapeOutputs cpu = runShapesOn(cajeta::xpu::Backend::Cpu);
     ASSERT_TRUE(cpu.ran);

@@ -18,6 +18,7 @@
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsSPIRV.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Target/TargetMachine.h"
@@ -33,6 +34,13 @@
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
+#include "llvm/Analysis/PostDominators.h"
+#include "llvm/Transforms/Utils/LowerSwitch.h"
+#include "llvm/Transforms/Utils/UnifyFunctionExitNodes.h"
+#include "llvm/Transforms/Utils/LoopSimplify.h"
+#include "llvm/Transforms/Utils/LCSSA.h"
+#include "llvm/ADT/PostOrderIterator.h"
+#include <set>
 
 #include <cmath>
 #include <functional>
@@ -1209,6 +1217,618 @@ llvm::Function* buildVirtualEntry(llvm::Function* slotFn, llvm::Module& m,
     return entry;
 }
 
+
+namespace {
+
+// Whether stub `name`'s result is the same for every lane of the wave (a reduce or a ballot).
+bool stubResultUniform(llvm::StringRef name) {
+    return name == kVirtualReduceSumF32 || name == kVirtualReduceMaxF32 || name == kVirtualReduceMinF32
+        || name == kVirtualBallot || name.starts_with(kVirtualIntReduce64) || name.starts_with(kVirtualIntReduce);
+}
+
+bool isBarrierMarker(llvm::Function* f) {
+    return f && f->getName() == "__cajeta_xpu_cpu_barrier";
+}
+
+// The per-slot function run as C lanes in lockstep (gpu-kernel-parity 9.2.7): uniform values once, slot-varying
+// ones once a lane; a lane-divergent region with no wave op and no barrier runs lane by lane.
+class Lockstep {
+public:
+    Lockstep(llvm::Function& src, llvm::Function& dst, llvm::Module& m, unsigned w, unsigned c, unsigned s)
+        : src_(src), dst_(dst), m_(m), ctx_(m.getContext()), w_(w), c_(c), s_(s) {}
+
+    bool run(std::string* whyNot) {
+        llvm::DominatorTree dt(src_);
+        llvm::PostDominatorTree pdt(src_);
+        llvm::LoopInfo li(dt);
+        analyse(dt, pdt, li);
+        if (!findRegions(dt, pdt, li, whyNot)) return false;
+        if (!emit(whyNot)) return false;
+        if (regionEscape_) {
+            *whyNot = "a lane-divergent region with an edge out other than at its exit";
+            return false;
+        }
+        if (unmappedValue_ && !unmapped_) {
+            std::string t;
+            llvm::raw_string_ostream os(t);
+            unmappedValue_->print(os);
+            *whyNot = "a wave op input with no lockstep value: `" + t + "`";
+            return false;
+        }
+        if (unmapped_) {
+            std::string t;
+            llvm::raw_string_ostream os(t);
+            unmapped_->print(os);
+            *whyNot = "an operand with no lockstep value in `" + t + "`";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    struct Region {
+        llvm::BasicBlock* from;                   // its terminator enters the region
+        std::vector<llvm::BasicBlock*> entries;   // the region blocks `from` branches to
+        llvm::BasicBlock* exit;                   // the immediate post-dominator; not in the region
+        std::set<llvm::BasicBlock*> blocks;
+    };
+
+    bool varies(const llvm::Value* v) const { return varying_.count(v) != 0; }
+
+    // The alloca a pointer is derived from through GEPs and casts, or null.
+    static llvm::AllocaInst* rootAlloca(llvm::Value* p) {
+        for (int i = 0; i < 16 && p; ++i) {
+            if (auto* a = llvm::dyn_cast<llvm::AllocaInst>(p)) return a;
+            if (auto* g = llvm::dyn_cast<llvm::GetElementPtrInst>(p)) { p = g->getPointerOperand(); continue; }
+            if (auto* c = llvm::dyn_cast<llvm::CastInst>(p)) { p = c->getOperand(0); continue; }
+            return nullptr;
+        }
+        return nullptr;
+    }
+
+    // The blocks reachable from `starts` before `stop`.
+    static std::set<llvm::BasicBlock*> reach(const std::vector<llvm::BasicBlock*>& starts, llvm::BasicBlock* stop) {
+        std::set<llvm::BasicBlock*> out;
+        std::vector<llvm::BasicBlock*> work(starts.begin(), starts.end());
+        while (!work.empty()) {
+            llvm::BasicBlock* b = work.back();
+            work.pop_back();
+            if (b == stop || !out.insert(b).second) continue;
+            for (llvm::BasicBlock* sb : llvm::successors(b)) work.push_back(sb);
+        }
+        return out;
+    }
+
+    static llvm::BasicBlock* ipdom(llvm::PostDominatorTree& pdt, llvm::BasicBlock* b) {
+        auto* n = pdt.getNode(b);
+        return n && n->getIDom() ? n->getIDom()->getBlock() : nullptr;
+    }
+
+    // Slot-varying values: the slot argument and what depends on it by data, by a lane-divergent branch's join, or
+    // by memory a lane-divergent region writes.
+    void analyse(llvm::DominatorTree&, llvm::PostDominatorTree& pdt, llvm::LoopInfo&) {
+        varying_.insert(src_.getArg(0));
+        std::vector<llvm::Instruction*> order;
+        llvm::ReversePostOrderTraversal<llvm::Function*> rpo(&src_);
+        for (llvm::BasicBlock* bb : rpo)
+            for (llvm::Instruction& in : *bb) order.push_back(&in);
+        for (bool changed = true; changed;) {
+            changed = false;
+            std::set<llvm::BasicBlock*> joins, inDivergent;
+            for (llvm::BasicBlock* bb : rpo) {
+                auto* br = llvm::dyn_cast<llvm::BranchInst>(bb->getTerminator());
+                if (!br || !br->isConditional() || !varies(br->getCondition())) continue;
+                llvm::BasicBlock* p = ipdom(pdt, bb);
+                if (p) joins.insert(p);
+                std::vector<llvm::BasicBlock*> succ(llvm::succ_begin(bb), llvm::succ_end(bb));
+                for (llvm::BasicBlock* r : reach(succ, p)) inDivergent.insert(r);
+            }
+            auto mark = [&](const llvm::Value* v) { if (varying_.insert(v).second) changed = true; };
+            for (llvm::BasicBlock* b : inDivergent)
+                for (llvm::Instruction& in : *b)
+                    for (llvm::User* u : in.users())
+                        if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && !inDivergent.count(ui->getParent()))
+                            mark(&in);
+            for (llvm::Instruction* in : order) {
+                if (auto* st = llvm::dyn_cast<llvm::StoreInst>(in)) {
+                    if (llvm::AllocaInst* a = rootAlloca(st->getPointerOperand()))
+                        if (varies(st->getValueOperand()) || varies(st->getPointerOperand())
+                                || inDivergent.count(st->getParent()))
+                            mark(a);
+                    continue;
+                }
+                if (llvm::isa<llvm::AtomicRMWInst>(in) || llvm::isa<llvm::AtomicCmpXchgInst>(in)) { mark(in); continue; }
+                if (auto* phi = llvm::dyn_cast<llvm::PHINode>(in)) {
+                    bool v = joins.count(phi->getParent()) != 0;
+                    for (llvm::Value* x : phi->incoming_values()) v = v || varies(x);
+                    if (v) mark(phi);
+                    continue;
+                }
+                if (auto* cl = llvm::dyn_cast<llvm::CallInst>(in)) {
+                    llvm::Function* cf = cl->getCalledFunction();
+                    if (cf && isVirtualStub(cf)) {
+                        if (!stubResultUniform(cf->getName())) mark(cl);
+                        continue;
+                    }
+                    if (cf && !cf->isIntrinsic() && !isBarrierMarker(cf)) { mark(cl); continue; }
+                }
+                if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(in)) {
+                    llvm::AllocaInst* a = rootAlloca(ld->getPointerOperand());
+                    if (varies(ld->getPointerOperand()) || (a && varies(a))) mark(ld);
+                    continue;
+                }
+                if (auto* a = llvm::dyn_cast<llvm::AllocaInst>(in)) { (void) a; continue; }
+                for (llvm::Value* op : in->operands())
+                    if (varies(op)) { mark(in); break; }
+            }
+            for (llvm::Instruction* in : order)
+                if (llvm::isa<llvm::GetElementPtrInst>(in) || llvm::isa<llvm::CastInst>(in))
+                    if (llvm::AllocaInst* a = rootAlloca(in))
+                        if (varies(a)) mark(in);
+        }
+    }
+
+    bool regionHasWaveOrBarrier(const std::set<llvm::BasicBlock*>& blocks) const {
+        for (llvm::BasicBlock* b : blocks)
+            for (llvm::Instruction& in : *b)
+                if (auto* cl = llvm::dyn_cast<llvm::CallInst>(&in))
+                    if (llvm::Function* cf = cl->getCalledFunction())
+                        if (isVirtualStub(cf) || isBarrierMarker(cf)) return true;
+        return false;
+    }
+
+    // The outermost lane-divergent regions, each to run lane by lane. A region whose exit edge loops back (a loop
+    // with a lane-dependent exit) widens to the loop, entered from its preheader.
+    bool findRegions(llvm::DominatorTree& dt, llvm::PostDominatorTree& pdt, llvm::LoopInfo& li, std::string* whyNot) {
+        llvm::ReversePostOrderTraversal<llvm::Function*> rpo(&src_);
+        for (llvm::BasicBlock* bb : rpo) {
+            if (inRegion_.count(bb)) continue;
+            auto* br = llvm::dyn_cast<llvm::BranchInst>(bb->getTerminator());
+            if (!br || !br->isConditional() || !varies(br->getCondition())) continue;
+            Region r;
+            r.from = bb;
+            r.exit = ipdom(pdt, bb);
+            r.entries.assign(llvm::succ_begin(bb), llvm::succ_end(bb));
+            r.blocks = reach(r.entries, r.exit);
+            bool sese = true;
+            for (llvm::BasicBlock* b : r.blocks) sese = sese && dt.dominates(bb, b);
+            if (!sese) {
+                llvm::Loop* l = li.getLoopFor(bb);
+                while (l && !r.blocks.count(l->getHeader())) l = l->getParentLoop();
+                while (l && l->getParentLoop() && r.blocks.count(l->getParentLoop()->getHeader()))
+                    l = l->getParentLoop();
+                llvm::BasicBlock* pre = l ? l->getLoopPreheader() : nullptr;
+                if (!pre || inRegion_.count(pre)) {
+                    *whyNot = "a lane-dependent branch whose region has no single entry";
+                    return false;
+                }
+                r.from = pre;
+                r.exit = ipdom(pdt, l->getHeader());
+                r.entries = {l->getHeader()};
+                r.blocks = reach(r.entries, r.exit);
+                for (llvm::BasicBlock* b : r.blocks)
+                    if (!dt.dominates(l->getHeader(), b)) {
+                        *whyNot = "a lane-dependent loop whose region has no single entry";
+                        return false;
+                    }
+            }
+            if (!r.exit) {
+                *whyNot = "a lane-dependent branch with no common exit";
+                return false;
+            }
+            if (regionHasWaveOrBarrier(r.blocks)) {
+                *whyNot = "a wave op or barrier under lane-divergent control flow";
+                return false;
+            }
+            for (llvm::BasicBlock* b : r.blocks) inRegion_.insert(b);
+            regionFrom_[r.from] = regions_.size();
+            regions_.push_back(std::move(r));
+        }
+        return true;
+    }
+
+    llvm::Value* uni(llvm::Value* v) {
+        if (llvm::isa<llvm::Constant>(v) || llvm::isa<llvm::BasicBlock>(v) || llvm::isa<llvm::InlineAsm>(v)
+                || llvm::isa<llvm::MetadataAsValue>(v))
+            return v;
+        if (auto* a = llvm::dyn_cast<llvm::Argument>(v)) return argValue(a, 0);
+        auto it = uni_.find(v);
+        return it == uni_.end() ? nullptr : it->second;
+    }
+
+    llvm::Value* lane(llvm::Value* v, unsigned k) {
+        if (auto* a = llvm::dyn_cast<llvm::Argument>(v)) return argValue(a, k);
+        if (!varies(v)) return uni(v);
+        auto it = lanes_.find(v);
+        return it == lanes_.end() ? nullptr : it->second[k];
+    }
+
+    // The slot function's coordinates: (slot, tid.y, tid.z, ctaid xyz, ntid xyz, nctaid xyz) as the slot loop passed.
+    llvm::Value* argValue(llvm::Argument* a, unsigned k) {
+        llvm::Type* i32 = llvm::Type::getInt32Ty(ctx_);
+        switch (a->getArgNo()) {
+            case 0: return llvm::ConstantInt::get(i32, k);
+            case 6: return llvm::ConstantInt::get(i32, c_);
+            case 7: case 8: case 9: case 10: case 11: return llvm::ConstantInt::get(i32, 1);
+            default: return llvm::ConstantInt::get(i32, 0);
+        }
+    }
+
+    // `in` cloned at `b` with operands taken from lane `k` (or the uniform map when `k` < 0).
+    llvm::Instruction* cloneAt(llvm::IRBuilder<>& b, llvm::Instruction* in, int k) {
+        llvm::Instruction* c = in->clone();
+        for (unsigned i = 0; i < c->getNumOperands(); ++i) {
+            llvm::Value* op = in->getOperand(i);
+            if (llvm::isa<llvm::BasicBlock>(op)) continue;
+            llvm::Value* nv = k < 0 ? uni(op) : lane(op, (unsigned) k);
+            if (!nv) {
+                unmapped_ = in;
+                nv = llvm::PoisonValue::get(op->getType());
+            }
+            c->setOperand(i, nv);
+        }
+        b.Insert(c);
+        if (in->hasName()) c->setName(in->getName() + (k < 0 ? "" : ".l" + std::to_string(k)));
+        return c;
+    }
+
+    llvm::Value* vectorOf(llvm::IRBuilder<>& b, llvm::Value* v) {
+        auto* vt = llvm::FixedVectorType::get(v->getType(), c_);
+        llvm::Value* r = llvm::PoisonValue::get(vt);
+        for (unsigned k = 0; k < c_; ++k) {
+            llvm::Value* x = lane(v, k);
+            if (!x) {
+                unmappedValue_ = v;
+                x = llvm::PoisonValue::get(v->getType());
+            }
+            r = b.CreateInsertElement(r, x, uint64_t(k));
+        }
+        return r;
+    }
+
+    llvm::Function* variantOf(llvm::Function* stub) {
+        const std::string vn = stub->getName().str() + "_v" + std::to_string(c_);
+        llvm::Function* v = m_.getFunction(vn);
+        if (!v || v->empty()) {
+            attachVariants(m_, stub, w_, c_, s_);
+            v = m_.getFunction(vn);
+        }
+        return v;
+    }
+
+    void emitLockstep(llvm::IRBuilder<>& b, llvm::Instruction* in) {
+        if (auto* cl = llvm::dyn_cast<llvm::CallInst>(in)) {
+            llvm::Function* cf = cl->getCalledFunction();
+            if (cf && isVirtualStub(cf)) {
+                std::vector<llvm::Value*> args;
+                for (llvm::Value* a : cl->args()) args.push_back(vectorOf(b, a));
+                llvm::Value* r = b.CreateCall(variantOf(cf), args, cl->getName());
+                if (varies(cl)) {
+                    std::vector<llvm::Value*> ls;
+                    for (unsigned k = 0; k < c_; ++k) ls.push_back(b.CreateExtractElement(r, uint64_t(k)));
+                    lanes_[cl] = ls;
+                } else {
+                    uni_[cl] = b.CreateExtractElement(r, uint64_t(0));
+                }
+                return;
+            }
+            if (isBarrierMarker(cf)) {
+                b.CreateCall(llvm::Intrinsic::getOrInsertDeclaration(
+                    &m_, llvm::Intrinsic::spv_group_memory_barrier_with_group_sync), {});
+                return;
+            }
+        }
+        if (auto* a = llvm::dyn_cast<llvm::AllocaInst>(in)) {
+            llvm::BasicBlock& eBB = dst_.getEntryBlock();
+            llvm::IRBuilder<> eb(&eBB, eBB.getFirstInsertionPt());
+            if (!varies(a)) { uni_[a] = cloneAt(eb, a, -1); return; }
+            std::vector<llvm::Value*> ls;
+            for (unsigned k = 0; k < c_; ++k) ls.push_back(cloneAt(eb, a, (int) k));
+            lanes_[a] = ls;
+            return;
+        }
+        bool perLane = varies(in);
+        for (llvm::Value* op : in->operands()) perLane = perLane || varies(op);
+        if (!perLane) {
+            llvm::Instruction* c = cloneAt(b, in, -1);
+            if (!in->getType()->isVoidTy()) uni_[in] = c;
+            return;
+        }
+        std::vector<llvm::Value*> ls;
+        for (unsigned k = 0; k < c_; ++k) ls.push_back(cloneAt(b, in, (int) k));
+        if (!in->getType()->isVoidTy()) lanes_[in] = ls;
+    }
+
+    // Lane `k`'s copy of region `r`, entered from `enter` and leaving to `out`; the values of `r.exit`'s phis on
+    // this lane's way out are recorded for the exit.
+    void emitRegionLane(Region& r, unsigned k, llvm::BasicBlock* enter, llvm::BasicBlock* out) {
+        std::map<llvm::BasicBlock*, llvm::BasicBlock*> bmap;
+        for (llvm::BasicBlock* b : r.blocks)
+            bmap[b] = llvm::BasicBlock::Create(ctx_, b->getName() + ".l" + std::to_string(k), &dst_);
+        llvm::BasicBlock* exitK = llvm::BasicBlock::Create(ctx_, "region.out.l" + std::to_string(k), &dst_);
+        llvm::ValueToValueMapTy vm;
+        auto resolve = [&](llvm::Value* v) -> llvm::Value* {
+            auto it = vm.find(v);
+            if (it != vm.end()) return it->second;
+            if (llvm::isa<llvm::Constant>(v) || llvm::isa<llvm::MetadataAsValue>(v)) return v;
+            return lane(v, k);
+        };
+        auto target = [&](llvm::BasicBlock* s) {
+            auto it = bmap.find(s);
+            if (s == r.exit) return exitK;
+            if (it == bmap.end()) { regionEscape_ = true; return exitK; }
+            return it->second;
+        };
+        {
+            llvm::IRBuilder<> b(enter);
+            llvm::Instruction* term = r.from->getTerminator();
+            if (auto* br = llvm::dyn_cast<llvm::BranchInst>(term); br && br->isConditional()
+                    && r.blocks.count(br->getSuccessor(0)) + r.blocks.count(br->getSuccessor(1))
+                           + (br->getSuccessor(0) == r.exit) + (br->getSuccessor(1) == r.exit) == 2)
+                b.CreateCondBr(resolve(br->getCondition()), target(br->getSuccessor(0)), target(br->getSuccessor(1)));
+            else
+                b.CreateBr(target(r.entries.front()));
+        }
+        llvm::ReversePostOrderTraversal<llvm::Function*> rpo(&src_);
+        std::vector<llvm::PHINode*> phis;
+        for (llvm::BasicBlock* sb : rpo) {
+            if (!r.blocks.count(sb)) continue;
+            llvm::IRBuilder<> b(bmap[sb]);
+            for (llvm::Instruction& in : *sb) {
+                llvm::Instruction* c = in.clone();
+                if (in.hasName()) c->setName(in.getName() + ".l" + std::to_string(k));
+                b.Insert(c);
+                vm[&in] = c;
+                if (auto* phi = llvm::dyn_cast<llvm::PHINode>(c)) phis.push_back(phi);
+            }
+        }
+        for (llvm::BasicBlock* sb : r.blocks) {
+            for (llvm::Instruction& c : *bmap[sb]) {
+                if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&c)) {
+                    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+                        llvm::BasicBlock* ib = phi->getIncomingBlock(i);
+                        auto bi = bmap.find(ib);
+                        if (ib != r.from && bi == bmap.end()) { regionEscape_ = true; continue; }
+                        phi->setIncomingBlock(i, ib == r.from ? enter : bi->second);
+                        phi->setIncomingValue(i, resolve(phi->getIncomingValue(i)));
+                    }
+                    continue;
+                }
+                for (unsigned i = 0; i < c.getNumOperands(); ++i) {
+                    llvm::Value* op = c.getOperand(i);
+                    if (auto* ob = llvm::dyn_cast<llvm::BasicBlock>(op)) { c.setOperand(i, target(ob)); continue; }
+                    c.setOperand(i, resolve(op));
+                }
+            }
+        }
+        llvm::IRBuilder<> xb(exitK);
+        for (llvm::PHINode& p : r.exit->phis()) {
+            llvm::PHINode* np = xb.CreatePHI(p.getType(), 2, p.getName() + ".l" + std::to_string(k));
+            for (unsigned i = 0; i < p.getNumIncomingValues(); ++i) {
+                llvm::BasicBlock* ib = p.getIncomingBlock(i);
+                if (ib == r.from) np->addIncoming(resolve(p.getIncomingValue(i)), enter);
+                else if (r.blocks.count(ib)) np->addIncoming(resolve(p.getIncomingValue(i)), bmap[ib]);
+            }
+            exitVals_[&p].resize(c_);
+            exitVals_[&p][k] = np;
+        }
+        xb.CreateBr(out);
+        for (llvm::BasicBlock* sb : r.blocks)
+            for (llvm::Instruction& in : *sb)
+                for (llvm::User* u : in.users())
+                    if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && !r.blocks.count(ui->getParent())) {
+                        auto& ls = lanes_[&in];
+                        ls.resize(c_);
+                        ls[k] = vm[&in];
+                        break;
+                    }
+    }
+
+    bool emit(std::string* whyNot) {
+        llvm::ReversePostOrderTraversal<llvm::Function*> rpo(&src_);
+        bool missing = false;
+        auto dstOf = [&](llvm::BasicBlock* b) -> llvm::BasicBlock* {
+            auto it = bb_.find(b);
+            if (it != bb_.end()) return it->second;
+            missing = true;
+            return bb_.begin()->second;
+        };
+        llvm::BasicBlock* entryBB = llvm::BasicBlock::Create(ctx_, "entry", &dst_);
+        for (llvm::BasicBlock* sb : rpo)
+            if (!inRegion_.count(sb))
+                bb_[sb] = sb == &src_.getEntryBlock() ? entryBB : llvm::BasicBlock::Create(ctx_, sb->getName(), &dst_);
+        std::map<llvm::BasicBlock*, llvm::BasicBlock*> lastOf;
+        std::map<llvm::BasicBlock*, llvm::BasicBlock*> regionEnd;
+        std::vector<std::pair<llvm::PHINode*, std::vector<llvm::PHINode*>>> pendingPhis;
+        for (llvm::BasicBlock* sb : rpo) {
+            if (inRegion_.count(sb)) continue;
+            llvm::IRBuilder<> b(bb_[sb]);
+            for (llvm::Instruction& in : *sb) {
+                if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&in)) {
+                    std::vector<llvm::PHINode*> made;
+                    const unsigned n = varies(phi) ? c_ : 1;
+                    for (unsigned k = 0; k < n; ++k)
+                        made.push_back(b.CreatePHI(phi->getType(), phi->getNumIncomingValues(),
+                                                   phi->getName() + (n > 1 ? ".l" + std::to_string(k) : "")));
+                    if (n > 1) lanes_[phi] = std::vector<llvm::Value*>(made.begin(), made.end());
+                    else uni_[phi] = made[0];
+                    pendingPhis.push_back({phi, made});
+                    continue;
+                }
+                if (in.isTerminator()) break;
+                emitLockstep(b, &in);
+            }
+            llvm::Instruction* term = sb->getTerminator();
+            auto rit = regionFrom_.find(sb);
+            if (rit != regionFrom_.end()) {
+                Region& r = regions_[rit->second];
+                llvm::BasicBlock* cur = b.GetInsertBlock();
+                llvm::BasicBlock* after = llvm::BasicBlock::Create(ctx_, "region.done", &dst_);
+                for (unsigned k = 0; k < c_; ++k) {
+                    llvm::BasicBlock* enter = llvm::BasicBlock::Create(ctx_, "region.in.l" + std::to_string(k), &dst_);
+                    llvm::IRBuilder<>(cur).CreateBr(enter);
+                    llvm::BasicBlock* next = k + 1 < c_
+                        ? llvm::BasicBlock::Create(ctx_, "region.next.l" + std::to_string(k + 1), &dst_) : after;
+                    emitRegionLane(r, k, enter, next);
+                    cur = next;
+                }
+                llvm::IRBuilder<>(after).CreateBr(dstOf(r.exit));
+                regionEnd[r.exit] = after;
+                lastOf[sb] = after;
+                continue;
+            }
+            lastOf[sb] = b.GetInsertBlock();
+            if (auto* br = llvm::dyn_cast<llvm::BranchInst>(term)) {
+                if (br->isConditional()) {
+                    if (varies(br->getCondition())) { *whyNot = "an unregioned lane-dependent branch"; return false; }
+                    b.CreateCondBr(uni(br->getCondition()), dstOf(br->getSuccessor(0)), dstOf(br->getSuccessor(1)));
+                } else {
+                    b.CreateBr(dstOf(br->getSuccessor(0)));
+                }
+            } else if (llvm::isa<llvm::ReturnInst>(term)) {
+                b.CreateRetVoid();
+            } else if (llvm::isa<llvm::UnreachableInst>(term)) {
+                b.CreateUnreachable();
+            } else {
+                *whyNot = std::string("a ") + term->getOpcodeName() + " terminator";
+                return false;
+            }
+        }
+        for (auto& [phi, made] : pendingPhis) {
+            for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+                llvm::BasicBlock* ib = phi->getIncomingBlock(i);
+                if (inRegion_.count(ib) || regionFrom_.count(ib)) continue;
+                auto lo = lastOf.find(ib);
+                if (lo == lastOf.end()) { *whyNot = "a phi input from a block lockstep did not emit"; return false; }
+                llvm::BasicBlock* from = lo->second;
+                for (unsigned k = 0; k < made.size(); ++k) {
+                    llvm::Value* v = made.size() > 1 ? lane(phi->getIncomingValue(i), k) : uni(phi->getIncomingValue(i));
+                    if (!v) { *whyNot = "a phi input defined after its use"; return false; }
+                    made[k]->addIncoming(v, from);
+                }
+            }
+            auto re = regionEnd.find(phi->getParent());
+            if (re != regionEnd.end()) {
+                auto ev = exitVals_.find(phi);
+                for (unsigned k = 0; k < made.size(); ++k)
+                    made[k]->addIncoming(ev != exitVals_.end() && ev->second[k] ? ev->second[k]
+                                                                                : llvm::PoisonValue::get(phi->getType()),
+                                         re->second);
+            }
+        }
+        if (missing) { *whyNot = "a branch into a lane-divergent region other than at its entry"; return false; }
+        return true;
+    }
+
+    llvm::Function& src_;
+    llvm::Function& dst_;
+    llvm::Module& m_;
+    llvm::LLVMContext& ctx_;
+    unsigned w_, c_, s_;
+    std::set<const llvm::Value*> varying_;
+    std::set<llvm::BasicBlock*> inRegion_;
+    std::map<llvm::BasicBlock*, size_t> regionFrom_;
+    std::vector<Region> regions_;
+    std::map<const llvm::Value*, llvm::Value*> uni_;
+    std::map<const llvm::Value*, std::vector<llvm::Value*>> lanes_;
+    std::map<llvm::BasicBlock*, llvm::BasicBlock*> bb_;
+    std::map<const llvm::PHINode*, std::vector<llvm::Value*>> exitVals_;
+    llvm::Instruction* unmapped_ = nullptr;
+    llvm::Value* unmappedValue_ = nullptr;
+    bool regionEscape_ = false;
+};
+
+} // namespace
+
+llvm::Function* buildLockstepEntry(llvm::Function* slotFn, llvm::Module& m, const std::string& entryName,
+                                   unsigned waveWidth, unsigned subgroup, std::string* whyNot) {
+    llvm::LLVMContext& ctx = m.getContext();
+    const unsigned c = waveWidth / subgroup;
+    llvm::ValueToValueMapTy vm;
+    llvm::Function* work = llvm::CloneFunction(slotFn, vm);
+    work->setName(slotFn->getName() + ".wfv");
+    inlineHelpers(*work);
+    rematerializeInvariants(*work);
+    {
+        llvm::PassBuilder pb;
+        llvm::LoopAnalysisManager lam;
+        llvm::FunctionAnalysisManager fam;
+        llvm::CGSCCAnalysisManager cgam;
+        llvm::ModuleAnalysisManager mam;
+        pb.registerModuleAnalyses(mam);
+        pb.registerCGSCCAnalyses(cgam);
+        pb.registerFunctionAnalyses(fam);
+        pb.registerLoopAnalyses(lam);
+        pb.crossRegisterProxies(lam, fam, cgam, mam);
+        llvm::FunctionPassManager fpm;
+        fpm.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+        fpm.addPass(llvm::PromotePass());
+        fpm.addPass(llvm::LowerSwitchPass());
+        fpm.addPass(llvm::UnifyFunctionExitNodesPass());
+        fpm.addPass(llvm::LoopSimplifyPass());
+        fpm.addPass(llvm::LCSSAPass());
+        fpm.addPass(llvm::EarlyCSEPass());
+        fpm.run(*work, fam);
+    }
+    auto* entry = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), false),
+                                         llvm::Function::ExternalLinkage, entryName, &m);
+    Lockstep ls(*work, *entry, m, waveWidth, c, subgroup);
+    if (!ls.run(whyNot)) {
+        entry->dropAllReferences();
+        entry->eraseFromParent();
+        work->eraseFromParent();
+        return nullptr;
+    }
+    {
+        std::string t;
+        llvm::raw_string_ostream os(t);
+        if (llvm::verifyFunction(*entry, &os)) {
+            *whyNot = "the lockstep entry does not verify: " + t.substr(0, 300);
+            entry->dropAllReferences();
+            entry->eraseFromParent();
+            work->eraseFromParent();
+            return nullptr;
+        }
+    }
+    work->eraseFromParent();
+    for (const llvm::Attribute& a : slotFn->getAttributes().getFnAttrs()) entry->addFnAttr(a);
+    entry->addFnAttr("hlsl.shader", "compute");
+    entry->addFnAttr("hlsl.numthreads", std::to_string(kVulkanLocalSizeX) + ",1,1");
+    {
+        llvm::SmallVector<llvm::CallInst*, 16> calls;
+        for (llvm::BasicBlock& bb : *entry)
+            for (llvm::Instruction& in : bb)
+                if (auto* cl = llvm::dyn_cast<llvm::CallInst>(&in))
+                    if (llvm::Function* cf = cl->getCalledFunction())
+                        if (isVirtualStub(cf) && !cf->isDeclaration()) calls.push_back(cl);
+        for (llvm::CallInst* cl : calls) {
+            llvm::InlineFunctionInfo ifi;
+            llvm::InlineFunction(*cl, ifi);
+        }
+        llvm::PassBuilder pb;
+        llvm::LoopAnalysisManager lam;
+        llvm::FunctionAnalysisManager fam;
+        llvm::CGSCCAnalysisManager cgam;
+        llvm::ModuleAnalysisManager mam;
+        pb.registerModuleAnalyses(mam);
+        pb.registerCGSCCAnalyses(cgam);
+        pb.registerFunctionAnalyses(fam);
+        pb.registerLoopAnalyses(lam);
+        pb.crossRegisterProxies(lam, fam, cgam, mam);
+        llvm::ScalarizerPassOptions so;
+        so.ScalarizeMinBits = 0;
+        so.ScalarizeLoadStore = true;
+        llvm::FunctionPassManager fpm;
+        fpm.addPass(llvm::ScalarizerPass(so));
+        fpm.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+        fpm.addPass(llvm::PromotePass());
+        fpm.addPass(llvm::EarlyCSEPass());
+        fpm.run(*entry, fam);
+    }
+    foldElementGeps(*entry);
+    launderArrayIndices(*entry);
+    return entry;
+}
 } // namespace vulkan
 } // namespace xpu
 } // namespace cajeta

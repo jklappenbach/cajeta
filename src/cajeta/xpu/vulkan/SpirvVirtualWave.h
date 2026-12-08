@@ -49,6 +49,11 @@ namespace vulkan {
                                       unsigned waveWidth, unsigned subgroup,
                                       std::string* whyNot);
 
+    // The same entry built by running the C slots in lockstep (gpu-kernel-parity 9.2.7): uniform values once, the
+    // others once a slot. Null with the reason in `whyNot` for a construct it does not handle yet; `slotFn` untouched.
+    llvm::Function* buildLockstepEntry(llvm::Function* slotFn, llvm::Module& m, const std::string& entryName,
+                                       unsigned waveWidth, unsigned subgroup, std::string* whyNot);
+
 } // namespace vulkan
 } // namespace xpu
 } // namespace cajeta

@@ -1895,6 +1895,19 @@ llvm::Function* lowerVirtualKernel(const MethodPtr& method, llvm::Module& device
         return slotFn;
     }
     std::string whyNot;
+    if (std::getenv("CAJETA_XPU_VK_WFV")) {
+        llvm::Function* lockstep = buildLockstepEntry(slotFn, deviceModule, entryName, waveWidth, subgroup, &whyNot);
+        if (lockstep) {
+            if (std::getenv("CAJETA_XPU_VK_WFV_VERBOSE"))
+                fprintf(stderr, "cajeta: note: [xpu-wfv] %s: lockstep\n", entryName.c_str());
+            slotFn->eraseFromParent();
+            return lockstep;
+        }
+        if (std::getenv("CAJETA_XPU_VK_WFV_VERBOSE"))
+            fprintf(stderr, "cajeta: note: [xpu-wfv] %s: %s; the slot loop instead\n", entryName.c_str(),
+                    whyNot.c_str());
+        whyNot.clear();
+    }
     llvm::Function* entry = buildVirtualEntry(slotFn, deviceModule, tm, entryName, waveWidth,
                                               subgroup, &whyNot);
     if (!entry)
