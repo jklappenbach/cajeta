@@ -1895,16 +1895,21 @@ llvm::Function* lowerVirtualKernel(const MethodPtr& method, llvm::Module& device
         return slotFn;
     }
     std::string whyNot;
-    if (std::getenv("CAJETA_XPU_VK_WFV")) {
+    const char* wfv = std::getenv("CAJETA_XPU_VK_WFV");
+    if (!wfv || std::string(wfv) != "0") {
         llvm::Function* lockstep = buildLockstepEntry(slotFn, deviceModule, entryName, waveWidth, subgroup, &whyNot);
         if (lockstep) {
             if (std::getenv("CAJETA_XPU_VK_WFV_VERBOSE"))
                 fprintf(stderr, "cajeta: note: [xpu-wfv] %s: lockstep\n", entryName.c_str());
             return lockstep;
         }
-        if (std::getenv("CAJETA_XPU_VK_WFV_VERBOSE"))
-            fprintf(stderr, "cajeta: note: [xpu-wfv] %s: %s; the slot loop instead\n", entryName.c_str(),
-                    whyNot.c_str());
+        fprintf(stderr, "cajeta: note: [xpu-wfv-fallback] %s: %s; the slot loop instead\n", entryName.c_str(),
+                whyNot.c_str());
+        if (const char* log = std::getenv("CAJETA_XPU_VK_WFV_LOG"))
+            if (FILE* f = std::fopen(log, "a")) {
+                std::fprintf(f, "%s\t%s\n", entryName.c_str(), whyNot.c_str());
+                std::fclose(f);
+            }
         whyNot.clear();
     }
     llvm::Function* entry = buildVirtualEntry(slotFn, deviceModule, tm, entryName, waveWidth,

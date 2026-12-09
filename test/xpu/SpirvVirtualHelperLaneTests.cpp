@@ -5,6 +5,7 @@
 //
 #include "gtest/gtest.h"
 
+#include "../PortableEnv.h"
 #include "../jit/JitTestHelper.h"
 #include "KernelLoweringProbe.h"
 #include "XpuDeviceTestUtil.h"

@@ -563,7 +563,7 @@ TEST(XpuVulkanVirtualWave, aNarrowVariantKeepsEachWaveInItsSpanAndMatchesTheCpu)
 
 namespace {
 
-const char* kRefusalSource = R"CJ(
+const char* kLaneCountedSource = R"CJ(
 package test;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelThread;
@@ -599,19 +599,18 @@ public class R {
 
 }  // namespace
 
-// 2.1.5: a wave verb in a loop whose trip count differs between lanes has no virtual variant,
-// refused by name with the native kernel kept; its twin in a uniform loop lowers.
-TEST(XpuVulkanVirtualWave, aVerbInALaneCountedLoopIsRefusedAndItsUniformTwinLowers) {
+// gpu-kernel-parity 9.2.7: a wave verb in a loop whose trip count differs between lanes builds in lockstep, as does
+// its twin in a uniform loop (2.1.5 refused the first on the slot loop).
+TEST(XpuVulkanVirtualWave, aVerbInALaneCountedLoopAndItsUniformTwinBothLower) {
     CajetaJit::Options opts;
     opts.xpuBackends = {cajeta::xpu::Backend::Spirv};
     testing::internal::CaptureStderr();
-    auto jit = CajetaJit::compile(kRefusalSource, "test.R", opts);
+    auto jit = CajetaJit::compile(kLaneCountedSource, "test.R", opts);
     std::string text = testing::internal::GetCapturedStderr();
     ASSERT_NE(jit, nullptr) << text;
-    EXPECT_NE(text.find("[xpu-virtual-skipped] laneLoop$v8"), std::string::npos) << text;
-    EXPECT_NE(text.find("in a virtual wave of 32 lanes over subgroups of 8"), std::string::npos) << text;
+    EXPECT_EQ(text.find("[xpu-virtual-skipped]"), std::string::npos) << text;
+    EXPECT_EQ(text.find("[xpu-wfv-fallback]"), std::string::npos) << text;
     EXPECT_EQ(text.find("[xpu-kernel-skipped]"), std::string::npos) << text;
-    EXPECT_EQ(text.find("uniformLoop"), std::string::npos) << text;
 }
 
 namespace {

@@ -54,8 +54,8 @@ namespace vulkan {
                                         ShaderStage stage,
                                         const std::string& entryName = "");
 
-    // Lower `method` as a virtual wave of `waveWidth` lanes over subgroups of `subgroup`,
-    // returning the GLCompute entry. Throws XPU-N01 when a verb cannot run virtually.
+    // Lower `method` as a virtual wave of `waveWidth` lanes over subgroups of `subgroup`, built in lockstep (the slot
+    // loop under CAJETA_XPU_VK_WFV=0 or as a noted fallback); returns the GLCompute entry, XPU-N01 when it cannot.
     llvm::Function* lowerVirtualKernel(const MethodPtr& method, llvm::Module& deviceModule,
                                        llvm::TargetMachine& tm, const std::string& entryName,
                                        unsigned waveWidth, unsigned subgroup);
