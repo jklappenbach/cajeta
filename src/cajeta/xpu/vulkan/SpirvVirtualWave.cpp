@@ -1317,10 +1317,123 @@ private:
         return n && n->getIDom() ? n->getIDom()->getBlock() : nullptr;
     }
 
+    // Values that depend on the slot argument by data alone.
+    void slotDependence(const std::vector<llvm::Instruction*>& order) {
+        slotDep_.insert(src_.getArg(0));
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (llvm::Instruction* in : order) {
+                if (slotDep_.count(in)) continue;
+                for (llvm::Value* op : in->operands())
+                    if (slotDep_.count(op)) { slotDep_.insert(in); changed = true; break; }
+            }
+        }
+    }
+
+    static bool isConstMultipleOf(llvm::Value* v, uint64_t w) {
+        auto* c = llvm::dyn_cast<llvm::ConstantInt>(v);
+        return c && c->getZExtValue() % w == 0;
+    }
+
+    // A slot-independent multiple of the wave width: a constant one, a product with one, a shift by at least its log,
+    // or the logical block's x extent (a multiple of the wave in every virtual launch).
+    bool waveMultiple(llvm::Value* v) const {
+        if (slotDep_.count(v)) return false;
+        if (isConstMultipleOf(v, w_)) return true;
+        auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+        if (!bo) return false;
+        const unsigned logW = (unsigned) std::log2(w_);
+        if (bo->getOpcode() == llvm::Instruction::Mul)
+            return isConstMultipleOf(bo->getOperand(0), w_) || isConstMultipleOf(bo->getOperand(1), w_)
+                || isBlockX(bo->getOperand(0)) || isBlockX(bo->getOperand(1));
+        if (bo->getOpcode() == llvm::Instruction::Shl)
+            if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) return sh->getZExtValue() >= logW;
+        return false;
+    }
+
+    // The logical block's x extent: the workgroup-size witness times C, as the virtual target forms it.
+    bool isBlockX(llvm::Value* v) const {
+        auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+        if (!bo || bo->getOpcode() != llvm::Instruction::Mul) return false;
+        for (unsigned i = 0; i < 2; ++i)
+            if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(bo->getOperand(i)))
+                if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(ld->getPointerOperand()))
+                    if (gv->getName().starts_with(kWorkgroupDimWitness) && isConstMultipleOf(bo->getOperand(1 - i), c_))
+                        return true;
+        return false;
+    }
+
+    // Values of the form (a multiple of W) + (the logical lane): the slots of one invocation share the multiple.
+    void alignedLanes(const std::vector<llvm::Instruction*>& order) {
+        auto isSubLane = [&](llvm::Value* v) {
+            auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+            return bo && (bo->getOpcode() == llvm::Instruction::URem || bo->getOpcode() == llvm::Instruction::And)
+                && !slotDep_.count(bo->getOperand(0))
+                && ((bo->getOpcode() == llvm::Instruction::URem && isConstMultipleOf(bo->getOperand(1), s_)
+                     && llvm::cast<llvm::ConstantInt>(bo->getOperand(1))->getZExtValue() == s_)
+                    || (bo->getOpcode() == llvm::Instruction::And && llvm::isa<llvm::ConstantInt>(bo->getOperand(1))
+                        && llvm::cast<llvm::ConstantInt>(bo->getOperand(1))->getZExtValue() == s_ - 1));
+        };
+        auto isSlotTimesS = [&](llvm::Value* v) {
+            auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+            if (!bo || bo->getOpcode() != llvm::Instruction::Mul) return false;
+            for (unsigned i = 0; i < 2; ++i)
+                if (bo->getOperand(i) == src_.getArg(0)) {
+                    auto* c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1 - i));
+                    return c && c->getZExtValue() == s_;
+                }
+            return false;
+        };
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (llvm::Instruction* in : order) {
+                if (aligned_.count(in)) continue;
+                bool al = false;
+                if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(in); bo && bo->getOpcode() == llvm::Instruction::Add) {
+                    llvm::Value* a = bo->getOperand(0);
+                    llvm::Value* b = bo->getOperand(1);
+                    al = (isSubLane(a) && isSlotTimesS(b)) || (isSubLane(b) && isSlotTimesS(a))
+                      || (aligned_.count(a) && waveMultiple(b)) || (aligned_.count(b) && waveMultiple(a));
+                } else if (llvm::isa<llvm::ZExtInst>(in) || llvm::isa<llvm::SExtInst>(in)) {
+                    al = aligned_.count(in->getOperand(0)) != 0;
+                }
+                if (al) { aligned_.insert(in); changed = true; }
+            }
+        }
+    }
+
+    // `in` is the same for every slot although its operand is an aligned lane: a quotient by a multiple of W.
+    bool waveQuotient(llvm::Instruction* in) const {
+        auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(in);
+        if (!bo || !aligned_.count(bo->getOperand(0)) || slotDep_.count(bo->getOperand(1))) return false;
+        const unsigned logW = (unsigned) std::log2(w_);
+        switch (bo->getOpcode()) {
+            case llvm::Instruction::UDiv:
+            case llvm::Instruction::SDiv:
+                return isConstMultipleOf(bo->getOperand(1), w_);
+            case llvm::Instruction::LShr:
+            case llvm::Instruction::AShr:
+                if (auto* c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) return c->getZExtValue() >= logW;
+                return false;
+            case llvm::Instruction::And:
+                if (auto* c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) return (c->getZExtValue() & (w_ - 1)) == 0;
+                return false;
+            default:
+                return false;
+        }
+    }
+
     // Slot-varying values: the slot argument and what depends on it by data, by a lane-divergent branch's join, or
     // by memory a lane-divergent region writes.
     void analyse(llvm::DominatorTree&, llvm::PostDominatorTree& pdt, llvm::LoopInfo&) {
         varying_.insert(src_.getArg(0));
+        {
+            std::vector<llvm::Instruction*> all;
+            for (llvm::BasicBlock& bb : src_)
+                for (llvm::Instruction& in : bb) all.push_back(&in);
+            slotDependence(all);
+            alignedLanes(all);
+        }
         std::vector<llvm::Instruction*> order;
         llvm::ReversePostOrderTraversal<llvm::Function*> rpo(&src_);
         for (llvm::BasicBlock* bb : rpo)
@@ -1371,6 +1484,7 @@ private:
                     continue;
                 }
                 if (auto* a = llvm::dyn_cast<llvm::AllocaInst>(in)) { (void) a; continue; }
+                if (waveQuotient(in)) continue;
                 for (llvm::Value* op : in->operands())
                     if (varies(op)) { mark(in); break; }
             }
@@ -1538,11 +1652,19 @@ private:
             lanes_[a] = ls;
             return;
         }
-        bool perLane = varies(in);
-        for (llvm::Value* op : in->operands()) perLane = perLane || varies(op);
-        if (!perLane) {
+        bool anyLaned = false, onlyAnalysed = true;
+        for (llvm::Value* op : in->operands())
+            if (laned(op)) {
+                anyLaned = true;
+                onlyAnalysed = onlyAnalysed && varies(op);
+            }
+        if (!varies(in) && !anyLaned) {
             llvm::Instruction* c = cloneAt(b, in, -1);
             if (!in->getType()->isVoidTy()) uni_[in] = c;
+            return;
+        }
+        if (!varies(in) && onlyAnalysed && !in->getType()->isVoidTy() && !in->mayHaveSideEffects()) {
+            uni_[in] = cloneAt(b, in, 0);
             return;
         }
         std::vector<llvm::Value*> ls;
@@ -1712,20 +1834,20 @@ private:
         return phi;
     }
 
-    void setLanes(llvm::Value* v, std::vector<llvm::Value*> ls) {
-        varying_.insert(v);
-        lanes_[v] = std::move(ls);
-    }
+    void setLanes(llvm::Value* v, std::vector<llvm::Value*> ls) { lanes_[v] = std::move(ls); }
+
+    // Whether `v` was emitted once a slot (the slot argument always is).
+    bool laned(const llvm::Value* v) const { return v == src_.getArg(0) || lanes_.count(v) != 0; }
 
     // `in` under mask `m`: memory, atomics and calls only on set lanes; wave ops through their masked variants.
     void emitMaskedInst(llvm::IRBuilder<>& b, llvm::Instruction* in, const Mask& m) {
         auto anyVaries = [&]() {
             for (llvm::Value* op : in->operands())
-                if (varies(op)) return true;
+                if (laned(op)) return true;
             return false;
         };
         if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(in)) {
-            if (varies(ld->getPointerOperand()) || varies(ld)) {
+            if (laned(ld->getPointerOperand()) || varies(ld)) {
                 setLanes(ld, guardedLanes(b, m, ld->getType(), [&](llvm::IRBuilder<>& lb, unsigned k) {
                     return cloneAt(lb, ld, (int) k);
                 }));
@@ -2088,6 +2210,8 @@ private:
     llvm::LLVMContext& ctx_;
     unsigned w_, c_, s_;
     std::set<const llvm::Value*> varying_;
+    std::set<const llvm::Value*> slotDep_;
+    std::set<const llvm::Value*> aligned_;
     std::set<llvm::BasicBlock*> inRegion_;
     std::map<llvm::BasicBlock*, size_t> regionFrom_;
     std::vector<Region> regions_;

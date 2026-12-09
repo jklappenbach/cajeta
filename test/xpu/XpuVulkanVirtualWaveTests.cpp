@@ -918,3 +918,80 @@ TEST(XpuVulkanLockstep, lockstepRunsTheLlmShapesAndMatchesTheCpu) {
     sameBits(dev.a, cpu.a, "shapes");
     EXPECT_EQ(dev.picks, cpu.picks);
 }
+
+namespace {
+
+// A reduce under a branch on the wave index (the same for every slot) and under one on half a wave (not).
+const char* kQuotientSource = R"CJ(
+package test;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Wave;
+public class Q {
+    @Kernel
+    @Wave(width = 32)
+    public static void byWave(KernelBuffer<uint32> out) {
+        uint32 t = KernelThread.x();
+        uint32 r = 1000;
+        if (t / 32 == 1) { r = Wave.reduceSum(t); }
+        out[t] = r;
+    }
+    @Kernel
+    @Wave(width = 32)
+    public static void byHalf(KernelBuffer<uint32> out) {
+        uint32 t = KernelThread.x();
+        uint32 r = 1000;
+        if ((t / 16) % 2 == 1) { r = Wave.reduceSum(t); }
+        out[t] = r;
+    }
+    // 0 when both kernels give, for every thread of a 64-thread block, the sum over the lanes that took its arm.
+    public static int32 run() {
+        KernelBuffer<uint32> a = heap KernelBuffer<uint32>(64);
+        KernelBuffer<uint32> b = heap KernelBuffer<uint32>(64);
+        KernelStream s #= KernelStream.current();
+        byWave.launch(s, grid: [1], block: [64])(a);
+        byHalf.launch(s, grid: [1], block: [64])(b);
+        s.sync();
+        uint32[] ha = heap uint32[64];
+        uint32[] hb = heap uint32[64];
+        a.download(ha);
+        b.download(hb);
+        int32 bad = 0;
+        for (uint32 t = 0; t < 64; t = t + 1) {
+            uint32 wantA = 1000;
+            if (t / 32 == 1) { wantA = 0; for (uint32 j = 32; j < 64; j = j + 1) { wantA = wantA + j; } }
+            uint32 wantB = 1000;
+            if ((t / 16) % 2 == 1) {
+                uint32 base = (t / 32) * 32 + 16;
+                wantB = 0;
+                for (uint32 j = base; j < base + 16; j = j + 1) { wantB = wantB + j; }
+            }
+            if (ha[t] != wantA) { bad = bad + 1; }
+            if (hb[t] != wantB) { bad = bad + 100; }
+        }
+        return bad;
+    }
+}
+)CJ";
+
+}  // namespace
+
+// 9.2.7: a branch on `t / 32` is the same for every slot of an invocation and runs unmasked; one on `t / 16` splits
+// a wave, runs under masks, and its reduce sums the lanes that took the arm.
+TEST(XpuVulkanLockstep, aWaveIndexBranchIsUniformAndAHalfWaveBranchIsMasked) {
+    if (!lockstepOnLlvmpipe()) GTEST_SKIP() << "no llvmpipe with 8-lane subgroups";
+    CajetaJit::Options opts;
+    opts.xpuBackends = {cajeta::xpu::Backend::Spirv};
+    testing::internal::CaptureStderr();
+    auto jit = CajetaJit::compile(kQuotientSource, "test.Q", opts);
+    std::string compileText = testing::internal::GetCapturedStderr();
+    ASSERT_NE(jit, nullptr) << compileText;
+    auto run = jit->lookup<int32_t (*)()>("run");
+    ASSERT_NE(run, nullptr);
+    const int32_t got = run();
+    lockstepOff();
+    EXPECT_NE(compileText.find("byWave$v8: lockstep"), std::string::npos) << compileText;
+    EXPECT_NE(compileText.find("byHalf$v8: lockstep"), std::string::npos) << compileText;
+    EXPECT_EQ(got, 0) << "1 per wrong byWave cell, 100 per wrong byHalf cell\n" << compileText;
+}
