@@ -1242,6 +1242,12 @@ public:
         llvm::PostDominatorTree pdt(src_);
         llvm::LoopInfo li(dt);
         li_ = &li;
+        for (llvm::Loop* l : li.getLoopsInPreorder())
+            if (!l->isLCSSAForm(dt)) {
+                *whyNot = "a loop whose values leave it other than through its exit phis (" + l->getHeader()->getName().str()
+                          + ")";
+                return false;
+            }
         analyse(dt, pdt, li);
         if (!findRegions(dt, pdt, li, whyNot)) return false;
         if (!emit(whyNot)) return false;
@@ -1251,7 +1257,7 @@ public:
             return false;
         }
         if (regionEscape_) {
-            *whyNot = "a lane-divergent region with an edge out other than at its exit";
+            *whyNot = "a lane-divergent region with an edge out other than at its exit" + escapeWhere_;
             return false;
         }
         if (unmappedValue_ && !unmapped_) {
@@ -1517,7 +1523,7 @@ private:
             r.exit = ipdom(pdt, bb);
             r.entries.assign(llvm::succ_begin(bb), llvm::succ_end(bb));
             r.blocks = reach(r.entries, r.exit);
-            bool sese = true;
+            bool sese = !r.blocks.count(bb);
             for (llvm::BasicBlock* b : r.blocks) sese = sese && dt.dominates(bb, b);
             if (!sese) {
                 llvm::Loop* l = li.getLoopFor(bb);
@@ -1689,7 +1695,12 @@ private:
         auto target = [&](llvm::BasicBlock* s) {
             auto it = bmap.find(s);
             if (s == r.exit) return exitK;
-            if (it == bmap.end()) { regionEscape_ = true; return exitK; }
+            if (it == bmap.end()) {
+                if (!regionEscape_) escapeWhere_ = " (to " + s->getName().str() + ", region from "
+                                                   + r.from->getName().str() + ")";
+                regionEscape_ = true;
+                return exitK;
+            }
             return it->second;
         };
         {
@@ -2102,9 +2113,14 @@ private:
     bool emit(std::string* whyNot) {
         llvm::ReversePostOrderTraversal<llvm::Function*> rpo(&src_);
         bool missing = false;
+        std::string missingWhere;
+        llvm::BasicBlock* emitting = nullptr;
         auto dstOf = [&](llvm::BasicBlock* b) -> llvm::BasicBlock* {
             auto it = bb_.find(b);
             if (it != bb_.end()) return it->second;
+            if (!missing)
+                missingWhere = " (" + (emitting ? emitting->getName().str() : std::string("?")) + " -> "
+                               + b->getName().str() + ")";
             missing = true;
             return bb_.begin()->second;
         };
@@ -2117,6 +2133,7 @@ private:
         std::vector<std::pair<llvm::PHINode*, std::vector<llvm::PHINode*>>> pendingPhis;
         for (llvm::BasicBlock* sb : rpo) {
             if (inRegion_.count(sb)) continue;
+            emitting = sb;
             llvm::IRBuilder<> b(bb_[sb]);
             for (llvm::Instruction& in : *sb) {
                 if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&in)) {
@@ -2187,7 +2204,11 @@ private:
                 llvm::BasicBlock* from = lo->second;
                 for (unsigned k = 0; k < made.size(); ++k) {
                     llvm::Value* v = made.size() > 1 ? lane(phi->getIncomingValue(i), k) : uni(phi->getIncomingValue(i));
-                    if (!v) { *whyNot = "a phi input defined after its use"; return false; }
+                    if (!v) {
+                        *whyNot = "a phi input defined after its use (" + phi->getName().str() + " in "
+                                  + phi->getParent()->getName().str() + " from " + ib->getName().str() + ")";
+                        return false;
+                    }
                     made[k]->addIncoming(v, from);
                 }
             }
@@ -2200,7 +2221,10 @@ private:
                                          re->second);
             }
         }
-        if (missing) { *whyNot = "a branch into a lane-divergent region other than at its entry"; return false; }
+        if (missing) {
+            *whyNot = "a branch into a lane-divergent region other than at its entry" + missingWhere;
+            return false;
+        }
         return true;
     }
 
@@ -2223,6 +2247,7 @@ private:
     llvm::Value* unmappedValue_ = nullptr;
     llvm::Value* unmappedOp_ = nullptr;
     bool regionEscape_ = false;
+    std::string escapeWhere_;
     llvm::Instruction* maskedTerminator_ = nullptr;
     llvm::LoopInfo* li_ = nullptr;
     std::map<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>, Mask> edgeM_;
@@ -2237,6 +2262,11 @@ llvm::Function* buildLockstepEntry(llvm::Function* slotFn, llvm::Module& m, cons
                                    unsigned waveWidth, unsigned subgroup, std::string* whyNot) {
     llvm::LLVMContext& ctx = m.getContext();
     const unsigned c = waveWidth / subgroup;
+    inlineSlotReaders(*slotFn);
+    if (usedOutside(*slotFn)) {
+        *whyNot = "a helper still reads the slot function";
+        return nullptr;
+    }
     llvm::ValueToValueMapTy vm;
     llvm::Function* work = llvm::CloneFunction(slotFn, vm);
     work->setName(slotFn->getName() + ".wfv");
@@ -2259,8 +2289,8 @@ llvm::Function* buildLockstepEntry(llvm::Function* slotFn, llvm::Module& m, cons
         fpm.addPass(llvm::LowerSwitchPass());
         fpm.addPass(llvm::UnifyFunctionExitNodesPass());
         fpm.addPass(llvm::LoopSimplifyPass());
-        fpm.addPass(llvm::LCSSAPass());
         fpm.addPass(llvm::EarlyCSEPass());
+        fpm.addPass(llvm::LCSSAPass());
         fpm.run(*work, fam);
     }
     if (const char* dir = std::getenv("CAJETA_XPU_VK_WFV_DUMP")) {
@@ -2290,6 +2320,7 @@ llvm::Function* buildLockstepEntry(llvm::Function* slotFn, llvm::Module& m, cons
     }
     work->eraseFromParent();
     for (const llvm::Attribute& a : slotFn->getAttributes().getFnAttrs()) entry->addFnAttr(a);
+    slotFn->eraseFromParent();
     entry->addFnAttr("hlsl.shader", "compute");
     entry->addFnAttr("hlsl.numthreads", std::to_string(kVulkanLocalSizeX) + ",1,1");
     {

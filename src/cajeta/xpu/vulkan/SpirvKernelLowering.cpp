@@ -1900,7 +1900,6 @@ llvm::Function* lowerVirtualKernel(const MethodPtr& method, llvm::Module& device
         if (lockstep) {
             if (std::getenv("CAJETA_XPU_VK_WFV_VERBOSE"))
                 fprintf(stderr, "cajeta: note: [xpu-wfv] %s: lockstep\n", entryName.c_str());
-            slotFn->eraseFromParent();
             return lockstep;
         }
         if (std::getenv("CAJETA_XPU_VK_WFV_VERBOSE"))

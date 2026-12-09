@@ -995,3 +995,72 @@ TEST(XpuVulkanLockstep, aWaveIndexBranchIsUniformAndAHalfWaveBranchIsMasked) {
     EXPECT_NE(compileText.find("byHalf$v8: lockstep"), std::string::npos) << compileText;
     EXPECT_EQ(got, 0) << "1 per wrong byWave cell, 100 per wrong byHalf cell\n" << compileText;
 }
+
+namespace {
+
+const char* kLaneLoopSource = R"CJ(
+package test;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Wave;
+import cajeta.xpu.XpuLaunchException;
+public class L {
+    @Kernel
+    @Wave(width = 32)
+    public static void laneLoop(KernelBuffer<uint32> out, KernelBuffer<uint32> in) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 lane = Wave.laneId();
+        uint32 acc = 0;
+        uint32 j = 0;
+        while (j < lane) {
+            acc = acc + Wave.shuffleSync(in[g] + j, 31 - j % 2);
+            j = j + 1;
+        }
+        out[g] = acc;
+    }
+    // -2 refused, else the wrong cells of a 64-thread block; lanes 31 and 30, the ones read, stay in the loop.
+    public static int32 run() {
+        uint32[] h = heap uint32[64];
+        for (uint32 i = 0; i < 64; i = i + 1) { h[i] = i * 3 + 1; }
+        KernelBuffer<uint32> x = heap KernelBuffer<uint32>(64);
+        KernelBuffer<uint32> y = heap KernelBuffer<uint32>(64);
+        x.upload(h);
+        KernelStream s #= KernelStream.current();
+        try {
+            laneLoop.launch(s, grid: [1], block: [64])(y, x);
+            s.sync();
+        } catch (XpuLaunchException ex) {
+            return -2;
+        }
+        uint32[] r = heap uint32[64];
+        y.download(r);
+        int32 bad = 0;
+        for (uint32 t = 0; t < 64; t = t + 1) {
+            uint32 want = 0;
+            for (uint32 j = 0; j < t % 32; j = j + 1) { want = want + h[(t / 32) * 32 + 31 - j % 2] + j; }
+            if (r[t] != want) { bad = bad + 1; }
+        }
+        return bad;
+    }
+}
+)CJ";
+
+}  // namespace
+
+// 9.2.7: a loop whose header exit is lane-divergent and whose body holds a wave verb runs under masks in lockstep.
+TEST(XpuVulkanLockstep, aLaneCountedLoopWithAVerbRunsMasked) {
+    if (!lockstepOnLlvmpipe()) GTEST_SKIP() << "no llvmpipe with 8-lane subgroups";
+    CajetaJit::Options opts;
+    opts.xpuBackends = {cajeta::xpu::Backend::Spirv};
+    testing::internal::CaptureStderr();
+    auto jit = CajetaJit::compile(kLaneLoopSource, "test.L", opts);
+    std::string compileText = testing::internal::GetCapturedStderr();
+    ASSERT_NE(jit, nullptr) << compileText;
+    auto run = jit->lookup<int32_t (*)()>("run");
+    ASSERT_NE(run, nullptr);
+    const int32_t got = run();
+    lockstepOff();
+    EXPECT_NE(compileText.find("laneLoop$v8: lockstep"), std::string::npos) << compileText;
+    EXPECT_EQ(got, 0) << "-2 refused, else the wrong cells\n" << compileText;
+}
