@@ -1022,7 +1022,7 @@ static void cajeta_xpu_vk_rung_pick_report(void* arg) {
     (void) arg;
     pthread_mutex_lock(&g_xpu_cuda_lock);
     for (int i = 0; i < g_xpu_module_count; ++i) {
-        struct cajeta_xpu_module* m = &g_xpu_modules[i];
+        struct cajeta_xpu_module* m = CAJ_MODULE(i);
         if (m->backend != CAJ_XPU_VULKAN || !caj_vk_rung_base(m->name) || !m->image || m->len < 4) continue;
         char vr[16];
         int r = caj_vk_rung_locked(m);
@@ -1037,9 +1037,9 @@ static void cajeta_xpu_vk_rung_pick_report(void* arg) {
 // At device open: every registered Vulkan kernel's rung. Caller holds the lock.
 static void cajeta_xpu_vk_resolve_rungs_locked(void) {
     for (int i = 0; i < g_xpu_module_count; ++i)
-        if (g_xpu_modules[i].backend == CAJ_XPU_VULKAN && caj_vk_rung_base(g_xpu_modules[i].name)
-                && g_xpu_modules[i].image && g_xpu_modules[i].len >= 4)
-            caj_vk_rung_locked(&g_xpu_modules[i]);
+        if (CAJ_MODULE(i)->backend == CAJ_XPU_VULKAN && caj_vk_rung_base(CAJ_MODULE(i)->name)
+                && CAJ_MODULE(i)->image && CAJ_MODULE(i)->len >= 4)
+            caj_vk_rung_locked(CAJ_MODULE(i));
     static int reportPushed = 0;
     const char* rep = getenv("CAJETA_XPU_RUNG_REPORT");
     if (!reportPushed && rep && rep[0] == '1') {
@@ -1648,24 +1648,23 @@ static void cajeta_xpu_register_module_impl(const char* kernelName,
     int i;
     struct cajeta_xpu_module* e = NULL;
     for (i = 0; i < g_xpu_module_count; i++) {
-        if (g_xpu_modules[i].backend == backend &&
-            strncmp(g_xpu_modules[i].name, kernelName,
-                    sizeof(g_xpu_modules[i].name)) == 0) {
-            e = &g_xpu_modules[i];
+        if (CAJ_MODULE(i)->backend == backend &&
+            strncmp(CAJ_MODULE(i)->name, kernelName,
+                    sizeof(CAJ_MODULE(i)->name)) == 0) {
+            e = CAJ_MODULE(i);
             break;
         }
     }
-    if (!e && g_xpu_module_count < CAJETA_XPU_MAX_MODULES) {
-        e = &g_xpu_modules[g_xpu_module_count++];
+    if (!e && (e = (struct cajeta_xpu_module*) caj_reg_make(&g_xpu_modules, g_xpu_module_count))) {
+        g_xpu_module_count++;
         strncpy(e->name, kernelName, sizeof(e->name) - 1);
         e->name[sizeof(e->name) - 1] = '\0';
         e->backend = backend;
     }
     if (!e) {
         fprintf(stderr,
-                "cajeta.xpu: kernel registry FULL (%d) — dropping '%s'; "
-                "raise CAJETA_XPU_MAX_MODULES\n",
-                CAJETA_XPU_MAX_MODULES, kernelName);
+                "cajeta.xpu: the kernel registry cannot grow past %d entries; dropping '%s'\n",
+                g_xpu_module_count, kernelName);
     }
     if (e) {
         e->image = image;
@@ -1712,9 +1711,8 @@ struct cajeta_xpu_manifest {
     uint64_t lds;   // footprint.ldsStaticBytes, read at registration; 0 when absent
     uint64_t laneLds[3];   // footprint.ldsLaneMapBytes: the staging a probed lane map drops
 };
-// Two per module slot: a multi-arch bundle registers one manifest per arch.
-#define CAJETA_XPU_MAX_MANIFESTS (2 * CAJETA_XPU_MAX_MODULES)
-static struct cajeta_xpu_manifest g_xpu_manifests[CAJETA_XPU_MAX_MANIFESTS];
+static struct caj_reg g_xpu_manifests = { {0}, sizeof(struct cajeta_xpu_manifest) };
+#define CAJ_MANIFEST(i) ((struct cajeta_xpu_manifest*) caj_reg_at(&g_xpu_manifests, (i)))
 static int g_xpu_manifest_count;
 static uint32_t g_xpu_manifest_gen;   // bumped on every registration
 
@@ -1765,17 +1763,17 @@ void __cajeta_xpu_register_kernel_manifest(const char* kernelName,
     struct cajeta_xpu_manifest* e = NULL;
     int i;
     for (i = 0; i < g_xpu_manifest_count; i++) {
-        if (g_xpu_manifests[i].backend == (int) backend &&
-            strncmp(g_xpu_manifests[i].name, kernelName,
-                    sizeof(g_xpu_manifests[i].name)) == 0 &&
-            strncmp(g_xpu_manifests[i].arch, arch,
-                    sizeof(g_xpu_manifests[i].arch)) == 0) {
-            e = &g_xpu_manifests[i];
+        if (CAJ_MANIFEST(i)->backend == (int) backend &&
+            strncmp(CAJ_MANIFEST(i)->name, kernelName,
+                    sizeof(CAJ_MANIFEST(i)->name)) == 0 &&
+            strncmp(CAJ_MANIFEST(i)->arch, arch,
+                    sizeof(CAJ_MANIFEST(i)->arch)) == 0) {
+            e = CAJ_MANIFEST(i);
             break;
         }
     }
-    if (!e && g_xpu_manifest_count < CAJETA_XPU_MAX_MANIFESTS) {
-        e = &g_xpu_manifests[g_xpu_manifest_count++];
+    if (!e && (e = (struct cajeta_xpu_manifest*) caj_reg_make(&g_xpu_manifests, g_xpu_manifest_count))) {
+        g_xpu_manifest_count++;
         strncpy(e->name, kernelName, sizeof(e->name) - 1);
         e->name[sizeof(e->name) - 1] = '\0';
         strncpy(e->arch, arch, sizeof(e->arch) - 1);
@@ -1784,8 +1782,8 @@ void __cajeta_xpu_register_kernel_manifest(const char* kernelName,
     }
     if (!e) {
         fprintf(stderr,
-                "cajeta.xpu: kernel manifest registry FULL (%d) — dropping '%s'\n",
-                CAJETA_XPU_MAX_MANIFESTS, kernelName);
+                "cajeta.xpu: the kernel manifest registry cannot grow past %d entries; dropping '%s'\n",
+                g_xpu_manifest_count, kernelName);
     } else {
         e->json = (const char*) json;
         e->len = len;
@@ -1851,7 +1849,7 @@ static int caj_xpu_pinned_block(const char* name, int backend, int32_t out[3]) {
     } else {
         int32_t b[3] = {0, 0, 0};
         for (int i = 0; i < g_xpu_manifest_count; i++) {
-            struct cajeta_xpu_manifest* m = &g_xpu_manifests[i];
+            struct cajeta_xpu_manifest* m = CAJ_MANIFEST(i);
             if (m->backend != backend || !m->json ||
                 strncmp(m->name, name, sizeof(m->name)) != 0)
                 continue;
@@ -1885,7 +1883,7 @@ static struct caj_xpu_lds_slot g_xpu_lds_slots[CAJ_XPU_LDS_SLOTS];
 // variant ("k$v64") reads its kernel's record. Cached by name until the next registration.
 static uint64_t caj_xpu_manifest_lds(const char* name, int backend) {
     size_t n = strcspn(name, "$");
-    if (n >= sizeof(g_xpu_manifests[0].name)) return 0;
+    if (n >= sizeof(CAJ_MANIFEST(0)->name)) return 0;
     const uint32_t laneMap = backend == CAJ_XPU_VULKAN ? (uint32_t) __cajeta_xpu_vk_lane_map() : 0u;
     uint64_t lane[3] = {0, 0, 0};
     uint64_t h = 1469598103934665603ULL ^ (uint64_t) (uint32_t) backend;
@@ -1898,7 +1896,7 @@ static uint64_t caj_xpu_manifest_lds(const char* name, int backend) {
         memcpy(lane, slot->laneLds, sizeof(lane));
     } else {
         for (int i = 0; i < g_xpu_manifest_count; i++) {
-            const struct cajeta_xpu_manifest* e = &g_xpu_manifests[i];
+            const struct cajeta_xpu_manifest* e = CAJ_MANIFEST(i);
             if (e->backend != backend || !e->json || strncmp(e->name, name, n) != 0 || e->name[n])
                 continue;
             v = e->lds;
@@ -2001,10 +1999,10 @@ void* __cajeta_xpu_kernel_manifest_json(void* nameArr, int64_t len) {
     struct cajeta_xpu_manifest* pick = NULL;
     pthread_mutex_lock(&g_xpu_cuda_lock);
     for (i = 0; i < g_xpu_manifest_count; i++) {
-        if (g_xpu_manifests[i].backend == backend &&
-            strncmp(g_xpu_manifests[i].name, name,
-                    sizeof(g_xpu_manifests[i].name)) == 0) {
-            if (!pick) pick = &g_xpu_manifests[i];
+        if (CAJ_MANIFEST(i)->backend == backend &&
+            strncmp(CAJ_MANIFEST(i)->name, name,
+                    sizeof(CAJ_MANIFEST(i)->name)) == 0) {
+            if (!pick) pick = CAJ_MANIFEST(i);
             candidates++;
         }
     }
@@ -2016,7 +2014,7 @@ void* __cajeta_xpu_kernel_manifest_json(void* nameArr, int64_t len) {
         const char* lvl = __cajeta_xpu_cpu_level_name(__cajeta_xpu_cpu_kernel_level(name));
         pthread_mutex_lock(&g_xpu_cuda_lock);
         for (i = 0; i < g_xpu_manifest_count; i++) {
-            struct cajeta_xpu_manifest* e = &g_xpu_manifests[i];
+            struct cajeta_xpu_manifest* e = CAJ_MANIFEST(i);
             if (e->backend == backend && strncmp(e->name, name, sizeof(e->name)) == 0 &&
                 strncmp(e->arch, lvl, sizeof(e->arch)) == 0) {
                 pick = e;
@@ -2030,7 +2028,7 @@ void* __cajeta_xpu_kernel_manifest_json(void* nameArr, int64_t len) {
         if (cajeta_xpu_query_raw_device(&dev) && dev.archName[0]) {
             pthread_mutex_lock(&g_xpu_cuda_lock);
             for (i = 0; i < g_xpu_manifest_count; i++) {
-                struct cajeta_xpu_manifest* e = &g_xpu_manifests[i];
+                struct cajeta_xpu_manifest* e = CAJ_MANIFEST(i);
                 if (e->backend == backend && e->arch[0] &&
                     strncmp(e->name, name, sizeof(e->name)) == 0 &&
                     strncmp(e->arch, dev.archName, strlen(e->arch)) == 0) {
@@ -2129,11 +2127,11 @@ int32_t __cajeta_xpu_kernel_wave_width(const char* name, int32_t isTemplate) {
     int backend = cajeta_xpu_active_backend();
     if (backend < 0) return 0;
     size_t n = strlen(name);
-    char chosen[sizeof(g_xpu_manifests[0].name)];
+    char chosen[sizeof(CAJ_MANIFEST(0)->name)];
     chosen[0] = 0;
     pthread_mutex_lock(&g_xpu_cuda_lock);
     for (int i = 0; i < g_xpu_manifest_count; i++) {
-        struct cajeta_xpu_manifest* e = &g_xpu_manifests[i];
+        struct cajeta_xpu_manifest* e = CAJ_MANIFEST(i);
         if (e->backend != backend || !e->json) continue;
         int exact = strncmp(e->name, name, sizeof(e->name)) == 0;
         int inst = isTemplate && strncmp(e->name, name, n) == 0 && e->name[n] == '_';
@@ -2153,7 +2151,7 @@ int32_t __cajeta_xpu_kernel_wave_width(const char* name, int32_t isTemplate) {
     pthread_mutex_lock(&g_xpu_cuda_lock);
     for (int pass = 0; pass < 2 && !found; pass++) {
         for (int i = 0; i < g_xpu_manifest_count && !found; i++) {
-            struct cajeta_xpu_manifest* e = &g_xpu_manifests[i];
+            struct cajeta_xpu_manifest* e = CAJ_MANIFEST(i);
             if (e->backend != backend || !e->json ||
                 strncmp(e->name, chosen, sizeof(e->name)) != 0) continue;
             // First pass: the resolved cpu level only. Second: any copy.

@@ -29,30 +29,27 @@ struct cajeta_xpu_module {
     // The Vulkan rung this kernel takes on the open device (CAJ_VK_RUNG_*), 0 until resolved.
     int vkRung;
 };
-// An overflow is reported at registration (cajeta_xpu_register_module_impl).
-#define CAJETA_XPU_MAX_MODULES 1024
-static struct cajeta_xpu_module g_xpu_modules[CAJETA_XPU_MAX_MODULES];
+static struct caj_reg g_xpu_modules = { {0}, sizeof(struct cajeta_xpu_module) };
 static int g_xpu_module_count;
+#define CAJ_MODULE(i) ((struct cajeta_xpu_module*) caj_reg_at(&g_xpu_modules, (i)))
 
 // Find a registered image for `name` under `backend` (-1 = any): an exact
 // backend match wins, a legacy (-1) entry serves anyone. Caller holds the lock.
 static struct cajeta_xpu_module* cajeta_xpu_find_module(const char* name,
                                                         int backend) {
-    int i;
     struct cajeta_xpu_module* wild = NULL;
-    for (i = 0; i < g_xpu_module_count; i++) {
-        if (strncmp(g_xpu_modules[i].name, name,
-                    sizeof(g_xpu_modules[i].name)) == 0) {
-            if (backend == -1 || g_xpu_modules[i].backend == backend) {
-                return &g_xpu_modules[i];
-            }
-            if (g_xpu_modules[i].backend == -1 && !wild) {
-                wild = &g_xpu_modules[i];
-            }
+    const int n = g_xpu_module_count;
+    for (int base = 0; base < n; base += CAJ_REG_CHUNK) {
+        struct cajeta_xpu_module* c = CAJ_MODULE(base);
+        const int end = n - base < CAJ_REG_CHUNK ? n - base : CAJ_REG_CHUNK;
+        for (int k = 0; k < end; k++) {
+            struct cajeta_xpu_module* m = &c[k];
+            if (strncmp(m->name, name, sizeof(m->name)) != 0) continue;
+            if (backend == -1 || m->backend == backend) return m;
+            if (m->backend == -1 && !wild) wild = m;
         }
     }
-    if (wild) { return wild; }
-    return NULL;
+    return wild;
 }
 
 // --- Stream -----------------------------------------------------------------
@@ -554,11 +551,10 @@ static int32_t caj_cpu_level_wave(void) {
 // below it is the correctness gate's instrument (xpu-kernel-adaptor Unit 6):
 // every registered kernel either ran under a test or names the item that will
 // make it run.
-#ifndef CAJETA_XPU_CENSUS_MAX
-#define CAJETA_XPU_CENSUS_MAX 2048
-#endif
-static struct { char name[256]; int64_t launches; } g_xpu_census[CAJETA_XPU_CENSUS_MAX];
+struct caj_census_row { char name[256]; int64_t launches; };
+static struct caj_reg g_xpu_census = { {0}, sizeof(struct caj_census_row) };
 static int g_xpu_census_count = 0;
+#define CAJ_CENSUS(i) ((struct caj_census_row*) caj_reg_at(&g_xpu_census, (i)))
 static pthread_mutex_t g_xpu_census_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Called by the dispatch seam after a launch the failure counter did not mark.
@@ -578,25 +574,25 @@ void cajeta_xpu_census_note_launch(const char* name) {
     if (g_xpu_census_hint[hint].key == name) {
         int slot = g_xpu_census_hint[hint].slot;
         if (slot < g_xpu_census_count &&
-            strncmp(g_xpu_census[slot].name, name, sizeof(g_xpu_census[slot].name)) == 0) {
-            g_xpu_census[slot].launches++;
+            strncmp(CAJ_CENSUS(slot)->name, name, sizeof(CAJ_CENSUS(slot)->name)) == 0) {
+            CAJ_CENSUS(slot)->launches++;
             pthread_mutex_unlock(&g_xpu_census_lock);
             return;
         }
     }
     for (int i = 0; i < g_xpu_census_count; ++i) {
-        if (strncmp(g_xpu_census[i].name, name, sizeof(g_xpu_census[i].name)) == 0) {
-            g_xpu_census[i].launches++;
+        if (strncmp(CAJ_CENSUS(i)->name, name, sizeof(CAJ_CENSUS(i)->name)) == 0) {
+            CAJ_CENSUS(i)->launches++;
             g_xpu_census_hint[hint].key = name;
             g_xpu_census_hint[hint].slot = i;
             pthread_mutex_unlock(&g_xpu_census_lock);
             return;
         }
     }
-    if (g_xpu_census_count < CAJETA_XPU_CENSUS_MAX) {
-        snprintf(g_xpu_census[g_xpu_census_count].name,
-                 sizeof(g_xpu_census[g_xpu_census_count].name), "%s", name);
-        g_xpu_census[g_xpu_census_count].launches = 1;
+    struct caj_census_row* row = (struct caj_census_row*) caj_reg_make(&g_xpu_census, g_xpu_census_count);
+    if (row) {
+        snprintf(row->name, sizeof(row->name), "%s", name);
+        row->launches = 1;
         g_xpu_census_hint[hint].key = name;
         g_xpu_census_hint[hint].slot = g_xpu_census_count;
         g_xpu_census_count++;
@@ -614,7 +610,7 @@ int64_t __cajeta_xpu_kernel_launch_count(void* nameArr, int64_t len) {
     int64_t n = 0;
     pthread_mutex_lock(&g_xpu_census_lock);
     for (int i = 0; i < g_xpu_census_count; ++i) {
-        if (strcmp(g_xpu_census[i].name, name) == 0) { n = g_xpu_census[i].launches; break; }
+        if (strcmp(CAJ_CENSUS(i)->name, name) == 0) { n = CAJ_CENSUS(i)->launches; break; }
     }
     pthread_mutex_unlock(&g_xpu_census_lock);
     return n;
@@ -622,10 +618,9 @@ int64_t __cajeta_xpu_kernel_launch_count(void* nameArr, int64_t len) {
 
 // Launches that took a rung (gpu-kernel-parity 14.3.1): one row per kernel and rung, counted where the
 // launcher switches to the variant, and printed as `rung-row` lines on the runtime's exit chain.
-#ifndef CAJETA_XPU_RUNGS_MAX
-#define CAJETA_XPU_RUNGS_MAX 1024
-#endif
-static struct { char name[256]; char rung[32]; int64_t launches; } g_xpu_rungs[CAJETA_XPU_RUNGS_MAX];
+struct caj_rung_row { char name[256]; char rung[32]; int64_t launches; };
+static struct caj_reg g_xpu_rungs = { {0}, sizeof(struct caj_rung_row) };
+#define CAJ_RUNG(i) ((struct caj_rung_row*) caj_reg_at(&g_xpu_rungs, (i)))
 static int g_xpu_rung_count = 0;
 static int g_xpu_rung_reported = 0;
 static pthread_mutex_t g_xpu_rung_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -635,8 +630,8 @@ static void cajeta_xpu_rung_report(void* arg) {
     (void) arg;
     pthread_mutex_lock(&g_xpu_rung_lock);
     for (int i = 0; i < g_xpu_rung_count; ++i)
-        fprintf(stderr, "rung-row\t%s\t%s\t%lld\n", g_xpu_rungs[i].name, g_xpu_rungs[i].rung,
-                (long long) g_xpu_rungs[i].launches);
+        fprintf(stderr, "rung-row\t%s\t%s\t%lld\n", CAJ_RUNG(i)->name, CAJ_RUNG(i)->rung,
+                (long long) CAJ_RUNG(i)->launches);
     pthread_mutex_unlock(&g_xpu_rung_lock);
 }
 
@@ -645,16 +640,17 @@ void cajeta_xpu_rung_note(const char* name, const char* rung) {
     if (!name || !name[0] || !rung || !rung[0]) return;
     pthread_mutex_lock(&g_xpu_rung_lock);
     for (int i = 0; i < g_xpu_rung_count; ++i) {
-        if (strcmp(g_xpu_rungs[i].name, name) == 0 && strcmp(g_xpu_rungs[i].rung, rung) == 0) {
-            g_xpu_rungs[i].launches++;
+        if (strcmp(CAJ_RUNG(i)->name, name) == 0 && strcmp(CAJ_RUNG(i)->rung, rung) == 0) {
+            CAJ_RUNG(i)->launches++;
             pthread_mutex_unlock(&g_xpu_rung_lock);
             return;
         }
     }
-    if (g_xpu_rung_count < CAJETA_XPU_RUNGS_MAX) {
-        snprintf(g_xpu_rungs[g_xpu_rung_count].name, sizeof(g_xpu_rungs[0].name), "%s", name);
-        snprintf(g_xpu_rungs[g_xpu_rung_count].rung, sizeof(g_xpu_rungs[0].rung), "%s", rung);
-        g_xpu_rungs[g_xpu_rung_count].launches = 1;
+    struct caj_rung_row* row = (struct caj_rung_row*) caj_reg_make(&g_xpu_rungs, g_xpu_rung_count);
+    if (row) {
+        snprintf(row->name, sizeof(row->name), "%s", name);
+        snprintf(row->rung, sizeof(row->rung), "%s", rung);
+        row->launches = 1;
         g_xpu_rung_count++;
     }
     int first = !g_xpu_rung_reported;
@@ -675,35 +671,46 @@ int64_t __cajeta_xpu_rung_launch_count(void* nameArr, int64_t len, void* rungArr
     int64_t n = 0;
     pthread_mutex_lock(&g_xpu_rung_lock);
     for (int i = 0; i < g_xpu_rung_count; ++i)
-        if (strcmp(g_xpu_rungs[i].name, name) == 0 && strcmp(g_xpu_rungs[i].rung, rung) == 0) {
-            n = g_xpu_rungs[i].launches;
+        if (strcmp(CAJ_RUNG(i)->name, name) == 0 && strcmp(CAJ_RUNG(i)->rung, rung) == 0) {
+            n = CAJ_RUNG(i)->launches;
             break;
         }
     pthread_mutex_unlock(&g_xpu_rung_lock);
     return n;
 }
 
-// The registry the LAUNCH consults, enumerated: distinct kernel names that
-// have device code for the active backend. CPU keeps thunks, the others keep
-// one module per (name, backend), with backend -1 serving anyone. Defined
-// after the module table and the CPU registry it reads.
-static int cajeta_xpu_registry_names(const char* (*out)[CAJETA_XPU_MAX_MODULES]);
+// The registry the LAUNCH consults, enumerated: distinct kernel names with device code for the active backend, in
+// registration order, as copies rebuilt when the registry or the backend changes. CPU keeps thunks, the others one
+// module per (name, backend), with backend -1 serving anyone.
+static char** g_xpu_names;
+static int g_xpu_names_n, g_xpu_names_cap, g_xpu_names_backend = -2;
+static unsigned g_xpu_names_gen;
+static uint64_t g_xpu_names_cpu_gen;
+static pthread_mutex_t g_xpu_names_lock = PTHREAD_MUTEX_INITIALIZER;
+static int cajeta_xpu_registry_names_locked(void);
 
 int32_t __cajeta_xpu_kernel_registry_count(void) {
-    const char* names[CAJETA_XPU_MAX_MODULES];
-    return cajeta_xpu_registry_names(&names);
+    pthread_mutex_lock(&g_xpu_names_lock);
+    int n = cajeta_xpu_registry_names_locked();
+    pthread_mutex_unlock(&g_xpu_names_lock);
+    return n;
 }
 
 // Copies name `index` (in registry order) into `outArr` (an int8[] with
 // capacity `cap`, payload at +8); returns its length, 0 when out of range.
 int64_t __cajeta_xpu_kernel_registry_name(int32_t index, void* outArr, int64_t cap) {
-    const char* names[CAJETA_XPU_MAX_MODULES];
-    int n = cajeta_xpu_registry_names(&names);
-    if (index < 0 || index >= n || !outArr || cap <= 0) return 0;
-    size_t len = strlen(names[index]);
-    if ((int64_t) len > cap) len = (size_t) cap;
-    memcpy((char*) outArr + 8, names[index], len);
-    return (int64_t) len;
+    if (!outArr || cap <= 0) return 0;
+    pthread_mutex_lock(&g_xpu_names_lock);
+    int n = cajeta_xpu_registry_names_locked();
+    int64_t got = 0;
+    if (index >= 0 && index < n) {
+        size_t len = strlen(g_xpu_names[index]);
+        if ((int64_t) len > cap) len = (size_t) cap;
+        memcpy((char*) outArr + 8, g_xpu_names[index], len);
+        got = (int64_t) len;
+    }
+    pthread_mutex_unlock(&g_xpu_names_lock);
+    return got;
 }
 
 // Whether name[from, to) is a suffix the launcher appends: "sw", "pt", "d2", "f2" or "v<digits>".
@@ -844,33 +851,57 @@ int32_t __cajeta_xpu_active_backend_id(void) {
     return (int32_t) cajeta_xpu_active_backend();
 }
 
-// Distinct registered kernel names for the active backend, in registration
-// order. Returns the count; `out` receives borrowed pointers into the tables.
-static int cajeta_xpu_registry_names(const char* (*out)[CAJETA_XPU_MAX_MODULES]) {
+// Appends a copy of `name` (at most `max` bytes) unless the enumeration has it; 0 when memory runs out.
+static int caj_xpu_names_add(const char* name, size_t max) {
+    for (int j = 0; j < g_xpu_names_n; ++j)
+        if (strncmp(g_xpu_names[j], name, max) == 0) return 1;
+    if (g_xpu_names_n == g_xpu_names_cap) {
+        int cap = g_xpu_names_cap ? 2 * g_xpu_names_cap : 1024;
+        char** grown = (char**) realloc(g_xpu_names, (size_t) cap * sizeof(*grown));
+        if (!grown) return 0;
+        g_xpu_names = grown;
+        g_xpu_names_cap = cap;
+    }
+    size_t len = 0;
+    while (len < max && name[len]) ++len;
+    char* copy = (char*) malloc(len + 1);
+    if (!copy) return 0;
+    memcpy(copy, name, len);
+    copy[len] = '\0';
+    g_xpu_names[g_xpu_names_n++] = copy;
+    return 1;
+}
+
+// The enumeration's length, rebuilt first when the registry or the backend changed. Caller holds g_xpu_names_lock.
+static int cajeta_xpu_registry_names_locked(void) {
     int backend = cajeta_xpu_active_backend();
-    int n = 0;
-    if (backend == CAJ_XPU_CPU) {
-        for (int i = 0; i < g_cpu_kernel_count && n < CAJETA_XPU_MAX_MODULES; ++i) {
-            if (!g_cpu_kernels[i].name || !g_cpu_kernels[i].fn) continue;
-            int dup = 0;   // a portable build registers a name once a level
-            for (int j = 0; j < n; ++j)
-                if (strcmp((*out)[j], g_cpu_kernels[i].name) == 0) { dup = 1; break; }
-            if (!dup) (*out)[n++] = g_cpu_kernels[i].name;
-        }
-        return n;
-    }
     pthread_mutex_lock(&g_xpu_cuda_lock);
-    for (int i = 0; i < g_xpu_module_count && n < CAJETA_XPU_MAX_MODULES; ++i) {
-        struct cajeta_xpu_module* m = &g_xpu_modules[i];
-        if (!(m->backend == backend || m->backend == -1)) continue;
-        if (!m->image || m->len < 4) continue;
-        int dup = 0;
-        for (int j = 0; j < n; ++j)
-            if (strncmp((*out)[j], m->name, sizeof(m->name)) == 0) { dup = 1; break; }
-        if (!dup) (*out)[n++] = m->name;
+    unsigned gen = g_xpu_registry_gen;
+    uint64_t cpuGen = g_cpu_level_gen;
+    if (backend == g_xpu_names_backend && gen == g_xpu_names_gen && cpuGen == g_xpu_names_cpu_gen) {
+        pthread_mutex_unlock(&g_xpu_cuda_lock);
+        return g_xpu_names_n;
     }
+    for (int j = 0; j < g_xpu_names_n; ++j) free(g_xpu_names[j]);
+    g_xpu_names_n = 0;
+    int ok = 1;
+    if (backend == CAJ_XPU_CPU) {
+        for (int i = 0; ok && i < g_cpu_kernel_count; ++i)
+            if (g_cpu_kernels[i].name && g_cpu_kernels[i].fn)
+                ok = caj_xpu_names_add(g_cpu_kernels[i].name, 256);
+    } else {
+        for (int i = 0; ok && i < g_xpu_module_count; ++i) {
+            struct cajeta_xpu_module* m = CAJ_MODULE(i);
+            if (!(m->backend == backend || m->backend == -1)) continue;
+            if (!m->image || m->len < 4) continue;
+            ok = caj_xpu_names_add(m->name, sizeof(m->name));
+        }
+    }
+    g_xpu_names_backend = ok ? backend : -2;
+    g_xpu_names_gen = gen;
+    g_xpu_names_cpu_gen = cpuGen;
     pthread_mutex_unlock(&g_xpu_cuda_lock);
-    return n;
+    return g_xpu_names_n;
 }
 
 // Device geometry: the machine shape a kernel needs to size itself, from the

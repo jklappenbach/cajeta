@@ -1648,9 +1648,8 @@ struct cajeta_kparams {
     // (1 = none), or NULL when the kernel assumes none at all.
     const uint8_t* align;
 };
-// 1024 by convention, equal to CAJETA_XPU_MAX_MODULES; overflow drops kernels.
-#define CAJETA_XPU_MAX_KPARAMS 1024
-static struct cajeta_kparams g_xpu_kparams[CAJETA_XPU_MAX_KPARAMS];
+static struct caj_reg g_xpu_kparams = { {0}, sizeof(struct cajeta_kparams) };
+#define CAJ_KPARAMS(i) ((struct cajeta_kparams*) caj_reg_at(&g_xpu_kparams, (i)))
 static int g_xpu_kparam_count;
 
 // Registers (or replaces, by name) a kernel's param metadata; arrays kept by pointer.
@@ -1662,22 +1661,21 @@ void __cajeta_xpu_register_kernel_params(const char* name, int32_t count,
     // Dedup by name: a re-registration overwrites rather than exhausting the table.
     int idx = -1;
     for (int i = 0; i < g_xpu_kparam_count; ++i)
-        if (strncmp(g_xpu_kparams[i].name, name,
-                    sizeof(g_xpu_kparams[i].name)) == 0) { idx = i; break; }
+        if (strncmp(CAJ_KPARAMS(i)->name, name,
+                    sizeof(CAJ_KPARAMS(i)->name)) == 0) { idx = i; break; }
     int isNew = 0;
     if (idx < 0) {
-        if (g_xpu_kparam_count >= CAJETA_XPU_MAX_KPARAMS) {
+        if (!caj_reg_make(&g_xpu_kparams, g_xpu_kparam_count)) {
             fprintf(stderr,
-                    "cajeta.xpu: kparams registry FULL (%d) — dropping "
-                    "'%s'; raise CAJETA_XPU_MAX_KPARAMS\n",
-                    CAJETA_XPU_MAX_KPARAMS, name);
+                    "cajeta.xpu: the kparams registry cannot grow past %d entries; dropping '%s'\n",
+                    g_xpu_kparam_count, name);
             pthread_mutex_unlock(&g_xpu_cuda_lock);
             return;
         }
         idx = g_xpu_kparam_count;
         isNew = 1;
     }
-    struct cajeta_kparams* e = &g_xpu_kparams[idx];
+    struct cajeta_kparams* e = CAJ_KPARAMS(idx);
     strncpy(e->name, name, sizeof(e->name) - 1);
     e->name[sizeof(e->name) - 1] = '\0';
     e->count = count;
@@ -1699,9 +1697,9 @@ void __cajeta_xpu_register_kernel_param_align(const char* name, int32_t count,
     if (!name || !align) return;
     pthread_mutex_lock(&g_xpu_cuda_lock);
     for (int i = 0; i < g_xpu_kparam_count; ++i) {
-        if (strncmp(g_xpu_kparams[i].name, name,
-                    sizeof(g_xpu_kparams[i].name)) == 0) {
-            if (g_xpu_kparams[i].count == count) g_xpu_kparams[i].align = align;
+        if (strncmp(CAJ_KPARAMS(i)->name, name,
+                    sizeof(CAJ_KPARAMS(i)->name)) == 0) {
+            if (CAJ_KPARAMS(i)->count == count) CAJ_KPARAMS(i)->align = align;
             break;
         }
     }
@@ -1720,8 +1718,8 @@ void __cajeta_xpu_register_kernel_param_align(const char* name, int32_t count,
 // Zero for every kernel that fits, which is nearly all of them: this table
 // stays empty unless something actually needed relocating.
 struct cajeta_dynshared { char name[256]; uint32_t bytes; };
-#define CAJETA_XPU_MAX_DYNSHARED 256
-static struct cajeta_dynshared g_xpu_dynshared[CAJETA_XPU_MAX_DYNSHARED];
+static struct caj_reg g_xpu_dynshared = { {0}, sizeof(struct cajeta_dynshared) };
+#define CAJ_DYNSHARED(i) ((struct cajeta_dynshared*) caj_reg_at(&g_xpu_dynshared, (i)))
 static int g_xpu_dynshared_count;
 
 void __cajeta_xpu_register_dynamic_shared(const char* name, uint32_t bytes) {
@@ -1729,25 +1727,25 @@ void __cajeta_xpu_register_dynamic_shared(const char* name, uint32_t bytes) {
     pthread_mutex_lock(&g_xpu_cuda_lock);
     int idx = -1;
     for (int i = 0; i < g_xpu_dynshared_count; ++i)
-        if (strncmp(g_xpu_dynshared[i].name, name,
-                    sizeof(g_xpu_dynshared[i].name)) == 0) { idx = i; break; }
+        if (strncmp(CAJ_DYNSHARED(i)->name, name,
+                    sizeof(CAJ_DYNSHARED(i)->name)) == 0) { idx = i; break; }
     int isNew = 0;
     if (idx < 0) {
-        if (g_xpu_dynshared_count >= CAJETA_XPU_MAX_DYNSHARED) {
+        if (!caj_reg_make(&g_xpu_dynshared, g_xpu_dynshared_count)) {
             fprintf(stderr,
-                    "cajeta.xpu: dynamic-shared registry FULL (%d) — dropping "
+                    "cajeta.xpu: the dynamic-shared registry cannot grow past %d entries; dropping "
                     "'%s'; its launch will fail for want of shared memory\n",
-                    CAJETA_XPU_MAX_DYNSHARED, name);
+                    g_xpu_dynshared_count, name);
             pthread_mutex_unlock(&g_xpu_cuda_lock);
             return;
         }
         idx = g_xpu_dynshared_count;
         isNew = 1;
     }
-    strncpy(g_xpu_dynshared[idx].name, name,
-            sizeof(g_xpu_dynshared[idx].name) - 1);
-    g_xpu_dynshared[idx].name[sizeof(g_xpu_dynshared[idx].name) - 1] = '\0';
-    g_xpu_dynshared[idx].bytes = bytes;
+    strncpy(CAJ_DYNSHARED(idx)->name, name,
+            sizeof(CAJ_DYNSHARED(idx)->name) - 1);
+    CAJ_DYNSHARED(idx)->name[sizeof(CAJ_DYNSHARED(idx)->name) - 1] = '\0';
+    CAJ_DYNSHARED(idx)->bytes = bytes;
     g_xpu_registry_gen++;
     if (isNew) g_xpu_dynshared_count++;
     pthread_mutex_unlock(&g_xpu_cuda_lock);
@@ -1756,17 +1754,20 @@ void __cajeta_xpu_register_dynamic_shared(const char* name, uint32_t bytes) {
 static uint32_t cajeta_xpu_dynamic_shared_bytes(const char* name) {
     if (!name) return 0;
     for (int i = 0; i < g_xpu_dynshared_count; ++i)
-        if (strncmp(g_xpu_dynshared[i].name, name,
-                    sizeof(g_xpu_dynshared[i].name)) == 0)
-            return g_xpu_dynshared[i].bytes;
+        if (strncmp(CAJ_DYNSHARED(i)->name, name,
+                    sizeof(CAJ_DYNSHARED(i)->name)) == 0)
+            return CAJ_DYNSHARED(i)->bytes;
     return 0;
 }
 
 static struct cajeta_kparams* cajeta_xpu_find_kparams(const char* name) {
-    for (int i = 0; i < g_xpu_kparam_count; ++i)
-        if (strncmp(g_xpu_kparams[i].name, name,
-                    sizeof(g_xpu_kparams[i].name)) == 0)
-            return &g_xpu_kparams[i];
+    const int n = g_xpu_kparam_count;
+    for (int base = 0; base < n; base += CAJ_REG_CHUNK) {
+        struct cajeta_kparams* c = CAJ_KPARAMS(base);
+        const int end = n - base < CAJ_REG_CHUNK ? n - base : CAJ_REG_CHUNK;
+        for (int k = 0; k < end; ++k)
+            if (strncmp(c[k].name, name, sizeof(c[k].name)) == 0) return &c[k];
+    }
     return NULL;
 }
 

@@ -108,30 +108,29 @@ void* __cajeta_xpu_device_arch(void) {
     return caj_xpu_calib_bytes(arch, strlen(arch));
 }
 
-#define CAJ_XPU_CALIB_MAX 256
-
 struct caj_xpu_calib_record {
     char slot[128];
     const uint8_t* bytes;
     int64_t len;
 };
 
-static struct caj_xpu_calib_record g_xpu_calib[CAJ_XPU_CALIB_MAX];
+static struct caj_reg g_xpu_calib = { {0}, sizeof(struct caj_xpu_calib_record) };
+#define CAJ_CALIB(i) ((struct caj_xpu_calib_record*) caj_reg_at(&g_xpu_calib, (i)))
 static int g_xpu_calib_count = 0;
 static pthread_mutex_t g_xpu_calib_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Registers one read-only record embedded at build (§12.4c); the bytes must outlive the program. */
 void __cajeta_xpu_register_calibration_record(const char* slot, const uint8_t* bytes, int64_t len) {
-    if (!slot || !bytes || len <= 0 || strlen(slot) >= sizeof g_xpu_calib[0].slot) return;
+    if (!slot || !bytes || len <= 0 || strlen(slot) >= sizeof ((struct caj_xpu_calib_record*) 0)->slot) return;
     pthread_mutex_lock(&g_xpu_calib_lock);
     int i;
     for (i = 0; i < g_xpu_calib_count; i++) {
-        if (strcmp(g_xpu_calib[i].slot, slot) == 0) break;
+        if (strcmp(CAJ_CALIB(i)->slot, slot) == 0) break;
     }
-    if (i < CAJ_XPU_CALIB_MAX) {
-        snprintf(g_xpu_calib[i].slot, sizeof g_xpu_calib[i].slot, "%s", slot);
-        g_xpu_calib[i].bytes = bytes;
-        g_xpu_calib[i].len = len;
+    if (caj_reg_make(&g_xpu_calib, i)) {
+        snprintf(CAJ_CALIB(i)->slot, sizeof CAJ_CALIB(i)->slot, "%s", slot);
+        CAJ_CALIB(i)->bytes = bytes;
+        CAJ_CALIB(i)->len = len;
         if (i == g_xpu_calib_count) g_xpu_calib_count++;
     }
     pthread_mutex_unlock(&g_xpu_calib_lock);
@@ -147,9 +146,9 @@ void* __cajeta_xpu_calibration_embedded(void* slotArr, int64_t len) {
     int64_t n = 0;
     pthread_mutex_lock(&g_xpu_calib_lock);
     for (int i = 0; i < g_xpu_calib_count; i++) {
-        if (strcmp(g_xpu_calib[i].slot, slot) == 0) {
-            bytes = g_xpu_calib[i].bytes;
-            n = g_xpu_calib[i].len;
+        if (strcmp(CAJ_CALIB(i)->slot, slot) == 0) {
+            bytes = CAJ_CALIB(i)->bytes;
+            n = CAJ_CALIB(i)->len;
             break;
         }
     }

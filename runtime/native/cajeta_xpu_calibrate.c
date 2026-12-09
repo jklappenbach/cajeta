@@ -3,7 +3,6 @@
 
 #define CAJ_CALIB_REPS 5
 #define CAJ_CALIB_MAX_ARGS 64
-#define CAJ_CALIB_MAX_KERNELS 512
 
 struct caj_calib_kernel {
     char name[256];
@@ -11,7 +10,8 @@ struct caj_calib_kernel {
     size_t len, cap;
 };
 
-static struct caj_calib_kernel g_calib_kernels[CAJ_CALIB_MAX_KERNELS];
+static struct caj_reg g_calib_kernels = { {0}, sizeof(struct caj_calib_kernel) };
+#define CAJ_CALIB_KERNEL(i) ((struct caj_calib_kernel*) caj_reg_at(&g_calib_kernels, (i)))
 static int g_calib_kernel_count;
 
 /* The key text CalibrationKey.text() gives for `subject` on this device. */
@@ -53,10 +53,11 @@ static char* caj_calib_encode(const char* key, const char* payload, size_t plen,
 static void caj_calib_append(const char* name, const char* line) {
     struct caj_calib_kernel* k = NULL;
     for (int i = 0; i < g_calib_kernel_count; i++)
-        if (strcmp(g_calib_kernels[i].name, name) == 0) k = &g_calib_kernels[i];
+        if (strcmp(CAJ_CALIB_KERNEL(i)->name, name) == 0) k = CAJ_CALIB_KERNEL(i);
     if (!k) {
-        if (g_calib_kernel_count >= CAJ_CALIB_MAX_KERNELS) return;
-        k = &g_calib_kernels[g_calib_kernel_count++];
+        k = (struct caj_calib_kernel*) caj_reg_make(&g_calib_kernels, g_calib_kernel_count);
+        if (!k) return;
+        g_calib_kernel_count++;
         snprintf(k->name, sizeof k->name, "%s", name);
     }
     size_t n = strlen(line);
@@ -259,7 +260,7 @@ int32_t __cajeta_xpu_calibrate_replay(const char* root, const char* outPath) {
     fprintf(out, "cajeta-calibration-snapshot-1\n");
     int written = 0;
     for (int i = 0; i < g_calib_kernel_count; i++) {
-        struct caj_calib_kernel* k = &g_calib_kernels[i];
+        struct caj_calib_kernel* k = CAJ_CALIB_KERNEL(i);
         char hash[160], key[1024];
         if (!caj_calib_code_hash(k->name, hash, sizeof hash)) continue;
         caj_calib_key_text(hash, key, sizeof key);

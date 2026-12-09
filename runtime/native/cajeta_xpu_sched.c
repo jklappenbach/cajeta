@@ -73,7 +73,7 @@ static const char* caj_xpu_manifest_text(const char* name, uint64_t* len) {
     const char* json = NULL;
     pthread_mutex_lock(&g_xpu_cuda_lock);
     for (int i = 0; i < g_xpu_manifest_count; i++) {
-        struct cajeta_xpu_manifest* m = &g_xpu_manifests[i];
+        struct cajeta_xpu_manifest* m = CAJ_MANIFEST(i);
         if (m->backend == backend && m->json &&
             strncmp(m->name, name, sizeof(m->name)) == 0) {
             json = m->json;
@@ -358,10 +358,10 @@ void __cajeta_xpu_unregister_kernel_manifest(const char* kernelName, int32_t bac
     pthread_mutex_lock(&g_xpu_cuda_lock);
     int w = 0;
     for (int i = 0; i < g_xpu_manifest_count; i++) {
-        struct cajeta_xpu_manifest* m = &g_xpu_manifests[i];
+        struct cajeta_xpu_manifest* m = CAJ_MANIFEST(i);
         if (m->backend == backend && strncmp(m->name, kernelName, sizeof(m->name)) == 0)
             continue;
-        if (w != i) g_xpu_manifests[w] = *m;
+        if (w != i) (*CAJ_MANIFEST(w)) = *m;
         w++;
     }
     g_xpu_manifest_count = w;

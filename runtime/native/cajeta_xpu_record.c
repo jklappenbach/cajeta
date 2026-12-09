@@ -163,7 +163,7 @@ static const char* caj_record_backend_name(int b) {
 static int caj_record_wave_locked(const char* name, int backend) {
     int w = 0;
     for (int i = 0; i < g_xpu_manifest_count; i++) {
-        struct cajeta_xpu_manifest* e = &g_xpu_manifests[i];
+        struct cajeta_xpu_manifest* e = CAJ_MANIFEST(i);
         if (e->backend != backend || strncmp(e->name, name, sizeof(e->name)) != 0 || !e->json)
             continue;
         const char* key = "\"waveWidth\":";

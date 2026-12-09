@@ -70,7 +70,7 @@ void __cajeta_rt_epoch_pop_to(int32_t depth) {
     g_cajeta_class_count = e->classes;
     pthread_mutex_lock(&g_xpu_cuda_lock);
     for (int i = e->modules; i < g_xpu_module_count; ++i)
-        memset(&g_xpu_modules[i], 0, sizeof g_xpu_modules[i]);
+        memset(CAJ_MODULE(i), 0, sizeof (*CAJ_MODULE(i)));
     g_xpu_module_count = e->modules;
     g_xpu_manifest_count = e->manifests;
     g_xpu_kparam_count = e->kparams;
@@ -89,7 +89,7 @@ void __cajeta_rt_epoch_pop_to(int32_t depth) {
     pthread_mutex_unlock(&g_xpu_cuda_lock);
     pthread_mutex_lock(&g_xpu_census_lock);
     for (int i = e->census; i < g_xpu_census_count; ++i)
-        memset(&g_xpu_census[i], 0, sizeof g_xpu_census[i]);
+        memset(CAJ_CENSUS(i), 0, sizeof (*CAJ_CENSUS(i)));
     g_xpu_census_count = e->census;
     memset(g_xpu_census_hint, 0, sizeof g_xpu_census_hint);
     pthread_mutex_unlock(&g_xpu_census_lock);

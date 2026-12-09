@@ -1,5 +1,6 @@
 // === cajeta_xpu.c — XPU/GPU aggregator; #included into cajeta_runtime.c (single TU).
 
+#include "cajeta_xpu_registry.c"
 #include "cajeta_xpu_driver.c"
 #include "cajeta_xpu_vulkan.c"
 #include "cajeta_xpu_dispatch.c"
