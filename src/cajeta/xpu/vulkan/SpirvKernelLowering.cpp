@@ -1886,8 +1886,7 @@ llvm::Function* lowerGraphicsShader(const MethodPtr& method,
 }
 
 llvm::Function* lowerVirtualKernel(const MethodPtr& method, llvm::Module& deviceModule,
-                                   llvm::TargetMachine& tm, const std::string& entryName,
-                                   unsigned waveWidth, unsigned subgroup) {
+                                   const std::string& entryName, unsigned waveWidth, unsigned subgroup) {
     SpirvVirtualTarget target(waveWidth, subgroup);
     llvm::Function* slotFn = cajeta::xpu::lowerKernel(method, deviceModule, target, entryName);
     if (subgroup > waveWidth) {
@@ -1895,25 +1894,9 @@ llvm::Function* lowerVirtualKernel(const MethodPtr& method, llvm::Module& device
         return slotFn;
     }
     std::string whyNot;
-    const char* wfv = std::getenv("CAJETA_XPU_VK_WFV");
-    if (!wfv || std::string(wfv) != "0") {
-        llvm::Function* lockstep = buildLockstepEntry(slotFn, deviceModule, entryName, waveWidth, subgroup, &whyNot);
-        if (lockstep) {
-            if (std::getenv("CAJETA_XPU_VK_WFV_VERBOSE"))
-                fprintf(stderr, "cajeta: note: [xpu-wfv] %s: lockstep\n", entryName.c_str());
-            return lockstep;
-        }
-        fprintf(stderr, "cajeta: note: [xpu-wfv-fallback] %s: %s; the slot loop instead\n", entryName.c_str(),
-                whyNot.c_str());
-        if (const char* log = std::getenv("CAJETA_XPU_VK_WFV_LOG"))
-            if (FILE* f = std::fopen(log, "a")) {
-                std::fprintf(f, "%s\t%s\n", entryName.c_str(), whyNot.c_str());
-                std::fclose(f);
-            }
-        whyNot.clear();
-    }
-    llvm::Function* entry = buildVirtualEntry(slotFn, deviceModule, tm, entryName, waveWidth,
-                                              subgroup, &whyNot);
+    llvm::Function* entry = buildLockstepEntry(slotFn, deviceModule, entryName, waveWidth, subgroup, &whyNot);
+    if (entry && std::getenv("CAJETA_XPU_VK_WFV_VERBOSE"))
+        fprintf(stderr, "cajeta: note: [xpu-wfv] %s: lockstep\n", entryName.c_str());
     if (!entry)
         throw cajeta::Exception("XPU kernel lowering: unsupported construct — " + whyNot
                                 + " in a virtual wave of " + std::to_string(waveWidth)

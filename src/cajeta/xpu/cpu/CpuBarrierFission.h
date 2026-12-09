@@ -19,11 +19,8 @@ namespace cajeta {
 namespace xpu {
 namespace cpu {
 
-    // What a target other than the cpu needs from fission: `keepSharedMemory` leaves each
-    // addrspace(3) global in place, and `barrierBlocks` receives each barrier's boundary block.
+    // What a launch tells fission beyond the kernel itself.
     struct FissionHooks {
-        bool keepSharedMemory = false;
-        std::vector<llvm::BasicBlock*>* barrierBlocks = nullptr;
         // The block's x extent every launch site passes, when they agree
         // (workgroup-reduce 6.8): `globalIdX() / pinnedBlockX` is then the
         // workgroup index (step 2b).

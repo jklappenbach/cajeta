@@ -163,7 +163,7 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
             llvm::Function* kfn = nullptr;
             try {
                 kfn = virtualSubgroup
-                    ? lowerVirtualKernel(method, devMod, *tm, regName, virtualWave, virtualSubgroup)
+                    ? lowerVirtualKernel(method, devMod, regName, virtualWave, virtualSubgroup)
                     : portableTiles ? lowerKernelPortableTiles(method, devMod, regName)
                     : mixedDot ? lowerKernelMixedDot(method, devMod, regName)
                     : float64Pairs ? lowerKernelFloat64Pairs(method, devMod, regName)

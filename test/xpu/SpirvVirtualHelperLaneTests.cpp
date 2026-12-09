@@ -92,7 +92,7 @@ TEST(SpirvVirtualHelperLaneTests, aVirtualWaveKeepsNoReferenceIntoTheErasedSlotF
     configureDeviceModule(dev, *tm);
     std::string refused;
     try {
-        lowerVirtualKernel(k, dev, *tm, "hl$v8", 32, 8);
+        lowerVirtualKernel(k, dev, "hl$v8", 32, 8);
     } catch (cajeta::Exception& e) {
         refused = e.getMessage();
     }
@@ -113,41 +113,12 @@ TEST(SpirvVirtualHelperLaneTests, aHelperReadingTheLaneMatchesTheHostOnVulkan) {
     EXPECT_EQ(run(), 777) << "1000 + i: the first wrong cell";
 }
 
-// gpu-kernel-parity 9.2.7: built in lockstep, the entry must not leave the helper reading the erased slot function.
-TEST(SpirvVirtualHelperLaneTests, aLockstepWaveKeepsNoReferenceIntoTheErasedSlotFunction) {
-    using namespace cajeta::xpu::vulkan;
-    cajeta::Compiler compiler;
-    auto module = compileForInspection(compiler, kSource, "test.H", "spvvhelperls");
-    auto k = findMethod(module->getStructures()["test.H"], "hl");
-    ASSERT_NE(k, nullptr);
-    auto tm = createSpirvTargetMachine("vulkan1.3");
-    ASSERT_NE(tm, nullptr);
-    llvm::LLVMContext ctx;
-    llvm::Module dev("xpu_vhelper_ls", ctx);
-    configureDeviceModule(dev, *tm);
-    setenv("CAJETA_XPU_VK_WFV", "1", 1);
-    std::string refused;
-    llvm::Function* entry = nullptr;
-    try {
-        entry = lowerVirtualKernel(k, dev, *tm, "hl$v8", 32, 8);
-    } catch (cajeta::Exception& e) {
-        refused = e.getMessage();
-    }
-    unsetenv("CAJETA_XPU_VK_WFV");
-    ASSERT_NE(entry, nullptr) << refused;
-    EXPECT_EQ(dev.getFunction(entry->getName().str() + ".slot"), nullptr);
-    std::string errs;
-    llvm::raw_string_ostream os(errs);
-    EXPECT_FALSE(llvm::verifyModule(dev, &os)) << errs;
-}
-
 // 777 on llvmpipe's 8-lane subgroups, built in lockstep: the helper's lane read varies per slot.
 TEST(SpirvVirtualHelperLaneTests, aHelperReadingTheLaneMatchesTheHostInLockstep) {
     struct stat st;
     const char* lvp = "/usr/share/vulkan/icd.d/lvp_icd.json";
     if (stat(lvp, &st) != 0) GTEST_SKIP() << "no llvmpipe";
     setenv("VK_ICD_FILENAMES", lvp, 1);
-    setenv("CAJETA_XPU_VK_WFV", "1", 1);
     setenv("CAJETA_XPU_VK_WFV_VERBOSE", "1", 1);
     const bool narrow = cajeta::xpu::test::vulkanAvailable()
                         && !cajeta::xpu::vulkan::VulkanDriver::canRunSubgroupWidth(32);
@@ -162,7 +133,6 @@ TEST(SpirvVirtualHelperLaneTests, aHelperReadingTheLaneMatchesTheHostInLockstep)
         if (jit)
             if (auto run = jit->lookup<int (*)()>("run")) got = run();
     }
-    unsetenv("CAJETA_XPU_VK_WFV");
     unsetenv("CAJETA_XPU_VK_WFV_VERBOSE");
     unsetenv("VK_ICD_FILENAMES");
     if (!narrow) GTEST_SKIP() << "no llvmpipe with 8-lane subgroups";

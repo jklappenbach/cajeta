@@ -42,15 +42,8 @@ namespace vulkan {
     // span-confined single-lane form.
     void finishNarrowKernel(llvm::Module& m, unsigned waveWidth, unsigned subgroup);
 
-    // Wraps the per-slot body `slotFn` in a GLCompute entry `entryName` that runs its C slots as
-    // one vector. Returns null with the reason in `whyNot` when a verb was left per lane.
-    llvm::Function* buildVirtualEntry(llvm::Function* slotFn, llvm::Module& m,
-                                      llvm::TargetMachine& tm, const std::string& entryName,
-                                      unsigned waveWidth, unsigned subgroup,
-                                      std::string* whyNot);
-
-    // The same entry built by running the C slots in lockstep (gpu-kernel-parity 9.2.7), erasing `slotFn`. Null with the
-    // reason in `whyNot` for a construct it does not handle yet; `slotFn` then stays, its lane-reading helpers inlined.
+    // Wraps the per-slot body `slotFn` in a GLCompute entry `entryName` that runs its C slots in lockstep, erasing
+    // `slotFn` (gpu-kernel-parity 9.2.7). Null with the reason in `whyNot` for a construct it does not handle.
     llvm::Function* buildLockstepEntry(llvm::Function* slotFn, llvm::Module& m, const std::string& entryName,
                                        unsigned waveWidth, unsigned subgroup, std::string* whyNot);
 

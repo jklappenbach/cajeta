@@ -2,7 +2,6 @@
 
 #include "SpirvVirtualWave.h"
 #include "SpirvBackend.h"
-#include "../cpu/CpuBarrierFission.h"
 #include "cajeta/error/Exception.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Dominators.h"
@@ -21,19 +20,13 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Passes/PassBuilder.h"
-#include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
-#include "llvm/Transforms/Scalar/LoopPassManager.h"
-#include "llvm/Transforms/Scalar/LoopRotation.h"
-#include "llvm/Transforms/Scalar/LoopUnrollPass.h"
-#include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/Transforms/Scalar/SROA.h"
 #include "llvm/Transforms/Scalar/Scalarizer.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
-#include "llvm/Transforms/Vectorize/LoopVectorize.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Transforms/Utils/LowerSwitch.h"
 #include "llvm/Transforms/Utils/UnifyFunctionExitNodes.h"
@@ -47,7 +40,6 @@
 #include <map>
 #include <cstdlib>
 #include "llvm/Support/raw_ostream.h"
-#include <limits>
 
 namespace cajeta {
 namespace xpu {
@@ -593,71 +585,6 @@ void rematerializeInvariants(llvm::Function& f) {
     }
 }
 
-// The element a constant memset over all `n` elements of `elemTy` writes, or null.
-llvm::Constant* memsetElement(llvm::MemSetInst* ms, llvm::Type* elemTy, uint64_t n) {
-    if (!ms) return nullptr;
-    auto* v = llvm::dyn_cast<llvm::ConstantInt>(ms->getValue());
-    auto* len = llvm::dyn_cast<llvm::ConstantInt>(ms->getLength());
-    const llvm::DataLayout& dl = ms->getModule()->getDataLayout();
-    if (!v || !len || len->getZExtValue() != n * dl.getTypeAllocSize(elemTy)) return nullptr;
-    if (v->isZero()) return llvm::Constant::getNullValue(elemTy);
-    if (!elemTy->isIntegerTy() && !elemTy->isFloatingPointTy()) return nullptr;
-    unsigned bits = elemTy->getPrimitiveSizeInBits();
-    if (bits % 8 != 0) return nullptr;
-    llvm::APInt splat = llvm::APInt::getSplat(bits, v->getValue().trunc(8));
-    llvm::Constant* c = llvm::ConstantInt::get(ms->getContext(), splat);
-    return elemTy->isIntegerTy() ? c : llvm::ConstantExpr::getBitCast(c, elemTy);
-}
-
-// SPIR-V has no array allocation: a context array of N slots becomes one [N x T] local.
-bool fixArrayAllocas(llvm::Function& f, std::string* whyNot) {
-    llvm::SmallVector<llvm::AllocaInst*, 8> arrays;
-    for (llvm::BasicBlock& bb : f)
-        for (llvm::Instruction& in : bb)
-            if (auto* a = llvm::dyn_cast<llvm::AllocaInst>(&in); a && a->isArrayAllocation())
-                arrays.push_back(a);
-    for (llvm::AllocaInst* a : arrays) {
-        auto* n = llvm::dyn_cast<llvm::ConstantInt>(a->getArraySize());
-        if (!n) {
-            *whyNot = "a per-slot local whose size is not a constant";
-            return false;
-        }
-        llvm::IRBuilder<> b(a);
-        llvm::Type* elemTy = a->getAllocatedType();
-        auto* arrTy = llvm::ArrayType::get(elemTy, n->getZExtValue());
-        llvm::AllocaInst* fixed = b.CreateAlloca(arrTy, nullptr, a->getName());
-        fixed->setAlignment(a->getAlign());
-        for (llvm::User* u : llvm::make_early_inc_range(a->users())) {
-            auto* ui = llvm::cast<llvm::Instruction>(u);
-            llvm::IRBuilder<> ub(ui);
-            if (auto* g = llvm::dyn_cast<llvm::GetElementPtrInst>(ui);
-                    g && g->getSourceElementType() == elemTy && g->getNumIndices() == 1) {
-                llvm::Value* idx = g->getOperand(1);
-                g->replaceAllUsesWith(ub.CreateInBoundsGEP(
-                    arrTy, fixed, {llvm::ConstantInt::get(idx->getType(), 0), idx}, g->getName()));
-                g->eraseFromParent();
-            } else if (llvm::Constant* fill = memsetElement(llvm::dyn_cast<llvm::MemSetInst>(ui),
-                                                             elemTy, n->getZExtValue())) {
-                auto* ms = llvm::cast<llvm::MemSetInst>(ui);
-                for (uint64_t k = 0; k < n->getZExtValue(); ++k)
-                    ub.CreateStore(fill,
-                                   ub.CreateConstInBoundsGEP2_32(arrTy, fixed, 0, (unsigned) k));
-                ms->eraseFromParent();
-            } else if (llvm::isa<llvm::LoadInst>(ui) || llvm::isa<llvm::StoreInst>(ui)) {
-                ui->replaceUsesOfWith(a, ub.CreateConstInBoundsGEP2_32(arrTy, fixed, 0, 0));
-            } else {
-                std::string what = ui->getOpcodeName();
-                if (auto* cb = llvm::dyn_cast<llvm::CallBase>(ui); cb && cb->getCalledFunction())
-                    what += " " + cb->getCalledFunction()->getName().str();
-                *whyNot = "a per-slot local addressed in a way a SPIR-V array cannot be (" + what + ")";
-                return false;
-            }
-        }
-        a->eraseFromParent();
-    }
-    return true;
-}
-
 // `gep T, (gep [N x T], a, 0, i), j` is `gep [N x T], a, 0, i + j`: SPIR-V cannot step a
 // pointer to one element of a local array onto the next.
 void foldElementGeps(llvm::Function& f) {
@@ -685,24 +612,6 @@ void foldElementGeps(llvm::Function& f) {
     }
 }
 
-// Fission's work-item loops run a known C, 1 and 1 times: each is unrolled in full, so every
-// context-array index becomes a constant and SROA can keep the slots in registers.
-void markSlotLoopsForUnroll(llvm::Function& f) {
-    llvm::DominatorTree dt(f);
-    llvm::LoopInfo li(dt);
-    llvm::LLVMContext& ctx = f.getContext();
-    for (llvm::Loop* top : li)
-        for (llvm::Loop* l : llvm::depth_first(top)) {
-            if (!l->getHeader()->getName().starts_with("wi.")) continue;
-            llvm::BasicBlock* latch = l->getLoopLatch();
-            if (!latch) continue;
-            llvm::MDNode* id = llvm::MDNode::getDistinct(
-                ctx, {nullptr, llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "llvm.loop.unroll.full")})});
-            id->replaceOperandWith(0, id);
-            latch->getTerminator()->setMetadata(llvm::LLVMContext::MD_loop, id);
-        }
-}
-
 // A dynamic index into a local or workgroup array gains a zero loaded at the access, so loop
 // strength reduction cannot turn it into a pointer induction variable SPIR-V cannot express.
 void launderArrayIndices(llvm::Function& f) {
@@ -728,165 +637,6 @@ void launderArrayIndices(llvm::Function& f) {
             last.set(b.CreateAdd(last.get(), b.CreateZExtOrTrunc(z, last.get()->getType())));
         }
 }
-// Builtin coordinates, descriptor handles and launch witnesses are the same for every slot.
-void hoistInvariants(llvm::Function& f) {
-    llvm::BasicBlock* entry = &f.getEntryBlock();
-    llvm::SmallVector<llvm::Instruction*, 16> moves;
-    for (llvm::BasicBlock& bb : f) {
-        if (&bb == entry) continue;
-        for (llvm::Instruction& in : bb) {
-            bool invariantOperands = true;
-            for (llvm::Value* op : in.operands())
-                if (auto* oi = llvm::dyn_cast<llvm::Instruction>(op))
-                    if (oi->getParent() != entry) invariantOperands = false;
-            if (!invariantOperands) continue;
-            if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(&in)) {
-                switch (ii->getIntrinsicID()) {
-                    case llvm::Intrinsic::spv_resource_handlefrombinding:
-                    case llvm::Intrinsic::spv_thread_id_in_group:
-                    case llvm::Intrinsic::spv_thread_id:
-                    case llvm::Intrinsic::spv_group_id:
-                    case llvm::Intrinsic::spv_num_workgroups:
-                    case llvm::Intrinsic::spv_subgroup_local_invocation_id:
-                    case llvm::Intrinsic::spv_subgroup_size:
-                        moves.push_back(&in);
-                        break;
-                    default:
-                        break;
-                }
-            } else if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&in)) {
-                if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(ld->getPointerOperand()))
-                    if (gv->getName().starts_with(kWorkgroupDimWitness)
-                            || gv->getName().starts_with("cajeta_spec_"))
-                        moves.push_back(&in);
-            }
-        }
-    }
-    for (llvm::Instruction* in : moves) in->moveBefore(entry->getTerminator()->getIterator());
-}
-
-struct BufferBase {
-    llvm::CallInst* base;
-    llvm::Value* handle;
-    llvm::Function* getptr;
-};
-
-// Each descriptor element pointer becomes a GEP off one base in the entry block, so the
-// vectorizer sees plain memory; restoreBufferAccesses turns each back after it has run.
-std::vector<BufferBase> baseBufferAccesses(llvm::Function& f) {
-    llvm::BasicBlock* entry = &f.getEntryBlock();
-    std::vector<BufferBase> bases;
-    llvm::SmallVector<llvm::CallInst*, 16> gps;
-    for (llvm::BasicBlock& bb : f) {
-        if (&bb == entry) continue;
-        for (llvm::Instruction& in : bb)
-            if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(&in))
-                if (ii->getIntrinsicID() == llvm::Intrinsic::spv_resource_getpointer)
-                    gps.push_back(ii);
-    }
-    for (llvm::CallInst* gp : gps) {
-        llvm::Value* h = gp->getArgOperand(0);
-        auto* hi = llvm::dyn_cast<llvm::Instruction>(h);
-        if (hi && hi->getParent() != entry) continue;
-        auto* tt = llvm::dyn_cast<llvm::TargetExtType>(h->getType());
-        auto* arr = tt && tt->getNumTypeParameters() > 0
-            ? llvm::dyn_cast<llvm::ArrayType>(tt->getTypeParameter(0)) : nullptr;
-        if (!arr) continue;
-        BufferBase* bb = nullptr;
-        for (auto& x : bases)
-            if (x.handle == h && x.getptr == gp->getCalledFunction()) bb = &x;
-        if (!bb) {
-            llvm::IRBuilder<> b(entry->getTerminator());
-            llvm::CallInst* base = b.CreateCall(gp->getCalledFunction(),
-                                                {h, b.getInt32(0)}, "vbuf.base");
-            bases.push_back({base, h, gp->getCalledFunction()});
-            bb = &bases.back();
-        }
-        llvm::IRBuilder<> b(gp);
-        llvm::Value* g = b.CreateGEP(arr->getElementType(), bb->base, gp->getArgOperand(1),
-                                     "vbuf.elem");
-        gp->replaceAllUsesWith(g);
-        gp->eraseFromParent();
-    }
-    return bases;
-}
-
-// Every address the vectorizer left off a base becomes a descriptor element pointer again.
-bool restoreBufferAccesses(std::vector<BufferBase>& bases, std::string* whyNot) {
-    for (BufferBase& bb : bases) {
-        for (llvm::User* u : llvm::make_early_inc_range(bb.base->users())) {
-            auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(u);
-            if (!gep) continue;
-            if (gep->getNumIndices() != 1 || gep->getType()->isVectorTy()) {
-                *whyNot = "a buffer address the slot vectorizer widened";
-                return false;
-            }
-            llvm::IRBuilder<> b(gep);
-            llvm::Value* idx = b.CreateZExtOrTrunc(gep->getOperand(1), b.getInt32Ty());
-            llvm::Value* p = b.CreateCall(bb.getptr, {bb.handle, idx}, "vbuf.ptr");
-            gep->replaceAllUsesWith(p);
-            gep->eraseFromParent();
-        }
-        for (llvm::User* u : bb.base->users())
-            if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(u); ld && ld->getType()->isVectorTy()) {
-                *whyNot = "a buffer load the slot vectorizer widened";
-                return false;
-            } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(u);
-                       st && st->getValueOperand()->getType()->isVectorTy()) {
-                *whyNot = "a buffer store the slot vectorizer widened";
-                return false;
-            }
-        if (bb.base->use_empty()) bb.base->eraseFromParent();
-    }
-    return true;
-}
-
-// A scalar twin runs only when its index-overflow check fails, which needs an element index
-// past 2^31, out of bounds on any buffer. Every path into one goes to its vector loop.
-void retireScalarTwins(llvm::Function& f) {
-    llvm::SmallVector<llvm::BasicBlock*, 4> twins;
-    for (llvm::BasicBlock& bb : f)
-        if (bb.getName().starts_with("scalar.ph")) twins.push_back(&bb);
-    for (llvm::BasicBlock* twin : twins)
-        for (llvm::BasicBlock* pred : llvm::to_vector(llvm::predecessors(twin))) {
-            auto* br = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
-            if (!br || !br->isConditional()) continue;
-            llvm::BasicBlock* other = br->getSuccessor(0) == twin ? br->getSuccessor(1)
-                                                                  : br->getSuccessor(0);
-            twin->removePredecessor(pred);
-            llvm::BranchInst::Create(other, br->getIterator());
-            br->eraseFromParent();
-        }
-    llvm::removeUnreachableBlocks(f);
-}
-
-// The slot loop ending at `latch` vectorizes at exactly C, its slots independent.
-void forceSlotLoop(llvm::Instruction* latch, unsigned c, llvm::LoopInfo& li) {
-    llvm::LLVMContext& ctx = latch->getContext();
-    llvm::Loop* loop = li.getLoopFor(latch->getParent());
-    if (!loop) return;
-    llvm::MDNode* group = llvm::MDNode::getDistinct(ctx, {});
-    for (llvm::BasicBlock* bb : loop->blocks())
-        for (llvm::Instruction& in : *bb)
-            if (in.mayReadOrWriteMemory())
-                in.setMetadata(llvm::LLVMContext::MD_access_group, group);
-    auto md = [&](const char* key, llvm::Constant* v) {
-        return llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, key),
-                                       llvm::ConstantAsMetadata::get(v)});
-    };
-    llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
-    llvm::SmallVector<llvm::Metadata*, 6> ops = {
-        nullptr,
-        md("llvm.loop.vectorize.width", llvm::ConstantInt::get(i32, c)),
-        md("llvm.loop.vectorize.enable", llvm::ConstantInt::getTrue(ctx)),
-        md("llvm.loop.interleave.count", llvm::ConstantInt::get(i32, 1)),
-        llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "llvm.loop.parallel_accesses"), group}),
-    };
-    llvm::MDNode* id = llvm::MDNode::getDistinct(ctx, ops);
-    id->replaceOperandWith(0, id);
-    latch->setMetadata(llvm::LLVMContext::MD_loop, id);
-}
-
 void inlineHelpers(llvm::Function& f) {
     for (bool again = true; again;) {
         again = false;
@@ -903,47 +653,8 @@ void inlineHelpers(llvm::Function& f) {
     }
 }
 
-bool hasLoop(llvm::Function& f) {
-    llvm::DominatorTree dt(f);
-    llvm::LoopInfo li(dt);
-    return !li.empty();
-}
-
-bool reachesLoop(llvm::Function& f, llvm::SmallPtrSetImpl<llvm::Function*>& seen) {
-    if (!seen.insert(&f).second) return false;
-    if (hasLoop(f)) return true;
-    for (llvm::BasicBlock& bb : f)
-        for (llvm::Instruction& in : bb)
-            if (auto* cl = llvm::dyn_cast<llvm::CallInst>(&in))
-                if (llvm::Function* cf = cl->getCalledFunction())
-                    if (!cf->isDeclaration() && reachesLoop(*cf, seen)) return true;
-    return false;
-}
-
 bool isVirtualStub(llvm::Function* f) {
     return f->getName().starts_with(kVirtualPrefix);
-}
-
-// Rewrite each `vector.extract.last.active` as a select chain the scalarizer can split.
-void expandLastActive(llvm::Function& f) {
-    llvm::SmallVector<llvm::IntrinsicInst*, 4> found;
-    for (llvm::BasicBlock& bb : f)
-        for (llvm::Instruction& in : bb)
-            if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(&in))
-                if (ii->getIntrinsicID() == llvm::Intrinsic::experimental_vector_extract_last_active)
-                    found.push_back(ii);
-    for (llvm::IntrinsicInst* ii : found) {
-        llvm::IRBuilder<> b(ii);
-        llvm::Value* data = ii->getArgOperand(0);
-        llvm::Value* mask = ii->getArgOperand(1);
-        llvm::Value* r = ii->getArgOperand(2);
-        unsigned n = llvm::cast<llvm::FixedVectorType>(data->getType())->getNumElements();
-        for (unsigned i = 0; i < n; ++i)
-            r = b.CreateSelect(b.CreateExtractElement(mask, uint64_t(i)),
-                               b.CreateExtractElement(data, uint64_t(i)), r);
-        ii->replaceAllUsesWith(r);
-        ii->eraseFromParent();
-    }
 }
 
 } // namespace
@@ -1040,181 +751,6 @@ static void inlineSlotReaders(llvm::Function& slot) {
                 again = true;
             }
     }
-}
-
-llvm::Function* buildVirtualEntry(llvm::Function* slotFn, llvm::Module& m,
-                                  llvm::TargetMachine& tm, const std::string& entryName,
-                                  unsigned waveWidth, unsigned subgroup, std::string* whyNot) {
-    llvm::LLVMContext& ctx = m.getContext();
-    const unsigned c = waveWidth / subgroup;
-    llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
-    auto* entry = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), false),
-                                         llvm::Function::ExternalLinkage, entryName, &m);
-    llvm::AttributeSet slotAttrs = slotFn->getAttributes().getFnAttrs();
-    llvm::SmallPtrSet<llvm::Function*, 8> seen;
-    const bool fission = cpu::usesBarrier(*slotFn) || reachesLoop(*slotFn, seen);
-    if (fission) cpu::inlineAllocaTakingCallees(*slotFn);
-    else inlineHelpers(*slotFn);
-    inlineSlotReaders(*slotFn);
-    rematerializeInvariants(*slotFn);
-    auto fail = [&](const std::string& why) -> llvm::Function* {
-        *whyNot = why;
-        entry->eraseFromParent();
-        if (slotFn->getParent() && !usedOutside(*slotFn)) slotFn->eraseFromParent();
-        return nullptr;
-    };
-
-    std::vector<llvm::Instruction*> latches;
-    llvm::Value* zero = llvm::ConstantInt::get(i32, 0);
-    llvm::Value* one = llvm::ConstantInt::get(i32, 1);
-    llvm::Value* cv = llvm::ConstantInt::get(i32, c);
-    if (fission) {
-        std::vector<llvm::UncondBrInst*> wi;
-        std::vector<llvm::BasicBlock*> bars;
-        cpu::FissionHooks hooks;
-        hooks.keepSharedMemory = true;
-        hooks.barrierBlocks = &bars;
-        try {
-            cpu::fissionBarrierKernel(slotFn, entry, 0, {zero, zero, zero}, {cv, one, one},
-                                      {one, one, one}, m, &wi, nullptr,
-                                      /*scaffoldUniformLoops=*/true, hooks);
-        } catch (cajeta::Exception& e) {
-            return fail("slot fission: " + e.getMessage());
-        }
-        llvm::Function* bar = llvm::Intrinsic::getOrInsertDeclaration(
-            &m, llvm::Intrinsic::spv_group_memory_barrier_with_group_sync);
-        for (llvm::BasicBlock* bb : bars) {
-            llvm::IRBuilder<> b(&*bb->getFirstInsertionPt());
-            b.CreateCall(bar, {});
-        }
-        latches.assign(wi.begin(), wi.end());
-        if (usedOutside(*slotFn)) return fail("a helper still reads the slot function after fission");
-        slotFn->eraseFromParent();
-        inlineHelpers(*entry);
-        std::string why;
-        if (!fixArrayAllocas(*entry, &why)) {
-            *whyNot = why;
-            entry->eraseFromParent();
-            return nullptr;
-        }
-    } else {
-        llvm::BasicBlock* pre = llvm::BasicBlock::Create(ctx, "entry", entry);
-        llvm::BasicBlock* loop = llvm::BasicBlock::Create(ctx, "slot", entry);
-        llvm::BasicBlock* exit = llvm::BasicBlock::Create(ctx, "done", entry);
-        llvm::IRBuilder<> b(pre);
-        b.CreateBr(loop);
-        b.SetInsertPoint(loop);
-        llvm::PHINode* k = b.CreatePHI(i32, 2, "k");
-        k->addIncoming(b.getInt32(0), pre);
-        llvm::CallInst* call = b.CreateCall(slotFn, {k, zero, zero, zero, zero, zero, cv, one,
-                                                     one, one, one, one});
-        llvm::Value* next = b.CreateAdd(k, b.getInt32(1), "k.next");
-        k->addIncoming(next, loop);
-        latches.push_back(b.CreateCondBr(b.CreateICmpULT(next, b.getInt32(c)), loop, exit));
-        b.SetInsertPoint(exit);
-        b.CreateRetVoid();
-        llvm::InlineFunctionInfo ifi;
-        if (!llvm::InlineFunction(*call, ifi).isSuccess())
-            return fail("the per-slot body could not be inlined into the slot loop");
-        if (usedOutside(*slotFn)) return fail("a helper still reads the slot function after inlining");
-        slotFn->eraseFromParent();
-    }
-    entry->setAttributes(llvm::AttributeList());
-    for (const llvm::Attribute& a : slotAttrs) entry->addFnAttr(a);
-    entry->addFnAttr("hlsl.shader", "compute");
-    entry->addFnAttr("hlsl.numthreads", std::to_string(kVulkanLocalSizeX) + ",1,1");
-
-    llvm::PassBuilder pb(&tm);
-    llvm::LoopAnalysisManager lam;
-    llvm::FunctionAnalysisManager fam;
-    llvm::CGSCCAnalysisManager cgam;
-    llvm::ModuleAnalysisManager mam;
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
-    {
-        llvm::FunctionPassManager fpm;
-        fpm.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
-        fpm.addPass(llvm::PromotePass());
-        llvm::ScalarizerPassOptions pre;
-        pre.ScalarizeLoadStore = true;
-        fpm.addPass(llvm::ScalarizerPass(pre));
-        fpm.addPass(llvm::EarlyCSEPass());
-        fpm.run(*entry, fam);
-    }
-    hoistInvariants(*entry);
-    {
-        llvm::FunctionPassManager cse;
-        cse.addPass(llvm::EarlyCSEPass());
-        cse.run(*entry, fam);
-    }
-    std::vector<BufferBase> bases = baseBufferAccesses(*entry);
-    for (llvm::Function& stub : llvm::make_early_inc_range(m))
-        if (isVirtualStub(&stub) && stub.isDeclaration())
-            attachVariants(m, &stub, waveWidth, c, subgroup);
-    {
-        llvm::DominatorTree dt(*entry);
-        llvm::LoopInfo li(dt);
-        for (llvm::Instruction* latch : latches) forceSlotLoop(latch, c, li);
-    }
-    fam.clear();
-    if (const char* dir = std::getenv("CAJETA_XPU_VK_VIRTUAL_DUMP")) {
-        std::error_code ec;
-        llvm::raw_fd_ostream os(std::string(dir) + "/" + entryName + ".prelv.ll", ec);
-        if (!ec) m.print(os, nullptr);
-    }
-
-    llvm::FunctionPassManager fpm;
-    fpm.addPass(llvm::createFunctionToLoopPassAdaptor(llvm::LoopRotatePass()));
-    fpm.addPass(llvm::LoopVectorizePass());
-    fpm.run(*entry, fam);
-    retireScalarTwins(*entry);
-    expandLastActive(*entry);
-
-    const std::string vsuf = "_v" + std::to_string(c), msuf = "_Mv" + std::to_string(c);
-    for (llvm::BasicBlock& bb : *entry)
-        for (llvm::Instruction& in : bb)
-            if (auto* cl = llvm::dyn_cast<llvm::CallInst>(&in))
-                if (llvm::Function* cf = cl->getCalledFunction())
-                    if (isVirtualStub(cf) && !cf->getName().ends_with(vsuf)
-                            && !cf->getName().ends_with(msuf)) {
-                        *whyNot = cf->getName().str() + " was left per lane (the slot loop "
-                                  "did not vectorize at " + std::to_string(c) + ")";
-                        return nullptr;
-                    }
-    {
-        llvm::SmallVector<llvm::CallInst*, 16> calls;
-        for (llvm::BasicBlock& bb : *entry)
-            for (llvm::Instruction& in : bb)
-                if (auto* cl = llvm::dyn_cast<llvm::CallInst>(&in))
-                    if (llvm::Function* cf = cl->getCalledFunction())
-                        if (isVirtualStub(cf) && !cf->isDeclaration()) calls.push_back(cl);
-        for (llvm::CallInst* cl : calls) {
-            llvm::InlineFunctionInfo vi;
-            llvm::InlineFunction(*cl, vi);
-        }
-        llvm::ScalarizerPassOptions so;
-        so.ScalarizeMinBits = 0;
-        so.ScalarizeLoadStore = true;
-        llvm::FunctionPassManager split;
-        split.addPass(llvm::ScalarizerPass(so));
-        fam.clear();
-        split.run(*entry, fam);
-        foldElementGeps(*entry);
-        if (!restoreBufferAccesses(bases, whyNot)) return nullptr;
-        markSlotLoopsForUnroll(*entry);
-        llvm::FunctionPassManager tidy;
-        tidy.addPass(llvm::createFunctionToLoopPassAdaptor(llvm::LoopFullUnrollPass(2)));
-        tidy.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
-        tidy.addPass(llvm::PromotePass());
-        tidy.addPass(llvm::EarlyCSEPass());
-        fam.clear();
-        tidy.run(*entry, fam);
-    }
-    launderArrayIndices(*entry);
-    return entry;
 }
 
 

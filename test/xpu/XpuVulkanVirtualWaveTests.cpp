@@ -609,7 +609,6 @@ TEST(XpuVulkanVirtualWave, aVerbInALaneCountedLoopAndItsUniformTwinBothLower) {
     std::string text = testing::internal::GetCapturedStderr();
     ASSERT_NE(jit, nullptr) << text;
     EXPECT_EQ(text.find("[xpu-virtual-skipped]"), std::string::npos) << text;
-    EXPECT_EQ(text.find("[xpu-wfv-fallback]"), std::string::npos) << text;
     EXPECT_EQ(text.find("[xpu-kernel-skipped]"), std::string::npos) << text;
 }
 
@@ -855,13 +854,11 @@ bool lockstepOnLlvmpipe() {
         unsetenv("VK_ICD_FILENAMES");
         return false;
     }
-    setenv("CAJETA_XPU_VK_WFV", "1", 1);
     setenv("CAJETA_XPU_VK_WFV_VERBOSE", "1", 1);
     return true;
 }
 
 void lockstepOff() {
-    unsetenv("CAJETA_XPU_VK_WFV");
     unsetenv("CAJETA_XPU_VK_WFV_VERBOSE");
     unsetenv("VK_ICD_FILENAMES");
 }
