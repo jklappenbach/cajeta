@@ -1060,3 +1060,120 @@ TEST(XpuVulkanLockstep, aLaneCountedLoopWithAVerbRunsMasked) {
     EXPECT_NE(compileText.find("laneLoop$v8: lockstep"), std::string::npos) << compileText;
     EXPECT_EQ(got, 0) << "-2 refused, else the wrong cells\n" << compileText;
 }
+
+namespace {
+
+const char* kTileProbeSource = R"CJ(
+package test;
+import cajeta.xpu.CooperativeMatrix;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.XpuLaunchException;
+public class T {
+    @Kernel @Wave(width = 32) @Occupancy(maxThreads = 32)
+    public static void vS8(KernelBuffer<int32> c, KernelBuffer<int8> a, KernelBuffer<int8> b) {
+        CooperativeMatrix<int8,16,16,0> ma;
+        CooperativeMatrix<int8,16,16,1> mb;
+        CooperativeMatrix<int32,16,16,2> mc;
+        ma.load(a, 0, 0, 16);
+        mb.load(b, 0, 0, 16);
+        mc.splat(0);
+        mc.mma(ma, mb);
+        mc.store(c, 0, 0, 16);
+    }
+    @Kernel @Wave(width = 32) @Occupancy(maxThreads = 32)
+    public static void vLoop(KernelBuffer<int32> c, KernelBuffer<int8> a, KernelBuffer<int8> b, int32 steps) {
+        CooperativeMatrix<int32,16,16,2> mc;
+        mc.splat(0);
+        int32 st = 0;
+        while (st < steps) {
+            CooperativeMatrix<int8,16,16,0> ma;
+            CooperativeMatrix<int8,16,16,1> mb;
+            ma.load(a, 0, 0, 16);
+            mb.load(b, 0, 0, 16);
+            mc.mma(ma, mb);
+            st = st + 1;
+        }
+        mc.store(c, 0, 0, 16);
+    }
+    @Kernel @Wave(width = 32) @Occupancy(maxThreads = 32)
+    public static void vIf(KernelBuffer<int32> c, KernelBuffer<int8> a, KernelBuffer<int8> b, uint32 lim) {
+        uint32 lane = KernelThread.x();
+        CooperativeMatrix<int32,16,16,2> mc;
+        mc.splat(0);
+        if (lane < lim) {
+            CooperativeMatrix<int8,16,16,0> ma;
+            CooperativeMatrix<int8,16,16,1> mb;
+            ma.load(a, 0, 0, 16);
+            mb.load(b, 0, 0, 16);
+            mc.mma(ma, mb);
+        }
+        mc.store(c, 0, 0, 16);
+    }
+    static int32 av(int32 i, int32 k) { return (i + 2 * k) % 7 - 3; }
+    static int32 bv(int32 k, int32 j) { return (3 * k + j) % 5 - 2; }
+    // The cells of `c` that are not `times` x A B.
+    static int32 wrong(KernelBuffer<int32> c, int32 times) {
+        int32[] hc = heap int32[256];
+        c.download(hc);
+        int32 bad = 0;
+        for (int32 i = 0; i < 16; i = i + 1) {
+            for (int32 j = 0; j < 16; j = j + 1) {
+                int32 want = 0;
+                for (int32 k = 0; k < 16; k = k + 1) { want = want + T.av(i, k) * T.bv(k, j); }
+                if (hc[i * 16 + j] != times * want) { bad = bad + 1; }
+            }
+        }
+        return bad;
+    }
+    // -2 refused, else wrong cells: vS8, vLoop at 1 and 3 steps, vIf with every lane taking the branch.
+    public static int32 run() {
+        int8[] sa = heap int8[256];
+        int8[] sb = heap int8[256];
+        for (int32 i = 0; i < 16; i = i + 1) {
+            for (int32 k = 0; k < 16; k = k + 1) { sa[i * 16 + k] = (int8) T.av(i, k); sb[i * 16 + k] = (int8) T.bv(i, k); }
+        }
+        KernelBuffer<int8> a = heap KernelBuffer<int8>(256);
+        KernelBuffer<int8> b = heap KernelBuffer<int8>(256);
+        KernelBuffer<int32> c1 = heap KernelBuffer<int32>(256);
+        KernelBuffer<int32> c2 = heap KernelBuffer<int32>(256);
+        KernelBuffer<int32> c3 = heap KernelBuffer<int32>(256);
+        KernelBuffer<int32> c4 = heap KernelBuffer<int32>(256);
+        a.upload(sa);
+        b.upload(sb);
+        KernelStream s #= KernelStream.current();
+        try {
+            vS8.launch(s, grid: [1], block: [32])(c1, a, b);
+            vLoop.launch(s, grid: [1], block: [32])(c2, a, b, 1);
+            vLoop.launch(s, grid: [1], block: [32])(c3, a, b, 3);
+            vIf.launch(s, grid: [1], block: [32])(c4, a, b, 64);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            return -2;
+        }
+        return T.wrong(c1, 1) + T.wrong(c2, 1) + T.wrong(c3, 3) + T.wrong(c4, 1);
+    }
+}
+)CJ";
+
+}  // namespace
+
+// 9.2.7.1: the cooperative-tile probes (straight-line, in a counted loop, under a branch every lane takes) run in
+// lockstep on 8-lane subgroups and match the host product.
+TEST(XpuVulkanLockstep, theTileProbesRunInLockstepAndMatchTheHost) {
+    if (!lockstepOnLlvmpipe()) GTEST_SKIP() << "no llvmpipe with 8-lane subgroups";
+    CajetaJit::Options opts;
+    opts.xpuBackends = {cajeta::xpu::Backend::Spirv};
+    testing::internal::CaptureStderr();
+    auto jit = CajetaJit::compile(kTileProbeSource, "test.T", opts);
+    std::string compileText = testing::internal::GetCapturedStderr();
+    ASSERT_NE(jit, nullptr) << compileText;
+    auto run = jit->lookup<int32_t (*)()>("run");
+    ASSERT_NE(run, nullptr);
+    const int32_t got = run();
+    lockstepOff();
+    for (const char* k : {"vS8$v8: lockstep", "vLoop$v8: lockstep", "vIf$v8: lockstep"})
+        EXPECT_NE(compileText.find(k), std::string::npos) << k << "\n" << compileText;
+    EXPECT_EQ(got, 0) << "-2 refused, else the wrong cells\n" << compileText;
+}
