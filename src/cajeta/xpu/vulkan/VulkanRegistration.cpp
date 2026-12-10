@@ -143,6 +143,7 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
         unsigned lastLayoutWave = 0;     // the wave the last native module's tile layout assumes, 0 none
         bool lastUsesFdot2 = false;      // the last native module has an f16 dotSum
         bool lastDeclaresFloat64 = false; // the last native module's OpCapability Float64
+        bool lastPtStagesShared = false;  // the last "$pt" module stages a tile through Shared memory
         auto emitVariant = [&](const MethodPtr& method, const std::string& regName,
                                bool software, bool registerKparams,
                                unsigned virtualWave = 0, unsigned virtualSubgroup = 0,
@@ -178,6 +179,13 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
                 return false;
             }
             if (!kfn) return false;
+            if (portableTiles) {
+                lastPtStagesShared = false;
+                const std::string spec = "cajeta_spec_" + std::to_string(LoweringTarget::kPtLayoutSpecId);
+                if (llvm::GlobalVariable* gv = devMod.getGlobalVariable(spec, true))
+                    if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(gv->getInitializer()))
+                        lastPtStagesShared = (ci->getZExtValue() & LoweringTarget::kPtStagesShared) != 0;
+            }
             // Access modes come off the lowered IR, before SPIR-V codegen.
             KernelAccessSummary access = classifyKernelAccess(*kfn, method);
             if (!rung && !software) {
@@ -342,9 +350,10 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
             ++emitted;
             // A kernel on native cooperative matrices also gets a "<name>$pt" variant on the
             // portable tile, which a device without them launches instead.
-            if (lastDeclaresCoop)
-                emitVariant(method, entryName + "$pt", /*software=*/false,
-                            /*registerKparams=*/false, 0, 0, /*portableTiles=*/true);
+            const bool ptStagesShared = lastDeclaresCoop
+                && emitVariant(method, entryName + "$pt", /*software=*/false,
+                               /*registerKparams=*/false, 0, 0, /*portableTiles=*/true)
+                && lastPtStagesShared;
             // A kernel with an f16 dotSum also gets a "<name>$d2" variant on the mixed-float dot,
             // which a device with VK_VALVE_shader_mixed_float_dot_product launches instead.
             if (lastUsesFdot2)
@@ -364,9 +373,12 @@ static bool spirvDeclaresCapability(const std::vector<uint8_t>& spirv, uint32_t 
                 vwave = (unsigned) *attr->waveWidth();
             else
                 vwave = lastLayoutWave;
+            // A "$pt" tile staged through Shared also gets virtual waves of 32 over narrower subgroups (9.2.6).
+            const bool wideOnly = !vwave && ptStagesShared;
+            if (wideOnly) vwave = 32;
             if (vwave)
                 for (unsigned s : virtualSubgroups())
-                    if (s != vwave && s <= 2u * vwave)
+                    if (s != vwave && s <= 2u * vwave && !(wideOnly && s > vwave))
                         emitVariant(method, entryName + "$v" + std::to_string(s),
                                     /*software=*/false, /*registerKparams=*/false, vwave, s);
         }

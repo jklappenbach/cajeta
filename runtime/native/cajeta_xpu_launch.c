@@ -1073,6 +1073,23 @@ int64_t __cajeta_xpu_kernel_rung(void* nameArr, int64_t len, void* outArr, int64
 
 // Vulkan launch: translate argv into descriptor bindings — buffers to their storage
 // buffers, scalars to transient SSBOs — then dispatch. Vulkan's entry takes no params.
+// 32 when the "$pt" rung would refuse `name` for want of a 32-lane wave (no layout reaches its floor, or a tile staged
+// through Shared in a block that is not one 32-thread wave below 32 lanes), so it runs as a virtual wave; else 0.
+static int caj_vk_pt_needs_wave(const char* name, int rung, int32_t bx, int32_t by, int32_t bz) {
+    if (rung == CAJ_VK_RUNG_NEEDS32) return 32;
+    if (rung != CAJ_VK_RUNG_PT) return 0;
+    char pn[300];
+    snprintf(pn, sizeof(pn), "%s$pt", name);
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    struct cajeta_xpu_module* pe = cajeta_xpu_find_module(pn, CAJ_XPU_VULKAN);
+    const void* img = pe ? pe->image : NULL;
+    const uint64_t len = pe ? pe->len : 0;
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
+    if (!img || len < 4 || !caj_vk_pt_stages_shared(img, len)) return 0;
+    const int64_t threads = (int64_t) (bx > 0 ? bx : 1) * (by > 0 ? by : 1) * (bz > 0 ? bz : 1);
+    return threads != 32 && caj_vk_pt_layout(caj_vk_pt_floor(img, len), NULL) < 32u ? 32 : 0;
+}
+
 static void cajeta_xpu_launch_vulkan(const char* kernelName,
                                      int32_t gridX, int32_t gridY, int32_t gridZ,
                                      int32_t blockX, int32_t blockY, int32_t blockZ,
@@ -1120,16 +1137,18 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
         return;
     }
     int declaredWave = caj_record_wave(kernelName, CAJ_XPU_VULKAN);
+    const int virtualWave = declaredWave >= 2 ? declaredWave
+                                              : caj_vk_pt_needs_wave(launchName, rung, blockX, blockY, blockZ);
     char virtualName[160];
     __atomic_store_n(&caj_vk_last_virtual, 0, __ATOMIC_RELEASE);
-    if (declaredWave >= 2) {
+    if (virtualWave >= 2) {
         const char* force = getenv("CAJETA_XPU_VK_FORCE_SUBGROUP");
         uint32_t sg = 0;
         if (force && *force) sg = (uint32_t) strtoul(force, NULL, 10);
-        else if (!caj_vk_wave_runnable((uint32_t) declaredWave)) sg = caj_vk_virtual_width((uint32_t) declaredWave);
-        uint32_t c = sg && sg < (uint32_t) declaredWave ? (uint32_t) declaredWave / sg : 1u;
+        else if (!caj_vk_wave_runnable((uint32_t) virtualWave)) sg = caj_vk_virtual_width((uint32_t) virtualWave);
+        uint32_t c = sg && sg < (uint32_t) virtualWave ? (uint32_t) virtualWave / sg : 1u;
         struct cajeta_xpu_module* ve = NULL;
-        if (sg >= 4 && sg != (uint32_t) declaredWave && blockX > 0 && blockX % declaredWave == 0) {
+        if (sg >= 4 && sg != (uint32_t) virtualWave && blockX > 0 && blockX % virtualWave == 0) {
             snprintf(virtualName, sizeof(virtualName), "%s$v%u", launchName, sg);
             pthread_mutex_lock(&g_xpu_cuda_lock);
             ve = cajeta_xpu_find_module(virtualName, CAJ_XPU_VULKAN);

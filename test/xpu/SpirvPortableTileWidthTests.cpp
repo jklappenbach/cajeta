@@ -18,6 +18,7 @@ const char* kSource = R"CJ(
 package test;
 import cajeta.xpu.Barrier;
 import cajeta.xpu.CooperativeMatrix;
+import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
@@ -25,6 +26,7 @@ import cajeta.xpu.Shared;
 import cajeta.xpu.WaveVector;
 import cajeta.xpu.XpuLaunchException;
 public class W {
+    static int32 lastVirtual;
     @Kernel
     public static void wBf16(KernelBuffer<float32> c, KernelBuffer<bfloat16> a, KernelBuffer<bfloat16> b) {
         CooperativeMatrix<bfloat16,16,16,0> ma;
@@ -147,6 +149,7 @@ public class W {
         try {
             if (wide) { wStage.launch(s, grid: [1], block: [64])(y, x); }
             else { wStage.launch(s, grid: [1], block: [32])(y, x); }
+            W.lastVirtual = Device.lastLaunchVirtualSubgroup();
             s.sync();
         } catch (XpuLaunchException e) {
             return -2;
@@ -189,6 +192,7 @@ public class W {
     }
     public static int64 runStageOne() { return W.runStage(false); }
     public static int64 runStageTwo() { return W.runStage(true); }
+    public static int32 stageVirtual() { return W.lastVirtual; }
     static int32 av(int32 i, int32 k) { return (i + 2 * k) % 7 - 3; }
     static int32 bv(int32 k, int32 j) { return (3 * k + j) % 5 - 2; }
     static int32 dot(int32 i, int32 j) {
@@ -295,8 +299,9 @@ int64_t runAll(std::string& err) {
 
 int64_t refusedBit(int64_t k) { return int64_t(1) << (16 + k); }
 
-// runStageOne or runStageTwo under the deny: -2 refused, else the cells read back wrong.
-int64_t runStage(const char* entry, std::string& err) {
+// runStageOne or runStageTwo under the deny: -2 refused, else the cells read back wrong; the subgroup width the
+// launch ran a virtual wave over (0 native) in `*virt`.
+int64_t runStage(const char* entry, std::string& err, int32_t* virt = nullptr) {
     setenv("CAJETA_XPU_DENY", "coopmatrix", 1);
     cajeta_test::CajetaJit::Options o;
     o.xpuBackends = {cajeta::xpu::Backend::Spirv};
@@ -306,6 +311,8 @@ int64_t runStage(const char* entry, std::string& err) {
     if (jit) {
         auto run = jit->lookup<int64_t (*)()>(entry);
         if (run) got = run();
+        auto v = jit->lookup<int32_t (*)()>("stageVirtual");
+        if (virt && v) *virt = v();
     }
     err = testing::internal::GetCapturedStderr();
     unsetenv("CAJETA_XPU_DENY");
@@ -385,20 +392,25 @@ static bool openLlvmpipe() {
 TEST(SpirvPortableTileWidthTests, aTileStagedThroughSharedMemoryRunsInAOneWaveBlockOnEightLaneSubgroups) {
     if (!openLlvmpipe()) GTEST_SKIP() << "no llvmpipe";
     std::string err;
-    const int64_t got = runStage("runStageOne", err);
+    int32_t virt = -1;
+    const int64_t got = runStage("runStageOne", err, &virt);
     unsetenv("VK_ICD_FILENAMES");
     EXPECT_EQ(got, 0) << err;
+    EXPECT_EQ(virt, 0) << "a one-wave block keeps \"$pt\" over 8 lanes\n" << err;
     EXPECT_NE(err.find("over 8 lanes"), std::string::npos) << err;
 }
 
-TEST(SpirvPortableTileWidthTests, aTileStagedThroughSharedMemoryInABiggerBlockIsRefusedBelowThirtyTwoLanes) {
+// gpu-kernel-parity 9.2.6: a 64-thread block is two waves, and a barrier cannot order one wave's segments alone, so
+// below 32 lanes the launch runs the kernel as a virtual wave of 32, each wave one subgroup, as on 32-lane hardware.
+TEST(SpirvPortableTileWidthTests, aTileStagedThroughSharedMemoryInABiggerBlockRunsAsAVirtualWaveBelowThirtyTwoLanes) {
     if (!openLlvmpipe()) GTEST_SKIP() << "no llvmpipe";
     std::string err;
-    const int64_t got = runStage("runStageTwo", err);
+    int32_t virt = -1;
+    const int64_t got = runStage("runStageTwo", err, &virt);
     unsetenv("VK_ICD_FILENAMES");
-    EXPECT_EQ(got, -2) << "a 64-thread block is two waves, and a barrier cannot order one wave's segments alone\n"
-                       << err;
-    EXPECT_NE(err.find("one 32-thread wave"), std::string::npos) << err;
+    EXPECT_EQ(got, 0) << "-2 refused, else the wrong cells\n" << err;
+    EXPECT_EQ(virt, 8) << err;
+    EXPECT_EQ(err.find("one 32-thread wave"), std::string::npos) << err;
 }
 
 TEST(SpirvPortableTileWidthTests, aTileStagedThroughSharedMemoryRunsAtEightLanesOnRadv) {
