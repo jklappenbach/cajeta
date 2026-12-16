@@ -1,6 +1,6 @@
 # Kernel patterns: write a computation once, run it on any cpu or GPU
 
-Status: draft, 2026-12-15. Not approved. Opened by Julian 2026-12-14 ("I want you to survey, and
+Status: spec approved by Julian 2026-12-15 ("Approved."). Plan pending approval. Opened by Julian 2026-12-14 ("I want you to survey, and
 catalog all the kernel operations. Then provide an API that supports all of them that support all
 use cases." "And then provide implementations that support all GPUs and CPUs.") and widened
 2026-12-15 to cover graphics and engineering uses found by research.
@@ -26,7 +26,12 @@ GEMM and passed their gate; this work applies the same split to every kind of ke
 a piece, `TileFamily`, `ShapeFilter` and the tuner. The compiler's kernel variants (native,
 virtual wave, software tile) and the cpu's widening of a wave to a SIMD vector. The device layer:
 wave operations, `Shared<T>`, `Barrier`, `Workgroup.reduce` and `scan`, `CooperativeMatrix`,
-atomics, `KernelBuffer`, `Vector<T,N>`.
+`KernelBuffer`, `Vector<T,N>`. Atomics on `KernelBuffer`: add, sub, min, max, and, or, xor,
+exchange and compare-exchange, each returning the old value, on 32- and 64-bit integers and on
+floats, with a `MemoryOrder` argument and scoped memory fences (tested on the cpu, Vulkan and
+AMD; 64-bit on Vulkan needs the `Int64Atomics` capability). In the runtime already and to be
+built on, not duplicated: `Texture2D.sample` with `Sampler`, `Image2D`, `Lbvh` (host builder),
+`SoftwareRayQuery`, `Rng` (stateful), `Sobol`, `LowDiscrepancy`, `Reservoir` and `Ris`.
 
 **1.4 Scope.** Thirteen patterns, the views they read and write through, two contracts, fusion,
 the two-step call, and an implementation of each pattern for the cpu and for GPUs of 32- and
@@ -288,17 +293,19 @@ Built from the patterns and shipped with them: `Sort`, `Fft`, `Partition` (exist
 
 ## 13. Open decisions
 
-- **13.1 Scope of this spec.** Drafted as one spec with a phased plan. The alternative is two
-  specs: the eleven patterns first, the additions later.
-- **13.2 Home.** Drafted as cajeta-ml's kernels library, beside the drivers and tuner, which
-  keeps it clear of the release hold. Alternatives: a new repository with no ML in its name
-  (drivers and tuner move first), or the cajeta runtime beside `Wave` (blocked by the hold).
-- **13.3 Device-layer needs to confirm before `Expand` and the packed-key winner are planned:**
-  atomics that return the old value on every backend, and 64-bit atomic min and max.
-- **13.4 Arrival-gated sweeps (4.15).** Left as raw kernels. Making them a pattern needs a
-  stated ordering guarantee between one thread's write and another's later read.
+- **13.1 Arrival-gated sweeps (4.15).** Left as raw kernels in this spec. The device layer
+  already has what they need (atomics that return the old value, acquire and release ordering,
+  fences), and llm's ticket kernels use the idiom. Promoting them to a third form of `Sweep` is
+  open until a second application needs it.
+- **13.2 64-bit atomics on NVIDIA.** Documented as native; no device test in the tree covers
+  it. To be run when Phoenix is available.
 
 ## 14. Decisions taken
+
+- **14.0** Approved with the spec, 2026-12-15: one spec with a phased plan (not chosen: two
+  specs, the eleven patterns first); the library lives in cajeta-ml's kernels library beside the
+  drivers and tuner (not chosen: a new repository; the cajeta runtime, which the release hold
+  blocks).
 
 - **14.1** Names stay ours (`Expand`, `Scan`, `Accumulate`, `Select`). ONNX, SYCL, Thrust and
   Futhark are not our systems; their equivalents are a documentation cross-reference. Not
