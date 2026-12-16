@@ -3772,7 +3772,7 @@ private:
                 usedSubgroupOp_ = true;
                 llvm::Value* value = lowerExpr(args[0].expression);
                 llvm::Value* srcLane = lowerExpr(args[1].expression);
-                return target.waveShuffle(builder, mod, value, srcLane);
+                return shuffleFrom(value, srcLane);
             }
             if (name == "shuffleXorSync" || name == "shuffleUpSync" ||
                 name == "shuffleDownSync" || name == "shuffleXorSyncF32" ||
@@ -3816,7 +3816,7 @@ private:
                                                down, lane, "shfl.src");
                 }
                 if (asI64) return target.waveShuffle64(builder, mod, value, src);
-                llvm::Value* got = target.waveShuffle(builder, mod, value, src);
+                llvm::Value* got = shuffleFrom(value, src);
                 if (asF32)
                     return builder.CreateBitCast(coerceTo(got, i32, false), f32, "shfl.f32");
                 return got;
@@ -3846,7 +3846,7 @@ private:
                 llvm::Value* bits = builder.CreateBitCast(
                     coerceTo(lowerExpr(args[0].expression), f32), i32, "shfl.bits");
                 llvm::Value* srcLane = lowerExpr(args[1].expression);
-                llvm::Value* got = target.waveShuffle(builder, mod, bits, srcLane);
+                llvm::Value* got = shuffleFrom(bits, srcLane);
                 return builder.CreateBitCast(coerceTo(got, i32, false), f32,
                                              "shfl.f32");
             }
@@ -7112,6 +7112,13 @@ private:
 
     // Shuffle one tile element from `srcLane`. The wave ops carry i32, so a
     // narrower or floating element is punned through an i32 and punned back.
+    // A 32-bit wave shuffle: a constant source lane is one for the whole wave; any other may differ per lane.
+    llvm::Value* shuffleFrom(llvm::Value* value, llvm::Value* srcLane) {
+        if (llvm::isa<llvm::ConstantInt>(srcLane))
+            return target.waveShuffle(builder, mod, value, srcLane);
+        return target.waveShuffleDivergent(builder, mod, value, srcLane);
+    }
+
     llvm::Value* waveShuffleValue(llvm::Value* v, llvm::Value* srcLane,
                                   llvm::Type* elem) {
         llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
