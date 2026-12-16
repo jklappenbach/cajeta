@@ -60,12 +60,35 @@ std::optional<XpuKernelAttr> XpuKernelAttr::fromWith(const Annotatable& a,
 
     XpuKernelAttr out;
 
-    // @Wave(width = N): an absent or wrong-kind arg leaves waveWidth_ unset, and
-    // lowering then picks the target default.
+    // A non-type parameter of the kernel's class template, by name, for this instantiation.
+    ConstLookup bound;
+    if (cls) {
+        bound = [cls](const std::string& n) -> std::optional<int64_t> {
+            const auto& params = cls->getTypeParameters();
+            const auto& args = cls->getTypeArguments();
+            for (size_t i = 0; i < params.size() && i < args.size(); ++i) {
+                if (!params[i].isNonType || params[i].name != n) continue;
+                if (auto c = std::dynamic_pointer_cast<CajetaConstantType>(args[i]))
+                    return c->getValue();
+            }
+            return std::nullopt;
+        };
+    }
+
+    // @Wave(width = N): a literal or a constant expression over the class template's
+    // non-type parameters; an absent width leaves the target default.
     if (auto wave = a.findAnnotation(XpuAttr::Wave)) {
         if (auto* arg = wave->findArg("width")) {
             if (arg->kind == AnnotationArgKind::Int64) {
                 out.waveWidth_ = static_cast<int>(arg->i64Val);
+            } else if (arg->kind == AnnotationArgKind::String && !arg->strVal.empty()) {
+                ConstExprResult r = evalConstExpr(arg->strVal, bound);
+                if (r.ok && r.value > 0) out.waveWidth_ = static_cast<int>(r.value);
+                else out.waveError_ = "@Wave(width = " + arg->strVal
+                    + ") is not a positive compile-time constant"
+                    + (r.ok ? std::string() : ": " + r.error);
+            } else {
+                out.waveError_ = "@Wave(width) is not a positive compile-time constant";
             }
         }
     }
@@ -98,19 +121,6 @@ std::optional<XpuKernelAttr> XpuKernelAttr::fromWith(const Annotatable& a,
         // is a constant expression over the class template's non-type
         // parameters (`maxWaves = (TM / WM) * (TN / WN)`), evaluated for
         // this instantiation (xpu-kernel-independence §3.3).
-        ConstLookup bound;
-        if (cls) {
-            bound = [cls](const std::string& n) -> std::optional<int64_t> {
-                const auto& params = cls->getTypeParameters();
-                const auto& args = cls->getTypeArguments();
-                for (size_t i = 0; i < params.size() && i < args.size(); ++i) {
-                    if (!params[i].isNonType || params[i].name != n) continue;
-                    if (auto c = std::dynamic_pointer_cast<CajetaConstantType>(args[i]))
-                        return c->getValue();
-                }
-                return std::nullopt;
-            };
-        }
         auto readU = [&](const char* key) -> std::optional<unsigned> {
             if (auto* arg = occ->findArg(key)) {
                 if (arg->kind == AnnotationArgKind::Int64 && arg->i64Val > 0) {

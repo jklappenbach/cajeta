@@ -51,7 +51,10 @@ kernel got is reported by `Group.width()` and `Group.laneId()`. The width is
 SIMD width on the CPU backend. A kernel that indexes lanes as
 `tid % Group.width()` is correct at every width. A kernel that declares
 `@Wave(width = N)` is built for N lanes on every backend, and it is refused by
-name where the width cannot be supplied. The backends supply the width
+name where the width cannot be supplied. `N` is an integer literal or a constant
+expression over the non-type parameters of the kernel's class template, as in
+`@Wave(width = W)` inside `class Sum<uint32 W>`. A width that is not a positive
+compile-time constant refuses the kernel. The backends supply the width
 natively, by a pinned wavefront, by a virtual wave over Vulkan subgroups, or
 by a work-item loop vectorised at N on the CPU. The grid-stride loop is built
 in. `for (i, T v : buf.range(n))` iterates a buffer with the canonical

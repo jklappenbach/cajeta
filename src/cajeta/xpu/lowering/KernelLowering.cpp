@@ -10765,6 +10765,8 @@ llvm::Function* lowerKernel(const MethodPtr& method, llvm::Module& deviceModule,
 
     if (auto attr = XpuKernelAttr::from(*method); attr && !attr->occupancyError().empty())
         unsupported(attr->occupancyError() + " (on " + kname + ")");
+    if (auto attr = XpuKernelAttr::from(*method); attr && !attr->waveError().empty())
+        unsupported(attr->waveError() + " (on " + kname + ")");
     // An explicit @Occupancy override is applied before the auto budgeting, so
     // it wins.
     if (auto attr = XpuKernelAttr::from(*method); attr && attr->hasOccupancy()) {

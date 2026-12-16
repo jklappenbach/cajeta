@@ -77,6 +77,8 @@ namespace xpu {
         // Non-empty when an @Occupancy argument is an expression that is not
         // a compile-time constant: the lowering refuses the kernel with it.
         const std::string& occupancyError() const { return occupancyError_; }
+        // Non-empty when @Wave(width) is not a positive compile-time constant.
+        const std::string& waveError() const { return waveError_; }
         bool hasOccupancy() const {
             return maxThreads_ || maxWaves_ || minResident_ || maxRegisters_;
         }
@@ -91,6 +93,7 @@ namespace xpu {
         std::optional<unsigned> maxRegisters_;
         std::optional<unsigned> maxWaves_;
         std::string occupancyError_;
+        std::string waveError_;
         std::string targetsError_;
     };
 
