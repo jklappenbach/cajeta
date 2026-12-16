@@ -8083,6 +8083,10 @@ private:
         auto* hfn = llvm::Function::Create(
             fnTy, llvm::GlobalValue::InternalLinkage, fname, &mod);
         hfn->addFnAttr(llvm::Attribute::AlwaysInline);
+        // A helper is built for its caller's wave: without the caller's pin it took the
+        // target's default width and was not inlined.
+        if (fn->hasFnAttribute("target-features"))
+            hfn->addFnAttr(fn->getFnAttribute("target-features"));
         unsigned i = 0;
         for (auto& p : params) hfn->getArg(i++)->setName(p.name);
 

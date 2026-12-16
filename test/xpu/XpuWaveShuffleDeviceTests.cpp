@@ -5,6 +5,7 @@
 #include "../jit/JitTestHelper.h"
 #include "XpuDeviceTestUtil.h"
 #include "cajeta/xpu/XpuTarget.h"
+#include "cajeta/xpu/vulkan/VulkanDriver.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -109,6 +110,67 @@ void everyFormMatches(cajeta::xpu::Backend be, const char* backend) {
         }
 }
 
+// A 64-lane kernel whose wave operations sit in a @Device helper: the helper is built for the
+// kernel's wave, so its lane id runs 0 to 63 and its xor shuffle stays in the 64-lane wave.
+const char* kHelperSource =
+    "package test;\n"
+    "import cajeta.xpu.KernelBuffer;\n"
+    "import cajeta.xpu.KernelStream;\n"
+    "import cajeta.xpu.KernelThread;\n"
+    "import cajeta.xpu.Wave;\n"
+    "public class H {\n"
+    "    static uint32[] got;\n"
+    "    @Device static uint32 lane() { return Wave.laneId(); }\n"
+    "    @Device static uint32 swap(uint32 v, uint32 mask) { return Wave.shuffleXorSync(v, mask); }\n"
+    "    @Kernel\n"
+    "    @Wave(width = 64)\n"
+    "    public static void wide(KernelBuffer<uint32> out, KernelBuffer<uint32> x) {\n"
+    "        uint32 g = KernelThread.globalIdX();\n"
+    "        out[g * 3] = H.lane();\n"
+    "        out[g * 3 + 1] = H.swap(x[g], 32);\n"
+    "        out[g * 3 + 2] = H.swap(x[g], 16);\n"
+    "    }\n"
+    "    public static int32 run() {\n"
+    "        uint32 n = 128;\n"
+    "        uint32[] hu = heap uint32[n];\n"
+    "        for (uint32 i = 0; i < n; i = i + 1) { hu[i] = i * 7 + 3; }\n"
+    "        KernelBuffer<uint32> x = heap KernelBuffer<uint32>(n);\n"
+    "        x.upload(hu);\n"
+    "        KernelBuffer<uint32> o = heap KernelBuffer<uint32>(n * 3);\n"
+    "        KernelStream s #= KernelStream.current();\n"
+    "        try {\n"
+    "            wide.launch(s, grid: [2], block: [64])(o, x);\n"
+    "            s.sync();\n"
+    "        } catch (Exception e) {\n"
+    "            System.stderr.println(\"launch threw: \" + e.getMessage());\n"
+    "            return 2;\n"
+    "        }\n"
+    "        got = heap uint32[n * 3];\n"
+    "        o.download(got);\n"
+    "        return 1;\n"
+    "    }\n"
+    "    public static uint32 at(uint32 i) { return got[i]; }\n"
+    "}\n";
+
+void aHelperSeesTheKernelsWave(cajeta::xpu::Backend be, const char* backend) {
+    CajetaJit::Options opts;
+    opts.xpuBackends = {be};
+    auto jit = CajetaJit::compile(kHelperSource, "test.H", opts);
+    ASSERT_NE(jit, nullptr) << "the 64-lane kernel does not compile for " << backend;
+    auto run = jit->lookup<int32_t (*)()>("run");
+    auto at = jit->lookup<uint32_t (*)(uint32_t)>("at");
+    ASSERT_TRUE(run && at);
+    ASSERT_EQ(run(), 1);
+    for (uint32_t g = 0; g < kN; ++g) {
+        uint32_t base = g - g % 64, lane = g % 64;
+        ASSERT_EQ(at(g * 3), lane) << "Wave.laneId() in a helper at work item " << g << " on " << backend;
+        ASSERT_EQ(at(g * 3 + 1), (base + (lane ^ 32u)) * 7 + 3)
+            << "shuffleXorSync(v, 32) in a helper at work item " << g << " on " << backend;
+        ASSERT_EQ(at(g * 3 + 2), (base + (lane ^ 16u)) * 7 + 3)
+            << "shuffleXorSync(v, 16) in a helper at work item " << g << " on " << backend;
+    }
+}
+
 }  // namespace
 
 TEST(XpuWaveShuffleDevice, everyFormReadsItsOwnSourceLaneOnCpu) {
@@ -128,4 +190,16 @@ TEST(XpuWaveShuffleDevice, everyFormReadsItsOwnSourceLaneOnVulkan) {
 TEST(XpuWaveShuffleDevice, everyFormReadsItsOwnSourceLaneOnNvptx) {
     if (!cajeta::xpu::test::cudaAvailable()) GTEST_SKIP() << "no CUDA device";
     everyFormMatches(cajeta::xpu::Backend::Nvptx, "nvptx");
+}
+
+TEST(XpuWaveShuffleDevice, aHelperOfASixtyFourLaneKernelSeesItsWaveOnAmdgpu) {
+    if (!cajeta::xpu::test::hipAvailable()) GTEST_SKIP() << "no HIP device";
+    aHelperSeesTheKernelsWave(cajeta::xpu::Backend::Amdgpu, "amdgpu");
+}
+
+TEST(XpuWaveShuffleDevice, aHelperOfASixtyFourLaneKernelSeesItsWaveOnVulkan) {
+    if (!cajeta::xpu::test::vulkanAvailable()) GTEST_SKIP() << "no Vulkan device";
+    if (!cajeta::xpu::vulkan::VulkanDriver::canRunSubgroupWidth(64))
+        GTEST_SKIP() << "this Vulkan device cannot run subgroups of 64";
+    aHelperSeesTheKernelsWave(cajeta::xpu::Backend::Spirv, "vulkan");
 }
