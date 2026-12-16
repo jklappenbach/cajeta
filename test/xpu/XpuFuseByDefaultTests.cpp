@@ -325,3 +325,48 @@ TEST(XpuFuseByDefaultTests, aHelperInAnUnfusedClassStaysApartUnderAFusedCaller) 
     EXPECT_NE(l.ir.find("fmul contract"), std::string::npos) << l.ir;
     EXPECT_NE(l.ir.find("fmul float"), std::string::npos) << l.ir;
 }
+
+// @Unfused(deep = true) on a kernel or its class also covers every @Device helper built
+// into it, whatever class declares the helper (kernel-patterns 3: the Exact order contract).
+namespace {
+std::string deepSource(const char* onKernel, const char* onClass) {
+    return std::string(
+        "package test;\n"
+        "import cajeta.xpu.KernelBuffer;\n"
+        "import cajeta.xpu.KernelThread;\n"
+        "class H {\n"
+        "    @Device\n"
+        "    static float32 mad(float32 a, float32 b, float32 c) { return a * b + c; }\n"
+        "}\n") + onClass +
+        "public class M {\n"
+        "    @Kernel\n" + onKernel +
+        "    public static void two(KernelBuffer<float32> out, KernelBuffer<float32> a,\n"
+        "                           KernelBuffer<float32> b, KernelBuffer<float32> c, uint32 n) {\n"
+        "        uint32 i = KernelThread.globalIdX();\n"
+        "        if (i < n) { out[i] = H.mad(a[i], b[i], c[i]) + a[i] * c[i]; }\n"
+        "    }\n"
+        "}\n";
+}
+}  // namespace
+
+TEST(XpuFuseByDefaultTests, aDeepUnfusedKernelKeepsAHelperOfAnotherClassApart) {
+    Lowered l = lowerForNvptx(deepSource("    @Unfused(deep = true)\n", ""), "two", "test.M", "sm_89", "fuse");
+    ASSERT_TRUE(l.ok) << l.why;
+    EXPECT_EQ(l.ir.find("contract"), std::string::npos) << l.ir;
+    EXPECT_EQ(l.ptx.find("fma.rn.f32"), std::string::npos) << l.ptx;
+}
+
+TEST(XpuFuseByDefaultTests, aDeepUnfusedClassKeepsAHelperOfAnotherClassApart) {
+    Lowered l = lowerForNvptx(deepSource("", "@Unfused(deep = true)\n"), "two", "test.M", "sm_89", "fuse");
+    ASSERT_TRUE(l.ok) << l.why;
+    EXPECT_EQ(l.ir.find("contract"), std::string::npos) << l.ir;
+    EXPECT_EQ(l.ptx.find("fma.rn.f32"), std::string::npos) << l.ptx;
+}
+
+// Without `deep`, the helper keeps its own class's rule, as before.
+TEST(XpuFuseByDefaultTests, aPlainUnfusedKernelLeavesAHelperOfAnotherClassFused) {
+    Lowered l = lowerForNvptx(deepSource("    @Unfused\n", ""), "two", "test.M", "sm_89", "fuse");
+    ASSERT_TRUE(l.ok) << l.why;
+    EXPECT_NE(l.ir.find("fmul contract"), std::string::npos) << l.ir;
+    EXPECT_NE(l.ir.find("fmul float"), std::string::npos) << l.ir;
+}

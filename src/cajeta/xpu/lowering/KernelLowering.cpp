@@ -315,6 +315,9 @@ public:
     }
     // The most threads a launch of this kernel can have: sizes Workgroup.reduce's scratch.
     void setBlockLimit(unsigned n) { blockLimit_ = n; }
+    // True under a kernel declared @Unfused(deep = true): no helper built into it fuses.
+    void setDeepUnfused(bool on) { deepUnfused_ = on; }
+    bool deepUnfused_ = false;
     // The lanes that share one software tile (0: every work-item holds its own).
     void setTileShareWave(unsigned w) { tileShareW_ = w; }
     // Call once the body is lowered: turns the leader-verb marks into barriers.
@@ -344,12 +347,15 @@ public:
         // does not confirm (kernel-load-alignment spec 4.1, 4.2).
         if (auto owner = method->getModule()) checkStatements_ = owner->getFlags().ubTraps;
         builder.SetInsertPoint(llvm::BasicBlock::Create(ctx, "entry", fn));
+        if (method && (isDeepUnfused(*method)
+                       || (method->getParent() && isDeepUnfused(*method->getParent()))))
+            deepUnfused_ = true;
         if (method && isFastMath(*method)) {
             llvm::FastMathFlags fmf;
             fmf.setFast();   // contract + reassoc + arcp + afn + nnan/ninf/nsz
             builder.setFastMathFlags(fmf);
             target.markFastMathDenormals(fn);
-        } else if (method && target.fusesByDefault() && !isUnfused(*method)
+        } else if (method && target.fusesByDefault() && !deepUnfused_ && !isUnfused(*method)
                    && !(method->getParent() && isUnfused(*method->getParent()))) {
             // A GPU kernel's `a * b + c` may fuse to one fma, nothing else relaxed;
             // without it nvptx issued a multiply and an add for every one
@@ -8106,6 +8112,7 @@ private:
         sub.setParamsAsArgs(true);   // helper params are plain fn args
         sub.setDeviceContext(owner, deviceFns);
         sub.setBlockLimit(blockLimit_);
+        sub.setDeepUnfused(deepUnfused_);
         sub.setStagingSubgroups(stagingSubgroups_);
         if (takesFragment) sub.inheritCoopState(coopDistributeW, coopStraddleDemote, coopLayoutFloor);
         sub.lowerBody(m);

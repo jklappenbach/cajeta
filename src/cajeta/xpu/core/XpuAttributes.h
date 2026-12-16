@@ -121,6 +121,13 @@ namespace xpu {
     inline bool isUnfused(const Annotatable& a) {
         return a.findAnnotation(XpuAttr::Unfused) != nullptr;
     }
+    /// @Unfused(deep = true): the kernel's rule also covers every helper built into it.
+    inline bool isDeepUnfused(const Annotatable& a) {
+        auto u = a.findAnnotation(XpuAttr::Unfused);
+        if (!u) return false;
+        auto* arg = u->findArg("deep");
+        return arg && arg->kind == AnnotationArgKind::Bool && arg->boolVal;
+    }
     inline bool isFloat64Pairs(const Annotatable& a) {
         return a.findAnnotation(XpuAttr::Float64Pairs) != nullptr;
     }
