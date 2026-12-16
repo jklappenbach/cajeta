@@ -1,6 +1,6 @@
 # Kernel patterns: write a computation once, run it on any cpu or GPU
 
-Status: spec approved by Julian 2026-12-15 ("Approved."). Plan pending approval. Opened by Julian 2026-12-14 ("I want you to survey, and
+Status: active. Spec approved by Julian 2026-12-15 ("Approved."); plan approved the same day. Opened by Julian 2026-12-14 ("I want you to survey, and
 catalog all the kernel operations. Then provide an API that supports all of them that support all
 use cases." "And then provide implementations that support all GPUs and CPUs.") and widened
 2026-12-15 to cover graphics and engineering uses found by research.
