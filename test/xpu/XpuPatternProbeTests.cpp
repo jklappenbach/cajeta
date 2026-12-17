@@ -333,6 +333,77 @@ std::string compileError(const char* source, const std::string& prefix) {
     }
 }
 
+// An accumulate kernel templated over its combine class: each class names one atomic.
+const char* kCombineSource = R"CJ(
+package test;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelThread;
+public final class AddInto {
+    @Device
+    public static void into<T>(KernelBuffer<T> out, int64 at, T v) { out.atomicAdd(at, v); }
+}
+public final class MinInto {
+    @Device
+    public static void into<T>(KernelBuffer<T> out, int64 at, T v) { out.atomicMin(at, v); }
+}
+public final class CasInto {
+    @Device
+    public static void into<T>(KernelBuffer<T> out, int64 at, T v) {
+        T seen = out[at];
+        boolean done = false;
+        while (!done) {
+            T was = out.atomicCompareExchange(at, seen, seen + v);
+            if (was == seen) { done = true; } else { seen = was; }
+        }
+    }
+}
+@Instantiate({Acc<AddInto>, Acc<MinInto>, Acc<CasInto>})
+public final class Acc<K> {
+    public Acc() { return; }
+
+    @Kernel
+    public static void run(KernelBuffer<int32> out, KernelBuffer<int32> x, KernelBuffer<int32> at, uint32 n) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) { K.into<int32>(out, (int64) at[i], x[i]); }
+    }
+}
+)CJ";
+
+// For each cpu block function of a `run` kernel under `prefix`: the atomics it holds, as
+// "add", "min", "max" and "cas" words.
+std::map<std::string, std::string> cpuAtomics(const char* source, const std::string& prefix) {
+    std::map<std::string, std::string> found;
+    cajeta::Compiler compiler;
+    auto module = cajeta::xpu::probe::compileForInspection(compiler, source);
+    if (!module) return found;
+    std::vector<cajeta::MethodPtr> kernels;
+    for (auto& [canon, klass] : module->getStructures()) {
+        if (canon.rfind(prefix, 0) != 0 || !klass) continue;
+        for (auto& [k, m] : klass->getMethods())
+            if (m && m->getName() == "run") kernels.push_back(m);
+    }
+    llvm::LLVMContext ctx;
+    llvm::Module host("xpu_pattern_probe_host", ctx);
+    std::vector<cajeta::xpu::KernelManifest> out;
+    cajeta::xpu::cpu::emitKernelRegistration(kernels, host, "", &out);
+    for (llvm::Function& f : host) {
+        if (!f.getName().starts_with("__cajeta_xpu_cpu_block.")) continue;
+        std::string& ops = found[f.getName().str()];
+        for (llvm::BasicBlock& bb : f)
+            for (llvm::Instruction& in : bb) {
+                if (auto* a = llvm::dyn_cast<llvm::AtomicRMWInst>(&in)) {
+                    auto op = a->getOperation();
+                    if (op == llvm::AtomicRMWInst::Add) ops += "add ";
+                    else if (op == llvm::AtomicRMWInst::Min || op == llvm::AtomicRMWInst::UMin) ops += "min ";
+                    else if (op == llvm::AtomicRMWInst::Max || op == llvm::AtomicRMWInst::UMax) ops += "max ";
+                    else ops += "other ";
+                }
+                if (llvm::isa<llvm::AtomicCmpXchgInst>(&in)) ops += "cas ";
+            }
+    }
+    return found;
+}
+
 } // namespace
 
 TEST(XpuPatternProbe, aKernelOverPieceViewAndMarkerRunsOnCpu) {
@@ -400,4 +471,21 @@ TEST(XpuPatternProbe, nestedStagesAreInlinedIntoTheKernel) {
     BlockFacts facts = cpuBlockFacts(kChainSource, "test.Chain<");
     ASSERT_EQ(facts.blocks, 1);
     EXPECT_EQ(facts.calls, 0) << facts.callees;
+}
+
+// kernel-patterns 6.1.2: a kernel templated over its combine class holds that class's atomic
+// and no other.
+TEST(XpuPatternProbe, aCombineClassPutsItsOwnAtomicInTheKernel) {
+    auto found = cpuAtomics(kCombineSource, "test.Acc<");
+    ASSERT_EQ(found.size(), 3u);
+    int add = 0, min = 0, cas = 0;
+    for (auto& [name, ops] : found) {
+        SCOPED_TRACE(name + ": " + ops);
+        if (name.find("AddInto") != std::string::npos) { ++add; EXPECT_NE(ops.find("add"), std::string::npos); EXPECT_EQ(ops.find("cas"), std::string::npos); EXPECT_EQ(ops.find("min"), std::string::npos); }
+        if (name.find("MinInto") != std::string::npos) { ++min; EXPECT_NE(ops.find("min"), std::string::npos); EXPECT_EQ(ops.find("cas"), std::string::npos); EXPECT_EQ(ops.find("add"), std::string::npos); }
+        if (name.find("CasInto") != std::string::npos) { ++cas; EXPECT_NE(ops.find("cas"), std::string::npos); EXPECT_EQ(ops.find("add"), std::string::npos); EXPECT_EQ(ops.find("min"), std::string::npos); }
+    }
+    EXPECT_EQ(add, 1);
+    EXPECT_EQ(min, 1);
+    EXPECT_EQ(cas, 1);
 }
