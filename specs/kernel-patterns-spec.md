@@ -324,3 +324,184 @@ Built from the patterns and shipped with them: `Sort`, `Fft`, `Partition` (exist
 - **14.3** No device-side `Repeat`, no device-side colouring or level analysis, and no ordered
   combine on `Reduce` or `Scan`. Each was proposed and withdrawn after verification against
   published source.
+- **14.4** 2026-12-17: attention and the windowed operations are named operations (§15), specified
+  before the verbs already built are reworked. Scope chosen: batched decode, the decode epilogue
+  and prep, convolution gradients and pooling, and groups, per-axis geometry and optional bias.
+  Not chosen: reworking the verbs before the spec; committing the interim verbs first;
+  analysis only. The work comes before the language work of plan Unit 9a (not chosen: after
+  it; attention before and convolution after).
+
+## 15. Named operations: attention and windowed operations
+
+Approved by Julian 2026-12-17 ("Approve"). Opened by Julian ("Could convolve and attention be verbs?",
+then "analyze the prefill executed by the different models to find ways to parameterize and
+develop an API. Same thing with convolution, and attention."). Evidence: two surveys of the
+same day, of cajeta-llm's attention routes (branch `cpu-kernel-split`) and of every convolution
+and pooling kernel and caller in cajeta-ml.
+
+A named operation is a plan with a fixed meaning and typed arguments, reached from `Patterns`.
+Its definition is a pattern over pieces; its speed comes from device forms the plan selects.
+
+- **15.0.1** When a named operation is prepared, the plan can say which kernel it will run and
+  whether that kernel is the definition form, so a caller can tell a tuned route from a slow one.
+- **15.0.2** When an argument is outside what the operation supports, `prepare` or `run` refuses
+  with an error that names the argument and the supported values.
+- **15.0.3** Arguments that describe the problem are typed values built by a named factory. No
+  operation takes a positional table of numbers.
+
+### 15.1 Attention
+
+For each query row and query head, the output is the sum over the row's positions of the value
+row weighted by the softmax of `scale` times the dot product of the query with the key row. The
+cache is float16 key and value planes of `nKv * headSize` a row, in pages of 64 rows behind a
+page table. Queries and outputs are float32, `rows * nH * headSize`.
+
+What the survey found to vary: head size (128 for Llama 3.1, Qwen 3 and Mixtral, 256 for
+Gemma 3), query heads per kv head (1, 2, 4, 8), the scale (Gemma has its own), a sliding window
+on Gemma's local layers, and the range of positions a row reads. Prefill, decode and batched
+decode differ only in that range. No model uses a mask buffer, a soft cap, cross attention or a
+non-causal range.
+
+```
+AttentionPlan a #= Patterns.attend<Free>(Heads.of(nH, nKv, headSize, scale));
+a.cache(keys, values, pages);
+a.run(s, out, q, Causal.of(rows, pgBase, startPos, window));   // prefill
+a.run(s, out, q, Span.of(rows, pgBase, from, count));          // decode at rows = 1
+a.run(s, out, q, PerRow.of(table, rows));                      // batched decode
+```
+
+**Shape**
+- **15.1.1** `Heads.of(nH, nKv, headSize, scale)` states the model's constants. When `nKv` does
+  not divide `nH`, it is refused.
+- **15.1.2** When the head size is one the library has no tuned form for, the definition form
+  runs and 15.0.1 reports it. Tuned forms exist at 128 and 256.
+- **15.1.3** When the ratio `nH / nKv` is one no tuned form serves, the definition form runs.
+
+**Ranges**
+- **15.1.4** `Causal`: row `r` reads positions 0 to `startPos + r`, or the last `window` of them
+  when `window` is not 0.
+- **15.1.5** `Span`: every row reads positions `from` to `from + count - 1`. With one row this
+  is decode. With several rows it is attention with no causal order.
+- **15.1.6** `PerRow`: row `r` reads the page-table base, last position and count that entry
+  `r` of a device table gives, so several sequences decode in one launch.
+- **15.1.7** When a ring cache is used (a windowed layer), the caller's page table expresses
+  the ring; the operation reads positions through the table and does not know.
+- **15.1.8** When two ranges describe the same positions for a row (a `Span` of one row and the
+  matching `Causal` row), the two results agree within the bound of 15.1.12.
+
+**Forms and choices**
+- **15.1.9** The definition is `Fold` over bound buffers: one work item a (row, head), one
+  position a step, the online softmax. It serves any head size, ratio and range.
+- **15.1.10** When decode splits a row's positions into runs folded apart and joined, the
+  number of runs is the plan's choice from the device and the count. It is not an argument.
+- **15.1.11** The order contract is a type argument. Under `Stable` only forms that keep the
+  operands at their stored precision run. Under `Free` forms that round the query and the
+  weights to float16 (cooperative matrix tiles) may run.
+- **15.1.12** `Exact` is not offered: the fold calls `exp` (5.1.4). Results repeat on a device
+  and are within 1e-4 of float64 softmax attention under `Stable`, 5e-3 under `Free`.
+
+**Output**
+- **15.1.13** When the output is declared as a view (`Q8k` for a quantized activation, float16
+  rows), the last step writes that view directly, with no float32 pass between.
+- **15.1.14** When a caller wants decode's partials unjoined, the plan gives them in the layout
+  the join reads. This is the interface the hand drivers have today.
+
+**Preparing queries and keys**
+```
+PrepPlan p #= Patterns.attendPrep(Heads.of(...), Rotary.of(invFreq));
+p.norm(qWeight, kWeight);                         // optional
+p.run(s, q, k, v, cacheKeys, cacheValues, pages, At.from(pgBase, startPos, rows));
+```
+- **15.1.15** Prep takes float32 query, key and value rows and leaves the query rotated in
+  place and the keys and values in the cache as float16 at the rows' positions.
+- **15.1.16** When norm weights are given, queries and keys are RMS-normalized per head before
+  rotation.
+- **15.1.17** Rotation is the half-split pairing by a per-layer inverse-frequency buffer and
+  each row's absolute position. Positions come from a start and a row count, or a table for
+  several sequences.
+
+**Not provided, and how each would arrive**
+- **15.1.18** A soft cap or an additive bias on the score: a score piece. The definition form
+  takes one today (`Dot`); tuned forms exist for `Dot` only.
+- **15.1.19** Cross attention: a `Span` over another sequence's cache. No tuned form.
+- **15.1.20** A mask buffer, head sizes above 256 on tuned forms, and caches that are not
+  float16 are out of scope.
+
+### 15.2 Windowed operations: convolution and pooling
+
+Each output position reads a window of its input: `kh` by `kw` taps, `dilation` apart, the
+window moved `stride` an output, the input padded by `pad` zeros a side. Convolution sums input
+times weight over the window and the input channels of the output's group and adds a bias.
+Pooling combines the window's values of one plane. Tensors are float32, `(n, channels, h, w)`.
+
+What the survey found: one 2-D convolution with a single stride and pad for both axes, a
+required bias, no groups, no dilation in the tuned kernels, pooling by max, average and
+adaptive average, and gradient kernels that the pattern forms do not reach. Every caller today
+is a 3x3 or 5x5 convolution with small pools. Pretrained image backbones add 7x7 stride 2, 1x1,
+convolution without a bias, depthwise convolution and global average pooling.
+
+```
+Window g #= Window.of(kh, kw);
+g.stride(sh, sw);  g.pad(ph, pw);  g.dilate(dh, dw);
+ConvPlan<float32> c #= Patterns.conv<Stable>(g, inCh, outCh, groups);
+c.forward(s, y, x, w, b, n, h, wd);
+c.backInput(s, dx, dy, w, n, h, wd);
+c.backWeight(s, dw, x, dy, n, h, wd);
+c.backBias(s, db, dy, n, h, wd);
+PoolPlan<float32> p #= Patterns.maxPool(g);
+p.forward(s, y, x, planes, h, wd);
+p.forwardArg(s, y, arg, x, planes, h, wd);
+p.back(s, dx, dy, arg, planes, h, wd);
+```
+
+**Window**
+- **15.2.1** `Window` holds the taps, stride, padding and dilation of each axis. Stride and
+  dilation default to 1 and padding to 0.
+- **15.2.2** The window computes the output extent from the input extent. A caller does not
+  pass output sizes. When the window does not fit the padded input, it is refused.
+- **15.2.3** A 1-D operation is a window of height 1 over an input of height 1.
+- **15.2.4** Padding is zeros. Other padding modes and 3-D windows are out of scope.
+
+**Convolution**
+- **15.2.5** `groups` divides the input and output channels; output channel `o` reads the input
+  channels of its group. `groups` equal to both channel counts is depthwise.
+- **15.2.6** When the bias is null, none is added.
+- **15.2.7** Under `Exact` the definition form runs: one work item an output, taps in a fixed
+  order, products added unfused, the same bits on every device and the host.
+- **15.2.8** Under `Stable` or `Free` the plan picks by shape: a 1x1 window of stride 1 and a
+  window whose stride equals its taps with no padding (a patch embedding) run as `Contract`
+  on the tuned GEMM; small windows run the tiled form; depthwise runs a per-plane form; the
+  rest run the direct form.
+- **15.2.9** `backInput` gives the gradient of the input from the gradient of the output. It is
+  also transposed convolution's forward pass.
+- **15.2.10** `backWeight` and `backBias` give the weight and bias gradients. Each repeats on a
+  device: partial sums are joined in a fixed order.
+- **15.2.11** When a gradient form does not exist on a device for a shape (the 3x3 workgroup
+  form on Vulkan), another form runs. No shape is refused for the device it is on.
+
+**Pooling**
+- **15.2.12** `maxPool` skips padding taps. `forwardArg` also writes each output's winning input
+  position as an int32, and `back` routes the gradient to it.
+- **15.2.13** `avgPool(g, includePad)` divides by the whole window, or by the taps inside the
+  input when `includePad` is false.
+- **15.2.14** `adaptiveAvgPool(oh, ow)` and `adaptiveMaxPool(oh, ow)` take an output size; each
+  window's bounds follow from it. An output of 1x1 is global pooling.
+- **15.2.15** Pooling is `Stencil` with a window piece. A caller's own window piece runs through
+  the same plan, forward only.
+
+**Limits**
+- **15.2.16** A tensor has fewer than 2^32 elements; a larger one is refused by name.
+- **15.2.17** An activation or normalization fused into convolution is not part of the
+  signature (4.7 holds here as well). float16 and quantized convolution are out of scope.
+
+### 15.3 Acceptance
+
+- **15.3.1** Each tuned route equals the definition form within its contract's bound on the
+  cpu, AMD and Vulkan, for every range (15.1) and every route of 15.2.8.
+- **15.3.2** Each route is within the plan's gate of the hand kernel it stands for: llm's
+  attention kernels through ml's drivers, and ml's `nn` convolution and pooling kernels.
+- **15.3.3** cajeta-ml's autograd operations for convolution and pooling run through these
+  plans on a branch, with its tests and benches unchanged.
+- **15.3.4** cajeta-llm's prefill, decode and batched decode run through `attend` and
+  `attendPrep` on a branch, held to logits KL and the model benches. Nothing reaches llm's main
+  while the release hold stands.
