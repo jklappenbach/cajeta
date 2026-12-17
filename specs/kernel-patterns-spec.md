@@ -117,7 +117,7 @@ layout.
 | `Scan<R>` | running combine, inclusive or exclusive |
 | `Accumulate<K>` | many writers per destination, combined |
 | `Select<C>` | keeps a subset: filter, top-k, partition |
-| `Contract<L,X,E>` | sum over a shared index of products, with an epilogue |
+| `Contract<L,X,S,O>` | sum over a shared index of products: left view, right view, pair piece, order contract |
 | `Fold<S>` | a small state carried in order along a sequence |
 | `Stencil<W>` | each output from a fixed neighbourhood |
 | `Traverse<V>` | a per-element walk of a tree or graph |
@@ -136,8 +136,11 @@ layout.
 - **4.5** `Scatter`: when the author declares that all writers to a destination write the same
   value, races are permitted.
 - **4.6** `Select`: when it filters, output order follows input order under `Stable` and `Exact`.
-- **4.7** `Contract`: when the operands and element types allow, the plan may use cooperative
-  matrix hardware. Sum and product pairs other than add and multiply run without it.
+- **4.7** `Contract`: under `Exact` it is `Reduce` over the products of its operands, in
+  `Reduce`'s shape, with the same bits on every device. Under `Stable` or `Free` a sum of
+  products may take a device form (tiles), and only under `Free` one that rounds its operands
+  (cooperative matrix hardware). Sum and product pairs other than add and multiply run the
+  exact form. An epilogue (bias, activation) is not part of the signature yet.
 - **4.8** `Fold`, `Reduce`, `Traverse`: when the piece declares itself finished, the work item
   stops reading. A workgroup form stops when every item in it has finished.
 - **4.9** `Fold`, `Scan`, `Sweep`: when a direction is declared, the same piece runs forward or
