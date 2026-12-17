@@ -177,6 +177,12 @@ layout.
   build rejects an implementation that cannot.
 - **5.1.2** When `Stable` is declared, the plan may choose the shape per device and then keeps
   it.
+- **5.1.4** `Exact` covers the order of operations, and holds bit for bit where a piece adds,
+  multiplies and compares, unfused. A piece that divides or calls a transcendental (`exp`,
+  `log`, `pow`, `sqrt` is to be measured) repeats on a device but is not promised the same bits
+  on every device: measured, a float32 divide on Vulkan is one unit in the last place from the
+  correctly rounded value, and `exp` is not specified to round alike. Such a piece is held to a
+  tolerance against a host reference.
 - **5.1.3** When a combine is not commutative and the destination has many writers, the author
   sorts first and uses `Fold`. `Accumulate` rejects a non-commutative combine.
 
