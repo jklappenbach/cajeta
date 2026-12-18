@@ -420,7 +420,7 @@ a.run(s, out, q, PerRow.of(pgBases, lasts, rows, window));      // batched decod
 **Preparing queries and keys**
 ```
 PrepPlan p #= Patterns.attendPrep(Heads.of(...), Rotary.of(invFreq));
-p.norm(qWeight, kWeight);                         // optional
+p.norm(qWeight, kWeight, eps, Norm.PLAIN);        // optional; or Norm.ZERO_CENTERED
 p.run(s, q, k, v, cacheKeys, cacheValues, pages, At.from(pgBase, startPos, rows));
 ```
 - **15.1.15** Prep takes float32 query, key and value rows and leaves the query rotated in
