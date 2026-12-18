@@ -330,8 +330,16 @@ Built from the patterns and shipped with them: `Sort`, `Fft`, `Partition` (exist
   Not chosen: reworking the verbs before the spec; committing the interim verbs first;
   analysis only. The work comes before the language work of plan Unit 9a (not chosen: after
   it; attention before and convolution after).
+- **14.5** 2026-12-17: `PerRow` takes host arrays and the plan builds the device table with its
+  split counts (15.1.6, 15.1.10). Not chosen: a device table whose split column the plan fills
+  with a kernel; a device table with the caller's split counts. The float16 output views are
+  plain rows and the slot-major layout (15.1.13). Not chosen: slot-major only; plain rows only.
+- **14.6** 2026-12-17: one method serves every LLM's prefill as a decoder-layer operation (15.3),
+  specified now and built after plan Unit 9d. Not chosen: the attention block only (prep and
+  attend fused); the whole model step (embedding to logits); building it after Unit 9f; writing
+  the spec after 9c and 9d.
 
-## 15. Named operations: attention and windowed operations
+## 15. Named operations: attention, windowed operations and the decoder layer
 
 Approved by Julian 2026-12-17 ("Approve"). Opened by Julian ("Could convolve and attention be verbs?",
 then "analyze the prefill executed by the different models to find ways to parameterize and
@@ -367,7 +375,7 @@ AttentionPlan a #= Patterns.attend<Free>(Heads.of(nH, nKv, headSize, scale));
 a.cache(keys, values, pages);
 a.run(s, out, q, Causal.of(rows, pgBase, startPos, window));   // prefill
 a.run(s, out, q, Span.of(rows, pgBase, from, count));          // decode at rows = 1
-a.run(s, out, q, PerRow.of(table, rows));                      // batched decode
+a.run(s, out, q, PerRow.of(pgBases, lasts, rows, window));      // batched decode
 ```
 
 **Shape**
@@ -382,8 +390,10 @@ a.run(s, out, q, PerRow.of(table, rows));                      // batched decode
   when `window` is not 0.
 - **15.1.5** `Span`: every row reads positions `from` to `from + count - 1`. With one row this
   is decode. With several rows it is attention with no causal order.
-- **15.1.6** `PerRow`: row `r` reads the page-table base, last position and count that entry
-  `r` of a device table gives, so several sequences decode in one launch.
+- **15.1.6** `PerRow`: row `r` reads from page-table base `pgBases[r]` up to position
+  `lasts[r]`, or the last `window` of those positions, so several sequences decode in one
+  launch. The caller gives host arrays. The plan builds the device table with its own split
+  counts on first use and keeps it on the range, so every layer of a step shares one upload.
 - **15.1.7** When a ring cache is used (a windowed layer), the caller's page table expresses
   the ring; the operation reads positions through the table and does not know.
 - **15.1.8** When two ranges describe the same positions for a row (a `Span` of one row and the
@@ -401,8 +411,9 @@ a.run(s, out, q, PerRow.of(table, rows));                      // batched decode
   and are within 1e-4 of float64 softmax attention under `Stable`, 5e-3 under `Free`.
 
 **Output**
-- **15.1.13** When the output is declared as a view (`Q8k` for a quantized activation, float16
-  rows), the last step writes that view directly, with no float32 pass between.
+- **15.1.13** When the output is declared as a view (`Q8k` for a quantized activation, `F16`
+  for float16 rows, `F16Slots` for the slot-major float16 layout the float16 column GEMM
+  reads), the last step writes that view directly, with no float32 pass between.
 - **15.1.14** When a caller wants decode's partials unjoined, the plan gives them in the layout
   the join reads. This is the interface the hand drivers have today.
 
@@ -494,14 +505,98 @@ p.back(s, dx, dy, arg, planes, h, wd);
 - **15.2.17** An activation or normalization fused into convolution is not part of the
   signature (4.7 holds here as well). float16 and quantized convolution are out of scope.
 
-### 15.3 Acceptance
+### 15.3 Decoder layer
 
-- **15.3.1** Each tuned route equals the definition form within its contract's bound on the
+Approved by Julian 2026-12-17 ("Approve"), opened by Julian ("Can we come up with a prefill api
+method that serves all LLMs?"; scope "Decoder layer", built after plan Unit 9d). Evidence: cajeta-llm main's
+`ModelConfig` and its step function, which runs a prefill chunk and a decode token through one
+forward path.
+
+Every family llm runs (Llama 3.1, Qwen 3, Mixtral, Gemma 3, BitNet) has the same layer: RMS
+norm, the query, key and value projections, query and key preparation (15.1.15), attention
+(15.1), the output projection and the residual add, then RMS norm, the feed-forward and the
+residual add. They differ only in these settings:
+
+| Setting | Values seen |
+|---|---|
+| RMS norm form | `x·w` (Llama, Qwen, Mixtral); `x·(1+w)` (Gemma) |
+| Norms a block | two; four, before and after each sublayer (Gemma 3) |
+| Query and key norm before rotation | Qwen 3, Gemma 3 |
+| Sub-norms before the output and down projections | BitNet |
+| Rotation frequencies | a base; llama3 per-dimension factors; a second base on local layers (Gemma 3) |
+| Window | none; on local layers (Gemma 3) |
+| Query scale | `1/sqrt(headSize)`; `query_pre_attn_scalar` (Gemma) |
+| Feed-forward | SwiGLU; GeGLU with tanh GELU (Gemma); mixture of experts (Mixtral, Qwen MoE) |
+
+```
+Decoder d #= Decoder.of(Heads.of(nH, nKv, headSize, scale), hidden, ffn)
+    .norm(eps, Norm.ZERO_CENTERED).fourNorm().qkNorm()
+    .rope(Rotary.of(invFreq)).window(1024)
+    .ffn(Glu.GELU_TANH);                                  // or .moe(Experts.of(...))
+LayerPlan p #= Patterns.decoderLayer<Free>(d);
+p.run(s, x, layer, cache, At.from(pgBase, startPos, rows));   // prefill
+p.run(s, x, layer, cache, At.from(pgBase, pos, 1));           // decode
+p.run(s, x, layer, cache, At.rows(pgBases, positions, n));    // batched decode
+```
+
+**Settings**
+- **15.3.1** `Decoder.of(heads, hidden, ffn)` states the layer's sizes. With no other setting
+  the layer is Llama's: `x·w` norms, two of them, no query and key norm, SwiGLU, no window.
+- **15.3.2** `norm(eps, form)`: `Norm.PLAIN` (`x·w`) or `Norm.ZERO_CENTERED` (`x·(1+w)`), for
+  every norm of the layer.
+- **15.3.3** `qkNorm()`: queries and keys are RMS-normalized per head before rotation
+  (15.1.16).
+- **15.3.4** `fourNorm()`: each sublayer's output is normalized before it is added to the
+  residual stream.
+- **15.3.5** `subNorm()`: the attention output is normalized before the output projection, and
+  the feed-forward's inner activation before the down projection.
+- **15.3.6** `rope(Rotary.of(invFreq))` and `window(w)` hold for the layers the `Decoder`
+  describes. A model whose layers alternate (Gemma 3's local and global) builds one `Decoder`
+  and one plan for each kind; the inverse-frequency buffer carries any per-dimension factors.
+- **15.3.7** The query scale is the scale `Heads` carries.
+- **15.3.8** `ffn(Glu.SILU)` or `ffn(Glu.GELU_TANH)`: the output is `down(act(gate(x)) * up(x))`.
+- **15.3.9** `moe(Experts.of(count, used, width))`: a router projection scores the experts for
+  each row; the top `used` run, each a GLU of `width`, and their outputs are summed by their
+  router weights. `gating(SOFTMAX)` or `gating(SIGMOID)`, `normTopk()` (the chosen weights
+  renormalized to sum to one), `scale(s)` and `shared(width)` (an expert every row runs) are the
+  router's settings.
+- **15.3.10** When a setting is outside what the layer supports, the plan refuses and names it
+  (15.0.2).
+
+**Run**
+- **15.3.11** `run(s, x, layer, cache, at)`: `x` is rows of the float32 residual stream, updated
+  in place; the rows' keys and values land in the cache (15.1.15). One plan serves every layer of
+  its kind: the layer's weights and cache are arguments, borrowed for the run.
+- **15.3.12** `At.from(pgBase, startPos, rows)` is prefill: row `r` is at position
+  `startPos + r` and attends causally (15.1.4). With one row it is decode. `At.rows(pgBases,
+  positions, n)` is one row for each of `n` sequences: batched decode (15.1.6).
+- **15.3.13** `layer` holds each projection's weight as any operand `Contract` takes (float16 or
+  a block format) and the norm weights as float32.
+- **15.3.14** The order contract is a type argument. Under `Free` the plan may round the
+  activations to q8_K or float16 where the weight's route calls for it, as llm's routes do.
+  Under `Stable` the activations stay float32.
+- **15.3.15** The plan lists the kernel each step runs and marks the steps that run a
+  definition form (15.0.1).
+
+**Not provided, and how each would arrive**
+- **15.3.16** The embedding gather and scale, the final norm, the logits and sampling stay with
+  the caller: a `Gather`, a norm and a `Contract`.
+- **15.3.17** Several sequences of several rows each (batched prefill): an `At` over a table of
+  runs, when a caller needs it.
+- **15.3.18** Projection biases (Qwen 2), soft caps on scores or logits (Gemma 2) and parallel
+  attention and feed-forward blocks: a setting each, when a model that needs it is supported.
+
+### 15.4 Acceptance
+
+- **15.4.1** Each tuned route equals the definition form within its contract's bound on the
   cpu, AMD and Vulkan, for every range (15.1) and every route of 15.2.8.
-- **15.3.2** Each route is within the plan's gate of the hand kernel it stands for: llm's
+- **15.4.2** Each route is within the plan's gate of the hand kernel it stands for: llm's
   attention kernels through ml's drivers, and ml's `nn` convolution and pooling kernels.
-- **15.3.3** cajeta-ml's autograd operations for convolution and pooling run through these
+- **15.4.3** cajeta-ml's autograd operations for convolution and pooling run through these
   plans on a branch, with its tests and benches unchanged.
-- **15.3.4** cajeta-llm's prefill, decode and batched decode run through `attend` and
+- **15.4.4** cajeta-llm's prefill, decode and batched decode run through `attend` and
   `attendPrep` on a branch, held to logits KL and the model benches. Nothing reaches llm's main
   while the release hold stands.
+- **15.4.5** For each family in 15.3, one layer through `decoderLayer` equals llm's layer on the
+  same weights within the order contract's bound, and llm's forward pass through it on a branch
+  holds logits KL and the model benches.
