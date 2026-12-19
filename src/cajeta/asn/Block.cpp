@@ -63,6 +63,22 @@ namespace cajeta {
     // Emit every child statement in order, bracketed by this block's drop frame,
     // its arena mark/reset, and the name bindings it shadows — each of which is
     // torn down at the closing `}` unless a return/throw already left the block.
+    void Block::resolveTypes(CajetaModulePtr module) {
+        const bool scoped = module && module->isBodyPrepass() && !module->isResolutionOnly();
+        if (!scoped) {
+            AbstractSyntaxNode::resolveTypes(module);
+            return;
+        }
+        module->getScopeStack().add(make_shared<Scope>("body.prepass", module));
+        try {
+            AbstractSyntaxNode::resolveTypes(module);
+        } catch (...) {
+            module->getScopeStack().pop();
+            throw;
+        }
+        module->getScopeStack().pop();
+    }
+
     llvm::Value* Block::generateCode(CajetaModulePtr module) {
         // Each `{ ... }` is its own drop frame: locals declared inside register
         // into it and fire LIFO at the closing `}`. A terminator mid-block means a

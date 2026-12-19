@@ -21,6 +21,9 @@ namespace cajeta {
         Block() : AbstractSyntaxNode(nullptr) { }
 
         llvm::Value* generateCode(CajetaModulePtr module) override;
+
+        /** The children's types; during a body pre-pass inside a scratch scope of the block's own, so its locals stay its own. */
+        void resolveTypes(CajetaModulePtr module) override;
     };
 
     typedef shared_ptr<Block> BlockPtr;

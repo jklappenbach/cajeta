@@ -226,6 +226,7 @@ namespace cajeta {
         bool classpathOrigin = false;
 
         bool resolutionOnly = false;
+        bool bodyPrepass = false;
         map<string, CajetaClassPtr> structures;
         bool lambdaClassPtrReturn = false;
         MethodPtr currentMethod;
@@ -438,6 +439,11 @@ namespace cajeta {
         // which paths with no function to emit into — notably locals — must see.
         bool isResolutionOnly() const { return resolutionOnly; }
         void setResolutionOnly(bool v) { resolutionOnly = v; }
+
+        // A method body's type pre-pass before codegen: its locals enter scratch scopes so a
+        // local shadowing a field resolves to the local.
+        bool isBodyPrepass() const { return bodyPrepass; }
+        void setBodyPrepass(bool v) { bodyPrepass = v; }
 
         // The unit's top-level session-binding names: codegen promotes these owners
         // to the runtime session registry instead of the entry's drop frame.

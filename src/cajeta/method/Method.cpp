@@ -3090,7 +3090,15 @@ namespace cajeta {
         // module's semantic errors remapped into host coordinates at this boundary.
         try {
         if (block) {
-            resolveBody(module);
+            const bool priorPrepass = module->isBodyPrepass();
+            module->setBodyPrepass(true);
+            try {
+                resolveBody(module);
+            } catch (...) {
+                module->setBodyPrepass(priorPrepass);
+                throw;
+            }
+            module->setBodyPrepass(priorPrepass);
             computeArenaEligibility();
             // Capture the arena mark in the entry region, where it dominates every
             // return: a block ending in a terminator skips its own reset, so this is

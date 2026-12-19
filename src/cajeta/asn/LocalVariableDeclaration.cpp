@@ -273,14 +273,16 @@ namespace cajeta {
     }
 
     void LocalVariableDeclaration::resolveTypes(CajetaModulePtr module) {
-        if (!module || !module->isResolutionOnly()) return;
+        if (!module) return;
+        const bool prepass = module->isBodyPrepass() && !module->isResolutionOnly();
+        if (!module->isResolutionOnly() && !prepass) return;
         ScopePtr scope = module->getScopeStack().peek();
         if (!scope) return;
         for (auto& declarator : variableDeclarators) {
             if (!declarator) continue;
             // Initializer does NOT derive from Expression: resolve the node
             // itself, or a cast to Expression silently skips every initializer.
-            if (InitializerPtr init = declarator->getInitializer()) {
+            if (InitializerPtr init = declarator->getInitializer(); init && !prepass) {
                 try { init->resolveTypes(module); } catch (...) { }
             }
             if (!type) continue;

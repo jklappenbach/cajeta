@@ -215,3 +215,75 @@ TEST(CastTests, primitiveCastBindsWholeChainLikeJava) {
     auto fn = jit->lookup<int32_t (*)()>("run");
     EXPECT_EQ(fn(), 6);
 }
+
+// A local that shadows a REFERENCE-typed field of its class converts by the
+// LOCAL's type in an assignment statement. The body's type pre-pass ran with no
+// locals in scope, so `q` resolved to the field `float64[] q`, and the cast took
+// the field's (unsigned, non-integer) flags: -16 was stored as 4294967280.
+namespace {
+
+std::string shadowSource(const std::string& returnType, const std::string& body) {
+    return "package test;\n"
+           "public final class U {\n"
+           "    float64[] q;\n"
+           "    public U() { this.q = null; return; }\n"
+           "    " + returnType + " go() {\n"
+           "        " + body + "\n"
+           "    }\n"
+           "    public static " + returnType + " run() {\n"
+           "        U u = heap U();\n"
+           "        return u.go();\n"
+           "    }\n"
+           "}\n";
+}
+
+} // namespace
+
+TEST(CastTests, assignmentOfALocalShadowingAReferenceFieldConvertsSigned) {
+    auto jit = CajetaJit::compile(shadowSource("float64",
+        "int32 q = 0 - 16;\n"
+        "float64 later = 0.0;\n"
+        "later = (float64) q;\n"
+        "return later;"), "test.U");
+    auto fn = jit->lookup<double (*)()>("run");
+    EXPECT_EQ(fn(), -16.0);
+}
+
+TEST(CastTests, arrayStoreOfALocalShadowingAReferenceFieldConvertsSigned) {
+    auto jit = CajetaJit::compile(shadowSource("float64",
+        "int32 q = 0 - 16;\n"
+        "float64[] v = heap float64[2];\n"
+        "v[1] = (float64) q * 0.5;\n"
+        "return v[1];"), "test.U");
+    auto fn = jit->lookup<double (*)()>("run");
+    EXPECT_EQ(fn(), -8.0);
+}
+
+TEST(CastTests, wideningAssignmentOfALocalShadowingAReferenceFieldSignExtends) {
+    auto jit = CajetaJit::compile(shadowSource("int64",
+        "int32 q = 0 - 16;\n"
+        "int64 w = 0L;\n"
+        "w = (int64) q;\n"
+        "return w;"), "test.U");
+    auto fn = jit->lookup<int64_t (*)()>("run");
+    EXPECT_EQ(fn(), -16);
+}
+
+// Sibling blocks may declare the same name at different types; each block's
+// assignment converts by its own declaration.
+TEST(CastTests, siblingBlocksShadowingAReferenceFieldEachConvertByTheirOwnType) {
+    auto jit = CajetaJit::compile(shadowSource("float64",
+        "float64 a = 0.0;\n"
+        "float64 b = 0.0;\n"
+        "if (a == 0.0) {\n"
+        "    int32 q = 0 - 16;\n"
+        "    a = (float64) q;\n"
+        "}\n"
+        "if (b == 0.0) {\n"
+        "    uint8 q = (uint8) 200;\n"
+        "    b = (float64) q;\n"
+        "}\n"
+        "return a * 1000.0 + b;"), "test.U");
+    auto fn = jit->lookup<double (*)()>("run");
+    EXPECT_EQ(fn(), -16.0 * 1000.0 + 200.0);
+}
