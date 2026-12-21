@@ -15,6 +15,8 @@ namespace cajeta {
         string typeName;
         // Empty for non-templated and for diamond forms, which TPL-7 infers.
         vector<CajetaTypePtr> typeArguments;
+        // The parameter name each argument was given by, "" for a positional one; emptied once placed.
+        vector<string> typeArgumentNames;
         bool isDiamond = false;
         CreatorRestPtr creatorRest;
         // Bound in the parse walk; the substitution stack is gone by resolveTypes.
@@ -74,6 +76,7 @@ namespace cajeta {
                         auto* lastTad = tads.back();
                         if (auto* targs = lastTad->typeArguments()) {
                             for (auto* targ : targs->typeArgument()) {
+                                typeArgumentNames.push_back(targ->identifier() ? targ->identifier()->getText() : string());
                                 if (targ->integerLiteral() != nullptr) {
                                     typeArguments.push_back(CajetaConstantType::of(
                                         CajetaConstantType::parseLiteral(
@@ -157,6 +160,8 @@ namespace cajeta {
         void setTypeName(string name) { typeName = std::move(name); }
         void setPackage(string pkg) { package = std::move(pkg); }
         void setTypeArguments(vector<CajetaTypePtr> args) { typeArguments = std::move(args); }
+        // Puts named type arguments in `klass`'s parameter order (kernel-patterns spec 16.2); once.
+        void placeNamedTypeArguments(const CajetaClassPtr& klass);
         void setCreatorRest(CreatorRestPtr rest) { creatorRest = std::move(rest); }
 
         /// Resolves the created type, its template arguments, and the rest.

@@ -812,6 +812,16 @@ namespace cajeta {
         // Materialize a concrete class from this template under `args`; idempotent and
         // cached, returning `this` when not a template. Defined in TemplateInstantiator.cpp.
         CajetaClassPtr instantiate(vector<CajetaTypePtr> args);
+        // Template arguments in parameter order from a list where `names[i]`, when not empty,
+        // names `args[i]`'s parameter (positional ones first). A parameter skipped before the last
+        // one given takes its default; trailing ones are left for `instantiate`. Refuses an unknown
+        // or repeated name, a name a positional argument filled, a positional argument after a
+        // named one, and a skipped parameter with no default (CAJETA_ERROR_NAMED_TEMPLATE_ARGUMENT).
+        vector<CajetaTypePtr> placeNamedArgs(const vector<CajetaTypePtr>& args, const vector<string>& names) const;
+        // {@link placeNamedArgs} over any template's parameters; `fillTrailing` also fills the
+        // omitted trailing ones from their defaults (a method template's arguments are all bound).
+        static vector<CajetaTypePtr> placeNamedArgsFor(const string& templateName, const vector<TypeParameter>& params,
+            const vector<CajetaTypePtr>& args, const vector<string>& names, bool fillTrailing);
         // The actual instantiation logic; `instantiate` wraps it and also records
         // cross-module instantiation obligations for incremental compilation.
         CajetaClassPtr instantiateInternal(vector<CajetaTypePtr> args);

@@ -81,6 +81,11 @@ namespace cajeta {
         bool superCtorCall = false;
         // Type args from `identifier<TypeArgs>(args)`; empty when they are inferred.
         vector<CajetaTypePtr> explicitMethodTypeArgs;
+        // The parameter name each explicit argument was given by, "" for positional; emptied once placed.
+        vector<string> explicitMethodTypeArgNames;
+        // Puts named explicit type arguments in the method template's parameter order and fills
+        // omitted ones from their defaults (kernel-patterns spec 16.1, 16.2); once per call.
+        void placeNamedMethodTypeArgs(CajetaModulePtr module);
         // The un-projected wildcard sentinel behind `resolvedType`'s projected bound: an
         // outer call site compares it to detect a value from the same wildcard receiver.
         CajetaTypePtr preProjectionReturnType;

@@ -339,6 +339,68 @@ namespace cajeta {
         return type;
     }
 
+    vector<CajetaTypePtr> CajetaClass::placeNamedArgs(
+            const vector<CajetaTypePtr>& args, const vector<string>& names) const {
+        return placeNamedArgsFor(qName->toCanonical(), typeParameters, args, names, /*fillTrailing=*/false);
+    }
+
+    vector<CajetaTypePtr> CajetaClass::placeNamedArgsFor(
+            const string& templateName, const vector<TypeParameter>& params,
+            const vector<CajetaTypePtr>& args, const vector<string>& names, bool fillTrailing) {
+        const char* const kNamedArgId = "CAJETA_ERROR_NAMED_TEMPLATE_ARGUMENT";
+        vector<CajetaTypePtr> placed(params.size());
+        vector<bool> given(params.size(), false);
+        bool sawName = false;
+        size_t last = 0;
+        for (size_t i = 0; i < args.size(); ++i) {
+            const string& name = i < names.size() ? names[i] : string();
+            size_t at = i;
+            if (name.empty()) {
+                if (sawName) {
+                    throw Exception("template " + templateName + ": a positional argument follows a named one; "
+                                    "positional arguments come first", kNamedArgId);
+                }
+                if (i >= params.size()) {
+                    throw Exception("template " + templateName + ": " + std::to_string(args.size())
+                                    + " arguments for " + std::to_string(params.size()) + " parameters", kNamedArgId);
+                }
+            } else {
+                sawName = true;
+                at = params.size();
+                for (size_t p = 0; p < params.size(); ++p) {
+                    if (params[p].name == name) { at = p; break; }
+                }
+                if (at == params.size()) {
+                    throw Exception("template " + templateName + " has no parameter named '" + name + "'", kNamedArgId);
+                }
+                if (given[at]) {
+                    throw Exception("template " + templateName + ": parameter '" + name + "' is given twice", kNamedArgId);
+                }
+            }
+            placed[at] = args[i];
+            given[at] = true;
+            if (at + 1 > last) last = at + 1;
+        }
+        if (fillTrailing) last = params.size();
+        for (size_t p = 0; p < last; ++p) {
+            if (given[p]) continue;
+            const TypeParameter& tp = params[p];
+            if (tp.defaultType.empty()) {
+                throw Exception("template " + templateName + ": parameter '" + tp.name
+                                + "' is not given and has no default", kNamedArgId);
+            }
+            auto it = CajetaType::canonicalMap.find(tp.defaultType);
+            if (it == CajetaType::canonicalMap.end() || !it->second) {
+                throw Exception("template " + templateName + ": default type '" + tp.defaultType
+                                + "' for parameter '" + tp.name + "' is unresolved",
+                                "CAJETA_ERROR_TYPE_PARAMETER_DEFAULT");
+            }
+            placed[p] = it->second;
+        }
+        placed.resize(last);
+        return placed;
+    }
+
     CajetaClassPtr CajetaClass::instantiate(vector<CajetaTypePtr> args) {
         if (!isTemplate()) return instantiateInternal(std::move(args));
         GenerationSite site;
@@ -814,6 +876,9 @@ namespace cajeta {
                     vector<QualifiedNamePtr> argsCaptured;
                     if (leafTargs) {
                         for (auto* targ : leafTargs->typeArgument()) {
+                            if (targ && targ->identifier()) {
+                                refuseNamedTemplateArg(targ->identifier()->getText(), "an extends or implements clause");
+                            }
                             if (!targ || !targ->typeType()) continue;
                             auto* targTt = targ->typeType();
                             if (auto* targCoi = targTt->classOrInterfaceType()) {
@@ -1063,6 +1128,9 @@ namespace cajeta {
             auto innerTArgs = targs->typeArgument();
             if (argTypeArgs.size() != innerTArgs.size()) return false;
             for (size_t i = 0; i < innerTArgs.size(); ++i) {
+                if (innerTArgs[i]->identifier()) {
+                    refuseNamedTemplateArg(innerTArgs[i]->identifier()->getText(), "a method template's formal type");
+                }
                 if (!innerTArgs[i]->typeType()) return false;
                 if (!unifyParam(innerTArgs[i]->typeType(), argTypeArgs[i],
                         paramNames, bindings)) {

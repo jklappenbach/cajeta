@@ -243,6 +243,7 @@ namespace cajeta {
         if (auto* targs = ctx->typeArguments()) {
             auto activeMod = CajetaModule::getActiveModule();
             for (auto* ta : targs->typeArgument()) {
+                explicitMethodTypeArgNames.push_back(ta->identifier() ? ta->identifier()->getText() : string());
                 if (ta->integerLiteral() != nullptr) {
                     explicitMethodTypeArgs.push_back(CajetaConstantType::of(
                         CajetaConstantType::parseLiteral(ta->integerLiteral())));
@@ -1440,6 +1441,7 @@ namespace cajeta {
     MethodPtr MethodCallExpression::resolveCalleeByArgTypes(CajetaModulePtr module) {
         auto self = std::dynamic_pointer_cast<MethodCallExpression>(shared_from_this());
         if (!self || !module) return nullptr;
+        placeNamedMethodTypeArgs(module);
         CajetaClassPtr recv = resolveReceiverClassShallow(self, module,
                                                           /*allowSuper=*/true);
         if (!recv) return nullptr;
@@ -1957,7 +1959,42 @@ namespace cajeta {
     // Emits this call. Runs the intrinsic interceptors first (kernel, reflection,
     // System / File / net / process / Math / SIMD families), then ordinary receiver
     // resolution, argument lowering, the ownership transfer word, and dispatch.
+    void MethodCallExpression::placeNamedMethodTypeArgs(CajetaModulePtr module) {
+        if (explicitMethodTypeArgNames.empty()) return;
+        bool anyNamed = false;
+        for (auto& n : explicitMethodTypeArgNames) if (!n.empty()) anyNamed = true;
+        vector<string> names = std::move(explicitMethodTypeArgNames);
+        explicitMethodTypeArgNames.clear();
+        if (names.size() != explicitMethodTypeArgs.size()) return;
+        auto self = std::dynamic_pointer_cast<MethodCallExpression>(shared_from_this());
+        CajetaClassPtr recv = (self && module) ? resolveReceiverClassShallow(self, module, /*allowSuper=*/true) : nullptr;
+        MethodPtr tpl;
+        int found = 0;
+        std::function<void(CajetaClassPtr)> walk = [&](CajetaClassPtr cls) {
+            if (!cls) return;
+            for (auto& entry : cls->getMethods()) {
+                auto& m = entry.second;
+                if (m && m->getName() == methodCallName && m->isMethodTemplate()) { tpl = m; ++found; }
+            }
+            if (found == 0) for (auto& sup : cls->getSuperClasses()) walk(sup);
+        };
+        walk(recv);
+        if (found != 1) {
+            if (anyNamed) {
+                throw Exception("named template arguments on '" + methodCallName + "' need one method template of that "
+                                "name on the receiver; " + std::to_string(found) + " found",
+                                "CAJETA_ERROR_NAMED_TEMPLATE_ARGUMENT");
+            }
+            return;
+        }
+        const auto& tps = tpl->getMethodTypeParameters();
+        if (!anyNamed && explicitMethodTypeArgs.size() >= tps.size()) return;
+        explicitMethodTypeArgs = CajetaClass::placeNamedArgsFor("method " + methodCallName, tps, explicitMethodTypeArgs,
+                                                                names, /*fillTrailing=*/true);
+    }
+
     llvm::Value* MethodCallExpression::generateCode(CajetaModulePtr module) {
+        placeNamedMethodTypeArgs(module);
         codegenRan = true;
         // Opens this call site for its codegen: CajetaClass::resolveMethod attributes
         // what it resolves to the innermost open site. The file comes from THIS NODE -

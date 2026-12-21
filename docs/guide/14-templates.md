@@ -42,6 +42,29 @@ public class Pick {
 }
 ```
 
+## Defaults and named arguments
+
+A type parameter may declare a default, and a template argument may be given
+by its parameter's name. Parameters with defaults come last. Positional
+arguments come first and named ones follow in any order; a parameter that is
+skipped takes its default.
+
+<!-- snippet: skip -->
+```cajeta
+public class Reduce<piece, view = Rows, order = Stable, element = float32> { ... }
+
+Reduce<Sum> a;                                // Rows, Stable, float32
+Reduce<piece: Sum, order: Exact> b;           // view and element by default
+Reduce<Sum, Rows, Exact, float32> c = b;      // the same type as b
+```
+
+Every spelling of the same arguments is one type and one instantiation. A
+method template takes both forms too (`Stats.pick<right: Nine, left: Seven>()`).
+An unknown name, a name given twice, a name a positional argument already
+filled, a positional argument after a named one, and a skipped parameter with
+no default are each `CAJETA_ERROR_NAMED_TEMPLATE_ARGUMENT`. Names are not
+taken in an `extends` or `implements` clause.
+
 ## Numeric pseudo-bounds
 
 Class bounds (`<T extends Base>`) can't admit primitives, so three built-in

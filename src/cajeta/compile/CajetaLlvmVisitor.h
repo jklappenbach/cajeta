@@ -737,6 +737,9 @@ namespace cajeta {
                         }
                         if (leafTargs) {
                             for (auto* targ : leafTargs->typeArgument()) {
+                                if (targ && targ->identifier()) {
+                                    refuseNamedTemplateArg(targ->identifier()->getText(), "an extends or implements clause");
+                                }
                                 if (!targ || !targ->typeType()) continue;
                                 if (auto* targCoi = targ->typeType()
                                         ->classOrInterfaceType()) {
@@ -2102,11 +2105,16 @@ namespace cajeta {
                         // Non-type (integer-constant) parameter, e.g. `<uint32 N>`.
                         param.isNonType = true;
                         param.nonTypePrimitive = pt->getText();
-                    } else if (auto* bound = tp->typeBound()) {
-                        for (auto* tt : bound->typeType()) {
-                            if (auto* coi = tt->classOrInterfaceType()) {
-                                param.bounds.push_back(pModule->scopedBound(QualifiedName::fromContext(coi)));
+                    } else {
+                        if (auto* bound = tp->typeBound()) {
+                            for (auto* tt : bound->typeType()) {
+                                if (auto* coi = tt->classOrInterfaceType()) {
+                                    param.bounds.push_back(pModule->scopedBound(QualifiedName::fromContext(coi)));
+                                }
                             }
+                        }
+                        if (auto* dflt = tp->typeType()) {
+                            param.defaultType = dflt->getText();
                         }
                     }
                     methodTypeParameters.push_back(std::move(param));

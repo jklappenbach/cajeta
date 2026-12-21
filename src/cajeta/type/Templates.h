@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <memory>
+#include <vector>
 #include <list>
 #include <string>
 #include "QualifiedName.h"
@@ -32,5 +34,8 @@ namespace cajeta {
         TypeParameter() = default;
         TypeParameter(string name) : name(std::move(name)) {}
     };
+
+    // Refuses `name`, a named template argument, where arguments are read by position only.
+    [[noreturn]] void refuseNamedTemplateArg(const string& name, const string& where);
 
 }

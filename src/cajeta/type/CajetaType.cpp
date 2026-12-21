@@ -1078,7 +1078,11 @@ namespace cajeta {
                     }
                     if (templateClass && templateClass->isTemplate()) {
                         vector<CajetaTypePtr> args;
+                        vector<string> argNames;
+                        bool anyNamed = false;
                         for (auto* targ : targs->typeArgument()) {
+                            argNames.push_back(targ->identifier() ? targ->identifier()->getText() : string());
+                            if (targ->identifier()) anyNamed = true;
                             // Grammar `'?' ((EXTENDS|SUPER) typeType)?`: in a bounded
                             // form typeType() is the BOUND, not a regular type arg.
                             if (targ->QUESTION() != nullptr) {
@@ -1142,6 +1146,9 @@ namespace cajeta {
                         RequestCursor cursor(module ? module->getSourcePath() : kNoFile,
                             (int) ctx->getStart()->getLine(),
                             (int) ctx->getStart()->getCharPositionInLine() + 1);
+                        if (anyNamed) {
+                            args = templateClass->placeNamedArgs(args, argNames);
+                        }
                         type = templateClass->instantiate(args);
                     }
                 }

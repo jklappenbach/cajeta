@@ -78,6 +78,14 @@ namespace cajeta {
         return klass->instantiate({});
     }
 
+    void NewExpression::placeNamedTypeArguments(const CajetaClassPtr& klass) {
+        bool anyNamed = false;
+        for (auto& n : typeArgumentNames) if (!n.empty()) anyNamed = true;
+        if (!anyNamed || !klass) return;
+        typeArguments = klass->placeNamedArgs(typeArguments, typeArgumentNames);
+        typeArgumentNames.clear();
+    }
+
     void NewExpression::recordCreatedTypeXref(antlr4::Token* tok) {
         if (!xref::captureEnabled() || typeName.empty() || !tok) return;
         if (!tok->getInputStream()) return;
@@ -141,6 +149,7 @@ namespace cajeta {
                 if (auto t = CajetaType::findTemplateByShortName(typeName)) klass = dynamic_pointer_cast<CajetaClass>(t);
             }
             if (klass && klass->isTemplate()) {
+                placeNamedTypeArguments(klass);
                 type = klass->instantiate(typeArguments);
             } else {
                 throw Exception(
@@ -335,6 +344,7 @@ namespace cajeta {
                 if (auto t = CajetaType::findTemplateByShortName(typeName)) klass = dynamic_pointer_cast<CajetaClass>(t);
             }
             if (klass && klass->isTemplate()) {
+                placeNamedTypeArguments(klass);
                 type = klass->instantiate(typeArguments);
             } else {
                 throw Exception(

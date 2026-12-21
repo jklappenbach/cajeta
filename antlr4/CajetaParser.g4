@@ -422,10 +422,11 @@ classOrInterfaceType
 // "no viable alternative". Do not give it meaning — a type that declares ownership
 // still permits transfer OUT of the instance, which is why it does not exist.
 // The `#` is never infix, so this stays unambiguous.
+// An argument may be given by its parameter's name (`piece: Sum`), positional ones first.
 typeArgument
-    : REFERENCE? typeType
-    | primitiveType
-    | integerLiteral
+    : (identifier ':')? REFERENCE? typeType
+    | (identifier ':')? primitiveType
+    | (identifier ':')? integerLiteral
     | annotation* '?' ((EXTENDS | SUPER) typeType)?
     ;
 
