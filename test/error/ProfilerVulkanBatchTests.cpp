@@ -170,9 +170,11 @@ TEST(ProfilerVulkanBatch, batchedLaunchesResolveAtEventTier) {
 TEST(ProfilerVulkanBatch, spansAreMonotonicAndWithinTheBatchWall) {
     VK_PROF_GATE(h);
     ::setenv("CAJETA_XPU_VK_SYNC_LOG", "1", 1);
+    ::setenv("CAJETA_XPU_VK_NOADAPT", "1", 1);
     std::string err;
     const int64_t sum = profiledRun(h, 50, &err);
     ::unsetenv("CAJETA_XPU_VK_SYNC_LOG");
+    ::unsetenv("CAJETA_XPU_VK_NOADAPT");
     ASSERT_EQ(sum, 200);
     auto spans = spansOf(CAJETA_PROF_TIER_EVENT);
     ASSERT_EQ(spans.size(), 50u);
@@ -195,9 +197,11 @@ TEST(ProfilerVulkanBatch, spansAreMonotonicAndWithinTheBatchWall) {
 TEST(ProfilerVulkanBatch, aProfiledStepKeepsTheCadence) {
     VK_PROF_GATE(h);
     ::setenv("CAJETA_XPU_VK_SYNC_LOG", "1", 1);
+    ::setenv("CAJETA_XPU_VK_NOADAPT", "1", 1);
     std::string err;
     const int64_t sum = profiledRun(h, 44, &err);
     ::unsetenv("CAJETA_XPU_VK_SYNC_LOG");
+    ::unsetenv("CAJETA_XPU_VK_NOADAPT");
     ASSERT_EQ(sum, 176);
     EXPECT_TRUE(has(err, "sync-log 44 dispatches")) << err.substr(0, 400);
     EXPECT_TRUE(has(err, "2 chunks, first 8, ramp 2")) << err.substr(0, 400);
@@ -209,10 +213,12 @@ TEST(ProfilerVulkanBatch, queryPoolExhaustionSubmitsNotDrops) {
     VK_PROF_GATE(h);
     ::setenv("CAJETA_XPU_VK_CHUNK", "1000", 1);
     ::setenv("CAJETA_XPU_VK_SYNC_LOG", "1", 1);
+    ::setenv("CAJETA_XPU_VK_NOADAPT", "1", 1);
     std::string err;
     const int64_t sum = profiledRun(h, 600, &err);
     ::unsetenv("CAJETA_XPU_VK_CHUNK");
     ::unsetenv("CAJETA_XPU_VK_SYNC_LOG");
+    ::unsetenv("CAJETA_XPU_VK_NOADAPT");
     ASSERT_EQ(sum, 2400);
     EXPECT_EQ(spansOf(CAJETA_PROF_TIER_EVENT).size(), 600u)
         << "host-tier left: " << spansOf(CAJETA_PROF_TIER_HOST).size();

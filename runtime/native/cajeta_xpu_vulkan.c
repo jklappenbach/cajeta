@@ -1812,6 +1812,9 @@ struct caj_vk_ring_slot {
 #define CAJ_VK_CHUNK_DISPATCHES 128
 #define CAJ_VK_FIRST_CHUNK_DISPATCHES 8
 #define CAJ_VK_CHUNK_RAMP 2
+// Past the first chunk, an open chunk of at least this many dispatches goes at once when the
+// device has finished every chunk handed to it, so a host slower than the device keeps it fed.
+#define CAJ_VK_ADAPT_MIN 4
 static struct {
     int open;                      // recording?
     int inited;                    // cmds/fence created?
@@ -1820,6 +1823,8 @@ static struct {
     unsigned chunksFlown;          // fenceless submits since last flush
     unsigned firstChunk, chunk;   // dispatches before the first submit, and per chunk after it (0 = at flush)
     unsigned ramp;                 // growth factor of each chunk after the first, up to chunk (0 = fixed)
+    int adapt;                     // submit the open chunk early when the device is idle
+    int lastSlot;                  // ring index of the last chunk submitted (-1 = none this batch)
     int cur;                       // ring index of the open command buffer
     VkCommandBuffer cmds[CAJ_VK_BATCH_CMDS];
     VkFence fence;                 // the flush's final submit
@@ -4030,7 +4035,7 @@ static struct {
 } g_vk_unsync;
 static int g_vk_elide = -1;      // -1 unread, 0 off (control), 1 on
 static int g_vk_sync_log = 0;
-static unsigned g_vk_stat_disp, g_vk_stat_barrier;
+static unsigned g_vk_stat_disp, g_vk_stat_barrier, g_vk_stat_early;
 
 static void caj_vk_unsync_clear(void) {
     g_vk_unsync.nw = 0;
@@ -4096,7 +4101,10 @@ static int caj_vk_batch_begin(void) {
         g_vk_sync_log = getenv("CAJETA_XPU_VK_SYNC_LOG") ? 1 : 0;
         g_vk_stat_disp = 0;      // the flush line counts this batch alone
         g_vk_stat_barrier = 0;
+        g_vk_stat_early = 0;
+        g_vk_batch.adapt = getenv("CAJETA_XPU_VK_NOADAPT") ? 0 : 1;
     }
+    g_vk_batch.lastSlot = -1;
     memset(g_vk_batch.bound, 0, sizeof(g_vk_batch.bound));
     memset(g_vk_batch.boundWriteSeq, 0, sizeof(g_vk_batch.boundWriteSeq));
     memset(g_vk_batch.boundTouchSeq, 0, sizeof(g_vk_batch.boundTouchSeq));
@@ -4127,6 +4135,7 @@ static void caj_vk_batch_submit_chunk(void) {
     }
     g_vk_batch.chunksFlown++;
     g_vk_batch.chunkDispatches = 0;
+    g_vk_batch.lastSlot = g_vk_batch.cur;
     g_vk_batch.cur = (g_vk_batch.cur + 1) % CAJ_VK_BATCH_CMDS;
     caj_vk_ring_reclaim(g_vk_batch.cur);   // the oldest chunk: long done when the ring is deep
     VkCommandBufferBeginInfo cbbi;
@@ -4191,9 +4200,9 @@ static void cajeta_xpu_vk_flush(void) {
     }
     if (g_vk_sync_log && g_vk_stat_disp) {
         fprintf(stderr, "cajeta.xpu.vulkan: sync-log %u dispatches, "
-                "%u barriers elided to %u, %u chunks, first %u", g_vk_stat_disp,
+                "%u barriers elided to %u, %u early, %u chunks, first %u", g_vk_stat_disp,
                 g_vk_stat_disp > 0 ? g_vk_stat_disp - 1 : 0,
-                g_vk_stat_barrier, g_vk_batch.chunksFlown, g_vk_batch.firstChunk);
+                g_vk_stat_barrier, g_vk_stat_early, g_vk_batch.chunksFlown, g_vk_batch.firstChunk);
         if (g_vk_batch.ramp) fprintf(stderr, ", ramp %u", g_vk_batch.ramp);
         fputc('\n', stderr);
         g_vk_stat_disp = 0;
@@ -4221,6 +4230,13 @@ static void cajeta_xpu_vk_flush(void) {
 // ---- Batched record path ---------------------------------------------------
 // Dispatches the open chunk holds before it submits: the first chunk goes early so the
 // device starts while the host records the rest; later chunks are fixed or ramp up to the cap.
+// True when every chunk handed to the device this batch has completed (queue order: the last one).
+static int caj_vk_device_idle(void) {
+    if (g_vk_batch.lastSlot < 0) return 0;
+    struct caj_vk_ring_slot* sl = &g_vk_batch.slot[g_vk_batch.lastSlot];
+    return !sl->inflight || g_xpu_vk.vkGetFenceStatus(g_xpu_vk.device, sl->fence) == VK_SUCCESS;
+}
+
 static unsigned caj_vk_chunk_limit(void) {
     if (g_vk_batch.chunksFlown == 0) return g_vk_batch.firstChunk;
     if (!g_vk_batch.ramp) return g_vk_batch.chunk;
@@ -4354,8 +4370,13 @@ static int caj_vk_launch_batched(struct caj_vk_pipe* P,
     g_vk_batch.chunkDispatches++;
     {
         const unsigned lim = caj_vk_chunk_limit();
-        if (lim > 0 && g_vk_batch.chunkDispatches >= lim)
+        if (lim > 0 && g_vk_batch.chunkDispatches >= lim) {
             caj_vk_batch_submit_chunk();
+        } else if (lim > 0 && g_vk_batch.adapt && g_vk_batch.chunksFlown > 0
+                   && g_vk_batch.chunkDispatches >= CAJ_VK_ADAPT_MIN && caj_vk_device_idle()) {
+            g_vk_stat_early++;
+            caj_vk_batch_submit_chunk();
+        }
     }
     return g_vk_batch.open;   // chunk rotation can close the batch on error
 }

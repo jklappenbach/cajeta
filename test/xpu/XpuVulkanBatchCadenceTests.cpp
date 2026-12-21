@@ -24,6 +24,7 @@ const char* kSource =
     "import cajeta.xpu.KernelStream;\n"
     "import cajeta.xpu.KernelThread;\n"
     "import cajeta.xpu.XpuLaunchException;\n"
+    "import cajeta.time.Clock;\n"
     "public class B {\n"
     "    @Kernel\n"
     "    public static void bump(KernelBuffer<int32> out, int32 a, int32 b, int32 c, int32 d) {\n"
@@ -51,11 +52,31 @@ const char* kSource =
     "        out.free();\n"
     "        return thrown + (int64) got[0];\n"
     "    }\n"
+    "    public static int64 runPaced(int32 n, int64 spinNs) {\n"
+    "        KernelBuffer<int32> out = heap KernelBuffer<int32>(0, 1);\n"
+    "        out.allocate();\n"
+    "        int32[] zero #= heap int32[1];\n"
+    "        out.upload(zero);\n"
+    "        KernelStream s #= KernelStream.current();\n"
+    "        int32 i = 0;\n"
+    "        while (i < n) {\n"
+    "            bump.launch(s, grid: [1], block: [1])(out, 1, 1, 1, 1);\n"
+    "            int64 t0 = Clock.nanoTime();\n"
+    "            while (Clock.nanoTime() - t0 < spinNs) { i = i + 0; }\n"
+    "            i = i + 1;\n"
+    "        }\n"
+    "        s.sync();\n"
+    "        int32[] got #= heap int32[1];\n"
+    "        out.download(got);\n"
+    "        out.free();\n"
+    "        return (int64) got[0];\n"
+    "    }\n"
     "}\n";
 
 struct Cadence {
     std::unique_ptr<CajetaJit> jit;
     int64_t (*run)(int32_t) = nullptr;
+    int64_t (*runPaced)(int32_t, int64_t) = nullptr;
 };
 
 Cadence compile() {
@@ -64,6 +85,7 @@ Cadence compile() {
     o.xpuBackends = {cajeta::xpu::Backend::Spirv};
     c.jit = CajetaJit::compile(kSource, "test.B", o);
     if (c.jit) c.run = c.jit->lookup<int64_t (*)(int32_t)>("run");
+    if (c.jit) c.runPaced = c.jit->lookup<int64_t (*)(int32_t, int64_t)>("runPaced");
     return c;
 }
 
@@ -71,6 +93,7 @@ Cadence compile() {
 int64_t runWith(const Cadence& c, int n, const char* chunk, const char* first,
                 bool nochunk, std::string* err) {
     setenv("CAJETA_XPU_VK_SYNC_LOG", "1", 1);
+    setenv("CAJETA_XPU_VK_NOADAPT", "1", 1);
     if (chunk) setenv("CAJETA_XPU_VK_CHUNK", chunk, 1); else unsetenv("CAJETA_XPU_VK_CHUNK");
     if (first) setenv("CAJETA_XPU_VK_FIRST_CHUNK", first, 1); else unsetenv("CAJETA_XPU_VK_FIRST_CHUNK");
     if (nochunk) setenv("CAJETA_XPU_VK_NOCHUNK", "1", 1); else unsetenv("CAJETA_XPU_VK_NOCHUNK");
@@ -78,10 +101,39 @@ int64_t runWith(const Cadence& c, int n, const char* chunk, const char* first,
     const int64_t r = c.run(n);
     *err = testing::internal::GetCapturedStderr();
     unsetenv("CAJETA_XPU_VK_SYNC_LOG");
+    unsetenv("CAJETA_XPU_VK_NOADAPT");
     unsetenv("CAJETA_XPU_VK_CHUNK");
     unsetenv("CAJETA_XPU_VK_FIRST_CHUNK");
     unsetenv("CAJETA_XPU_VK_NOCHUNK");
     return r;
+}
+
+// Run `n` launches at the default cadence with early submission on (the default), the host
+// spinning 10 ms after each so every chunk handed over has landed even on a shared device.
+int64_t runAdapt(const Cadence& c, int n, std::string* err) {
+    setenv("CAJETA_XPU_VK_SYNC_LOG", "1", 1);
+    testing::internal::CaptureStderr();
+    const int64_t r = c.runPaced(n, 10000000);
+    *err = testing::internal::GetCapturedStderr();
+    unsetenv("CAJETA_XPU_VK_SYNC_LOG");
+    return r;
+}
+
+// The sync-log line that begins with `head`, or "".
+std::string lineWith(const std::string& s, const char* head) {
+    const size_t at = s.find(head);
+    if (at == std::string::npos) return "";
+    const size_t end = s.find('\n', at);
+    return s.substr(at, end == std::string::npos ? std::string::npos : end - at);
+}
+
+// The number before `label` in `s`, or -1.
+long countBefore(const std::string& s, const char* label) {
+    const size_t at = s.find(label);
+    if (at == std::string::npos || at < 2) return -1;
+    size_t b = at - 1;
+    while (b > 0 && s[b - 1] >= '0' && s[b - 1] <= '9') --b;
+    return std::strtol(s.c_str() + b, nullptr, 10);
 }
 
 // As runWith, with CAJETA_XPU_VK_CHUNK_RAMP=ramp: each chunk after the first grows by that factor up to the cap.
@@ -156,4 +208,23 @@ TEST(XpuVulkanBatchCadence, aRampGrowsEachChunkUpToTheCap) {
     // 8, 16 flown, 20 with the flush.
     EXPECT_EQ(runRamp(c, 44, "100", "8", "2", &err), 176) << err.substr(0, 300);
     EXPECT_TRUE(has(err, "2 chunks, first 8, ramp 2")) << err.substr(0, 400);
+}
+
+// kernel-patterns 9h.2.2.4: past the first chunk, an idle device takes the open chunk once it
+// holds four dispatches; the ramp still bounds the chunk, and the result is unchanged.
+TEST(XpuVulkanBatchCadence, anIdleDeviceTakesTheOpenChunkEarly) {
+    CAJETA_SKIP_IF_NO_VULKAN();
+    Cadence c = compile();
+    ASSERT_NE(c.run, nullptr);
+    ASSERT_NE(c.runPaced, nullptr);
+    std::string err;
+    EXPECT_EQ(runAdapt(c, 44, &err), 176) << err.substr(0, 300);
+    const std::string line = lineWith(err, "sync-log 44 dispatches");
+    const long early = countBefore(line, " early,");
+    const long chunks = countBefore(line, " chunks,");
+    EXPECT_GE(early, 1) << line;
+    EXPECT_GT(chunks, 2) << line;
+    EXPECT_EQ(runWith(c, 44, nullptr, nullptr, false, &err), 176);
+    EXPECT_TRUE(has(err, "0 early, 2 chunks, first 8, ramp 2")) << err.substr(0, 400);
+    EXPECT_EQ(c.run(300), 1200);
 }
