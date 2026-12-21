@@ -338,6 +338,11 @@ Built from the patterns and shipped with them: `Sort`, `Fft`, `Partition` (exist
   specified now and built after plan Unit 9d. Not chosen: the attention block only (prep and
   attend fused); the whole model step (embedding to logits); building it after Unit 9f; writing
   the spec after 9c and 9d.
+- **14.7** 2026-12-21: §16 approved as drafted. A pattern reads its piece's accumulator type from
+  what `identity()` returns (16.6). Not chosen: a type declared in the piece; keeping
+  `ReduceKeyed`. A lambda or literal piece's kernel is named by its class, method and ordinal,
+  or by `name:` (16.14). Not chosen: an explicit name required; a content hash. Not chosen for
+  scope: template arguments only; holding for revision.
 
 ## 15. Named operations: attention, windowed operations and the decoder layer
 
@@ -607,3 +612,79 @@ p.run(s, x, layer, cache, At.rows(pgBases, positions, n));    // batched decode
 - **15.4.5** For each family in 15.3, one layer through `decoderLayer` equals llm's layer on the
   same weights within the order contract's bound, and llm's forward pass through it on a branch
   holds logits KL and the model benches.
+
+## 16. Pattern spelling in the language (approved 2026-12-21; plan Unit 9a)
+
+A pattern today is spelled by position with every argument present
+(`Reduce<Sum, Rows, Exact, float32>`), a keyed reduce is a second class (`ReduceKeyed`) because
+the pattern cannot read its piece's accumulator type, and a one-line piece needs a class. This
+section is compiler work on cajeta main. What the language carries today, probed 2026-12-21: no
+defaulted template parameter and no named template argument (both are syntax errors); a lambda
+is a closure record passed as an opaque pointer and called indirectly, so a pattern cannot see
+a lambda's body through a function-typed parameter.
+
+```
+Reduce<piece: Sum, order: Exact> r;                    // view Rows, element float32
+Reduce<piece: ArgMaxKey, order: Stable> k;             // the int64 form, no ReduceKeyed
+MapPlan<float32> sq #= Map.of((v) -> v * v);
+MapPlan<float32> ax #= Map.of((v) -> v * a + b);       // a and b arrive as kernel arguments
+ReducePlan<float32> mx #= Reduce.of<order: Stable>(piece {
+    identity() => -3.4e38f;
+    combine(a, b) => a > b ? a : b;
+});
+```
+
+**Template arguments**
+- **16.1** A class or method template parameter may declare a default
+  (`class Reduce<piece, view = Rows, order = Stable, element = float32>`). Parameters with
+  defaults follow those without. When an argument is omitted, its default is used.
+- **16.2** A template argument may be given by its parameter's name (`piece: Sum`). Positional
+  arguments come first; named ones follow in any order.
+- **16.3** When two spellings give the same arguments, they are the same type: one
+  instantiation, one registered kernel name.
+- **16.4** When a name is unknown, is given twice, or names a parameter a positional argument
+  already filled, the build refuses it naming the template and the argument.
+- **16.5** The pattern classes' parameters are renamed to words (`piece`, `view`, `order`,
+  `element`, and for `Contract` `left`, `right`, `pair`); the positional spellings in the tree
+  keep compiling.
+
+**Piece-declared types**
+- **16.6** A pattern reads its piece's accumulator type from the piece: the type `identity()`
+  returns. `Reduce<piece: ArgMaxKey>` builds the int64 form, and `ReduceKeyed` is removed.
+- **16.7** When a piece's functions disagree on the accumulator type (`identity` returns one
+  type and `combine` takes another), the build refuses it naming the piece and both types.
+
+**Piece literals and lambda pieces**
+- **16.8** A piece literal (`piece { name(params) => expr; ... }`) is a piece class written in
+  place: the same functions a piece class for that pattern gives, each an expression. It builds
+  the kernel the equivalent class builds, with the same bits.
+- **16.9** A pattern whose piece is one function takes a lambda where it is created
+  (`Map.of((v) -> v * v)`). It builds the kernel the equivalent piece class builds, with the
+  same bits. Parameter types come from the pattern's element type.
+- **16.10** A lambda piece is a literal at the call. When a function-typed variable or parameter
+  is passed, the build refuses it: the pattern cannot see its body.
+- **16.11** When a lambda or a piece literal reads a scalar local of the enclosing method, the
+  value arrives as a kernel argument, read when the plan runs. Two runs with different values
+  use one kernel.
+- **16.12** When a lambda or piece literal reads anything else of its surroundings (an object,
+  an array, a buffer, a field through `this`), the build refuses it naming what was read.
+  Captured buffers stay deferred (plan, 2026-12-16).
+- **16.13** A lambda or literal piece obeys 2.2: a device feature named inside it is refused as
+  in a piece class.
+
+**Names and contracts**
+- **16.14** A kernel built from a lambda or a piece literal has a registered name that does not
+  change when unrelated code moves: the enclosing class and method and the literal's ordinal in
+  that method (`Stats_variance_piece1`), or the name given with `name:`
+  (`Map.of(name: "square", (v) -> v * v)`). Two literals given one name are refused.
+- **16.15** The order and commutativity refusals (5.x) fire from named arguments as from
+  positional ones, and for a piece literal from the functions it gives: a literal with no
+  `commutative()` under a pattern that needs one is refused naming the literal's position.
+
+**Limits**
+- **16.16** No general closure runs on a device: a lambda piece is an expression (or block) over
+  its parameters and captured scalars. Recursion, allocation and calls to methods that are not
+  `@Device` are refused as in a piece class.
+- **16.17** The IDE plugin's parser takes the new syntax in the same change; a file that uses it
+  must not show as an error in the editor.
+
