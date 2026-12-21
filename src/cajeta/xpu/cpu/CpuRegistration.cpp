@@ -2,6 +2,8 @@
 // fresh module, linked in under a decorated symbol, and registered by a ctor.
 
 #include "CpuRegistration.h"
+#include "cajeta/xpu/cpu/CpuItemHeadZero.h"
+#include "llvm/IR/InlineAsm.h"
 #include <llvm/IR/DiagnosticInfo.h>
 #include "CpuKernelLowering.h"
 #include "cajeta/xpu/core/DeclarationCheck.h"
@@ -2647,6 +2649,16 @@ void foldWaveVariants(llvm::Function& f) {
             b.CreateCondBr(b.CreateICmpSLT(tid, ntidX, "wi.cond"), wBody, yLatch);
 
             b.SetInsertPoint(wBody);
+            // A work-item loop that stays scalar (its body has a loop): mark each item's start for the
+            // head-zeroing pass (CpuItemHeadZero.h). CAJETA_XPU_CPU_NO_WI_ZERO turns it off.
+            if (std::getenv("CAJETA_XPU_CPU_NO_WI_ZERO") == nullptr && bodyHasLoop
+                    && llvm::Triple(hostModule.getTargetTriple()).isX86()) {
+                if (std::getenv("CAJETA_XPU_DEBUG_WI_ZERO"))
+                    fprintf(stderr, "[xpu-cpu-wi-zero] %s\n", entryName.c_str());
+                registerItemHeadZero();
+                b.CreateCall(llvm::InlineAsm::get(llvm::FunctionType::get(voidTy, false), kItemHeadMarker, "",
+                                                  /*hasSideEffects=*/true));
+            }
             std::vector<llvm::Value*> kArgs;
             kArgs.reserve(total);
             for (unsigned i = 0; i < nReal; ++i) kArgs.push_back(wrapper->getArg(i));
