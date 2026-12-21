@@ -567,6 +567,10 @@ p.run(s, x, layer, cache, At.rows(pgBases, positions, n));    // batched decode
 - **15.3.11** `run(s, x, layer, cache, at)`: `x` is rows of the float32 residual stream, updated
   in place; the rows' keys and values land in the cache (15.1.15). One plan serves every layer of
   its kind: the layer's weights and cache are arguments, borrowed for the run.
+- **15.3.11a** `run(s, x, layer, cache, at, nextNorm)` names the next layer's attention-norm
+  weights: where the layer's last step can, it also writes the next layer's normalized row and its
+  pack, and the next run on the same residual with those weights does not norm again. Without
+  the hint every run norms its own input. (Decision 2026-12-20, Julian: "Next-layer hint".)
 - **15.3.12** `At.from(pgBase, startPos, rows)` is prefill: row `r` is at position
   `startPos + r` and attends causally (15.1.4). With one row it is decode. `At.rows(pgBases,
   positions, n)` is one row for each of `n` sequences: batched decode (15.1.6).
