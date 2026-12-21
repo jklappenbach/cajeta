@@ -479,10 +479,13 @@ p.back(s, dx, dy, arg, planes, h, wd);
 - **15.2.6** When the bias is null, none is added.
 - **15.2.7** Under `Exact` the definition form runs: one work item an output, taps in a fixed
   order, products added unfused, the same bits on every device and the host.
-- **15.2.8** Under `Stable` or `Free` the plan picks by shape: a 1x1 window of stride 1 and a
-  window whose stride equals its taps with no padding (a patch embedding) run as `Contract`
-  on the tuned GEMM; small windows run the tiled form; depthwise runs a per-plane form; the
-  rest run the direct form.
+- **15.2.8** Under `Stable` or `Free` the plan picks by shape: depthwise runs a per-plane form;
+  small windows run the tiled form; the rest run the direct form. A 1x1 window of stride 1 and
+  a window whose stride equals its taps with no padding (a patch embedding) can also run as
+  `Contract` on the tuned GEMM; for these the plan times the GEMM route against the shape's
+  form at a problem's first run and keeps the faster. (Amended 2026-12-21, Julian: the GEMM
+  route measured 0.47 to 0.92 of `nn/Conv` on patch windows and single images, and 1.5 to 2.0
+  times slower on batched 1x1 at 32x32 and 56x56 on the GPUs.)
 - **15.2.9** `backInput` gives the gradient of the input from the gradient of the output. It is
   also transposed convolution's forward pass.
 - **15.2.10** `backWeight` and `backBias` give the weight and bias gradients. Each repeats on a
