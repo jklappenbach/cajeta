@@ -575,6 +575,11 @@ p.run(s, x, layer, cache, At.rows(pgBases, positions, n));    // batched decode
   router weights. `gating(SOFTMAX)` or `gating(SIGMOID)`, `normTopk()` (the chosen weights
   renormalized to sum to one), `scale(s)` and `shared(width)` (an expert every row runs) are the
   router's settings.
+- **15.3.9a** (added and approved 2026-12-22, Julian) `shared(width).sharedGate()`: the shared
+  expert's output is scaled a row by the sigmoid of the row's product with a `hidden`-long
+  vector, given with the layer's weights (Qwen1.5-MoE).
+- **15.3.9b** (added and approved 2026-12-22, Julian) `biases()`: the query, key and value
+  projections each add a bias, given with the layer's weights (Qwen 2, Qwen1.5-MoE).
 - **15.3.10** When a setting is outside what the layer supports, the plan refuses and names it
   (15.0.2).
 
@@ -602,8 +607,8 @@ p.run(s, x, layer, cache, At.rows(pgBases, positions, n));    // batched decode
   the caller: a `Gather`, a norm and a `Contract`.
 - **15.3.17** Several sequences of several rows each (batched prefill): an `At` over a table of
   runs, when a caller needs it.
-- **15.3.18** Projection biases (Qwen 2), soft caps on scores or logits (Gemma 2) and parallel
-  attention and feed-forward blocks: a setting each, when a model that needs it is supported.
+- **15.3.18** Soft caps on scores or logits (Gemma 2) and parallel attention and feed-forward
+  blocks: a setting each, when a model that needs it is supported. Projection biases are 15.3.9b.
 
 ### 15.4 Acceptance
 
