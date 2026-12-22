@@ -4443,6 +4443,23 @@ private:
         }
 
         if (auto found = resolveDeviceMethod(recv, name, mc)) {
+            // Overloads of one name and arity with scalar formals: the arguments, lowered first,
+            // pick the one whose formals are their device types; none or several keeps the first.
+            std::vector<llvm::Value*> ahead;
+            if (deviceOverloads.size() > 1) {
+                bool scalars = true;
+                for (auto& cand : deviceOverloads) {
+                    if (!cand || cand->isMethodTemplate()) { scalars = false; break; }
+                    for (auto& p : cand->getParameterList())
+                        if (p && p->getName() != "this" && !deviceScalarType(p->getType(), ctx)) scalars = false;
+                }
+                if (scalars) {
+                    std::vector<MethodPtr> cands = deviceOverloads;
+                    for (auto& a : mc->getParameters()) ahead.push_back(lowerExpr(a.expression));
+                    deviceOverloads = cands;
+                    if (MethodPtr exact = overloadFor(ahead)) found = exact;
+                }
+            }
             // A generic helper (`beats<E>(E a, int32 i, E b, int32 j)`) is instantiated
             // for this call before it is lowered: its formals are then concrete types,
             // not the kernel's type parameter (cajeta-ml-gpu 14.2.2).
@@ -4485,7 +4502,7 @@ private:
                                     "` must be a Shared<T> array of the kernel");
                     argv.push_back(base);
                 } else {
-                    argv.push_back(coerceTo(lowerExpr(ae),
+                    argv.push_back(coerceTo(i < ahead.size() ? ahead[i] : lowerExpr(ae),
                                             hfn->getArg(i)->getType()));
                 }
                 ++i;
@@ -7866,20 +7883,48 @@ private:
         return nullptr;
     }
 
+    // The @Device methods of the last {@link resolveDeviceMethod}'s name and arity in the class it found them in.
+    std::vector<MethodPtr> deviceOverloads;
+
+    // The one of `deviceOverloads` whose formals, all scalars, are `argv`'s device types; null when none or several are.
+    MethodPtr overloadFor(const std::vector<llvm::Value*>& argv) {
+        MethodPtr pick;
+        for (auto& cand : deviceOverloads) {
+            if (!cand || cand->isMethodTemplate()) return nullptr;
+            unsigned i = 0;
+            bool same = true;
+            for (auto& p : cand->getParameterList()) {
+                if (!p || p->getName() == "this") continue;
+                llvm::Type* want = deviceScalarType(p->getType(), ctx);
+                if (!want) return nullptr;
+                if (i >= argv.size() || !argv[i] || argv[i]->getType() != want) same = false;
+                ++i;
+            }
+            if (!same) continue;
+            if (pick) return nullptr;
+            pick = cand;
+        }
+        return pick;
+    }
+
     MethodPtr resolveDeviceMethod(
             const std::string& recv, const std::string& name,
             const std::shared_ptr<MethodCallExpression>& mc) {
         if (!deviceFns) return nullptr;
         unsigned argc = (unsigned) mc->getParameters().size();
+        deviceOverloads.clear();
         auto findIn = [&](const std::shared_ptr<CajetaClass>& c) -> MethodPtr {
             if (!c) return nullptr;
+            std::vector<MethodPtr> all;
             for (auto& kv : c->getMethods()) {
                 const MethodPtr& m = kv.second;
                 if (m && m->getName() == name && (isDevice(*m) || hasTargetArms(*m)) &&
                     m->getParameters().size() == argc)
-                    return m;
+                    all.push_back(m);
             }
-            return nullptr;
+            if (all.empty()) return nullptr;
+            deviceOverloads = all;
+            return all.front();
         };
         std::string simpleSelf;
         if (cls) {
