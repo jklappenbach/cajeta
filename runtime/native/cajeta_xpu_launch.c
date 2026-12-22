@@ -1071,6 +1071,69 @@ int64_t __cajeta_xpu_kernel_rung(void* nameArr, int64_t len, void* outArr, int64
     return n;
 }
 
+// What a Vulkan launch site's kernel name resolves to.
+struct caj_vk_found {
+    struct cajeta_kparams* kp;
+    struct cajeta_xpu_module* mod;       // the kernel's own image
+    struct cajeta_xpu_module* rungMod;   // its "$pt", "$f2" or "$d2" image, for `rung`
+    int rung;                            // the rung `mod` takes on the open device
+    int wave;                            // the wave width its manifest declares
+};
+struct caj_vk_res {
+    const char* key;      // the launch site's name pointer
+    char name[232];       // ... and what it pointed at, verified per hit
+    unsigned gen;         // g_xpu_registry_gen when filled
+    uint32_t mgen;        // g_xpu_manifest_gen when filled
+    struct caj_vk_found found;
+};
+#define CAJ_VK_RES_SLOTS 1024   // a power of two
+static struct caj_vk_res g_vk_res[CAJ_VK_RES_SLOTS];
+static pthread_mutex_t g_vk_res_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_xpu_manifest_gen;
+
+static void caj_vk_found_fill(struct caj_vk_found* f, const char* name) {
+    f->kp = cajeta_xpu_find_kparams(name);
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    f->mod = cajeta_xpu_find_module(name, CAJ_XPU_VULKAN);
+    f->wave = caj_record_wave_locked(name, CAJ_XPU_VULKAN);
+    f->rung = f->mod && f->mod->image && f->mod->len >= 4 ? caj_vk_rung_locked(f->mod) : 0;
+    f->rungMod = NULL;
+    const char* suffix = f->rung == CAJ_VK_RUNG_PT ? "$pt" : f->rung == CAJ_VK_RUNG_F2 ? "$f2"
+        : f->rung == CAJ_VK_RUNG_D2 ? "$d2" : NULL;
+    if (suffix) {
+        char vn[300];
+        snprintf(vn, sizeof(vn), "%s%s", name, suffix);
+        f->rungMod = cajeta_xpu_find_module(vn, CAJ_XPU_VULKAN);
+    }
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
+}
+
+// What `name` resolves to, kept by launch site until the next registration; a copy, so a later launch cannot change it.
+static struct caj_vk_found caj_vk_found_get(const char* name) {
+    struct caj_vk_found out;
+    const size_t len = strlen(name);
+    if (len >= sizeof(g_vk_res[0].name)) {
+        caj_vk_found_fill(&out, name);
+        return out;
+    }
+    uintptr_t h = (uintptr_t) name;
+    h ^= h >> 17; h *= (uintptr_t) 0x9E3779B97F4A7C15ull; h ^= h >> 29;
+    struct caj_vk_res* r = &g_vk_res[(unsigned) h & (CAJ_VK_RES_SLOTS - 1)];
+    pthread_mutex_lock(&g_vk_res_lock);
+    const unsigned gen = g_xpu_registry_gen;
+    const uint32_t mgen = __atomic_load_n(&g_xpu_manifest_gen, __ATOMIC_ACQUIRE);
+    if (r->key != name || r->gen != gen || r->mgen != mgen || memcmp(r->name, name, len + 1) != 0) {
+        r->key = name;
+        memcpy(r->name, name, len + 1);
+        r->gen = gen;
+        r->mgen = mgen;
+        caj_vk_found_fill(&r->found, name);
+    }
+    out = r->found;
+    pthread_mutex_unlock(&g_vk_res_lock);
+    return out;
+}
+
 // Vulkan launch: translate argv into descriptor bindings — buffers to their storage
 // buffers, scalars to transient SSBOs — then dispatch. Vulkan's entry takes no params.
 // 32 when the "$pt" rung would refuse `name` for want of a 32-lane wave (no layout reaches its floor, or a tile staged
@@ -1097,7 +1160,8 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
                                      int32_t specCount, const int32_t* specValues) {
     void** argv = (void**) argvv;
     // kparams are shared across variants, looked up by the base name.
-    struct cajeta_kparams* kp = cajeta_xpu_find_kparams(kernelName);
+    const struct caj_vk_found found = caj_vk_found_get(kernelName);
+    struct cajeta_kparams* kp = found.kp;
     if (!kp || kp->count <= 0 || kp->count > 64) {
         fprintf(stderr,
                 "cajeta.xpu: missing/invalid parameter metadata for Vulkan "
@@ -1124,7 +1188,7 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
     }
 
     pthread_mutex_lock(&g_xpu_cuda_lock);
-    struct cajeta_xpu_module* e = cajeta_xpu_find_module(launchName, CAJ_XPU_VULKAN);
+    struct cajeta_xpu_module* e = asSoftware ? cajeta_xpu_find_module(launchName, CAJ_XPU_VULKAN) : found.mod;
     const void* spirv = e ? e->image : NULL;
     uint64_t len = e ? e->len : 0;
     const int rung = e && spirv && len >= 4 ? caj_vk_rung_locked(e) : 0;
@@ -1136,7 +1200,7 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
                 launchName);
         return;
     }
-    int declaredWave = caj_record_wave(kernelName, CAJ_XPU_VULKAN);
+    int declaredWave = found.wave;
     const int virtualWave = declaredWave >= 2 ? declaredWave
                                               : caj_vk_pt_needs_wave(launchName, rung, blockX, blockY, blockZ);
     char virtualName[160];
@@ -1203,7 +1267,8 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
         snprintf(vn, sizeof(rungName), "%s%s", launchName,
                  rung == CAJ_VK_RUNG_PT ? "$pt" : rung == CAJ_VK_RUNG_F2 ? "$f2" : "$d2");
         pthread_mutex_lock(&g_xpu_cuda_lock);
-        struct cajeta_xpu_module* ve = cajeta_xpu_find_module(vn, CAJ_XPU_VULKAN);
+        struct cajeta_xpu_module* ve = baseName == kernelName && found.rung == rung
+            ? found.rungMod : cajeta_xpu_find_module(vn, CAJ_XPU_VULKAN);
         const int refused = ve ? ve->vkRefused : 1;
         const void* vimg = ve ? ve->image : NULL;
         const uint64_t vlen = ve ? ve->len : 0;
@@ -2070,6 +2135,19 @@ void* __cajeta_xpu_kernel_manifest_json(void* nameArr, int64_t len) {
 // STATIC native (no `this`); `nameArr` is an int8[] whose payload starts at +8.
 void* __cajeta_xpu_lookup_cpu_kernel(const char* name);
 
+// A GPU kernel's availability by name and backend, kept until the next registration.
+#define CAJ_XPU_AVAIL_SLOTS 1024
+struct caj_xpu_avail {
+    char name[256];
+    int backend;
+    unsigned gen;       // g_xpu_registry_gen when filled
+    uint32_t mgen;      // g_xpu_manifest_gen when filled
+    uint64_t cpuGen;    // g_cpu_level_gen when filled
+    int filled;
+    int ok;
+};
+static struct caj_xpu_avail g_xpu_avail[CAJ_XPU_AVAIL_SLOTS];
+
 int32_t __cajeta_xpu_kernel_available(void* nameArr, int64_t len) {
     if (!nameArr || len <= 0 || len > 255) return 0;
     char name[256];
@@ -2094,10 +2172,34 @@ int32_t __cajeta_xpu_kernel_available(void* nameArr, int64_t len) {
     // a lie. Same silent-wrong-answer class the CPU arm was fixed for on
     // 2026-09-14 (a route chosen on cpu whose kernels no-opped, the engine
     // returning zeros with nothing failing).
-    if (backend == CAJ_XPU_CPU) {
-        return __cajeta_xpu_lookup_cpu_kernel(name) ? 1 : 0;
-    }
+    uint64_t h = 1469598103934665603ULL ^ (uint64_t) (uint32_t) backend;
+    for (int64_t i = 0; i < len; i++) h = (h ^ (unsigned char) name[i]) * 1099511628211ULL;
+    struct caj_xpu_avail* slot = &g_xpu_avail[h % CAJ_XPU_AVAIL_SLOTS];
+    const unsigned gen = g_xpu_registry_gen;
+    const uint32_t mgen = __atomic_load_n(&g_xpu_manifest_gen, __ATOMIC_ACQUIRE);
+    const uint64_t cpuGen = g_cpu_level_gen;
     pthread_mutex_lock(&g_xpu_cuda_lock);
+    if (slot->filled && slot->backend == backend && slot->gen == gen && slot->mgen == mgen
+            && slot->cpuGen == cpuGen && memcmp(slot->name, name, (size_t) len + 1) == 0) {
+        const int known = slot->ok;
+        pthread_mutex_unlock(&g_xpu_cuda_lock);
+        return known;
+    }
+    if (backend == CAJ_XPU_CPU) {
+        // A cpu kernel that is absent or above the host's level is asked again: its refusal is said there.
+        pthread_mutex_unlock(&g_xpu_cuda_lock);
+        if (!__cajeta_xpu_lookup_cpu_kernel(name)) return 0;
+        pthread_mutex_lock(&g_xpu_cuda_lock);
+        memcpy(slot->name, name, (size_t) len + 1);
+        slot->backend = backend;
+        slot->gen = gen;
+        slot->mgen = mgen;
+        slot->cpuGen = cpuGen;
+        slot->ok = 1;
+        slot->filled = 1;
+        pthread_mutex_unlock(&g_xpu_cuda_lock);
+        return 1;
+    }
     struct cajeta_xpu_module* e = cajeta_xpu_find_module(name, backend);
     int ok = (e && e->image && e->len >= 4) ? 1 : 0;
     pthread_mutex_unlock(&g_xpu_cuda_lock);
@@ -2124,6 +2226,15 @@ int32_t __cajeta_xpu_kernel_available(void* nameArr, int64_t len) {
                         name, (unsigned long long) need, (long long) limit);
         }
     }
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    memcpy(slot->name, name, (size_t) len + 1);
+    slot->backend = backend;
+    slot->gen = gen;
+    slot->mgen = mgen;
+    slot->cpuGen = cpuGen;
+    slot->ok = ok;
+    slot->filled = 1;
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
     return ok;
 }
 

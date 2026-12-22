@@ -64,6 +64,16 @@ const char* kSource =
     "        a.free(); b.free();\n"
     "        return (((t1 - t0) / 1000000L) << 40) | (((t2 - t1) / 1000000L) << 20) | sums;\n"
     "    }\n"
+    "    public static int64 crowded(int32 views, int32 n) {\n"
+    "        KernelBuffer<int32> big = heap KernelBuffer<int32>(0, 16);\n"
+    "        big.allocate();\n"
+    "        KernelBuffer<int32>[] held = heap KernelBuffer<int32>[(int64) views];\n"
+    "        int32 v = 0;\n"
+    "        while (v < views) { held[v] #= big.slice((uint64) 0L, (uint64) 1L); v = v + 1; }\n"
+    "        int64 r = R.run(n);\n"
+    "        big.free();\n"
+    "        return r;\n"
+    "    }\n"
     "    public static int64 run(int32 n) {\n"
     "        KernelBuffer<int32> out = heap KernelBuffer<int32>(0, 2);\n"
     "        out.allocate();\n"
@@ -83,7 +93,10 @@ struct Prog {
     std::unique_ptr<CajetaJit> jit;
     int64_t (*wrap)(uint32_t) = nullptr;
     int64_t (*run)(int32_t) = nullptr;
+    int64_t (*crowded)(int32_t, int32_t) = nullptr;
+    int64_t (*probes)() = nullptr;   // the JIT runtime's own count
 };
+// The program, launched once so the device's first-launch probe is out of a test's log.
 Prog compile() {
     Prog p;
     CajetaJit::Options o;
@@ -92,6 +105,9 @@ Prog compile() {
     if (p.jit) {
         p.wrap = p.jit->lookup<int64_t (*)(uint32_t)>("wrap");
         p.run = p.jit->lookup<int64_t (*)(int32_t)>("run");
+        p.crowded = p.jit->lookup<int64_t (*)(int32_t, int32_t)>("crowded");
+        p.probes = reinterpret_cast<int64_t (*)()>(p.jit->lookupRawSymbol("__cajeta_xpu_vk_slot_probes"));
+        if (p.run) p.run(1);
     }
     return p;
 }
@@ -165,4 +181,19 @@ TEST(XpuVulkanBatchRing, scalarViewsDoNotLandTheBatch) {
     const std::string err = withChunk("128", [&] { sum = p.run(5000); });
     EXPECT_EQ(sum, 20000) << err.substr(0, 400);
     EXPECT_EQ(count(err, "sync-log "), 1u) << "flushes besides the sync's:\n" << err.substr(0, 800);
+}
+
+// A launch's scalar slots are found without scanning the buffer table, however many buffers are live.
+TEST(XpuVulkanBatchRing, aCrowdedBufferTableDoesNotSlowALaunch) {
+    CAJETA_SKIP_IF_NO_VULKAN();
+    Prog p = compile();
+    ASSERT_NE(p.crowded, nullptr);
+    ASSERT_NE(p.probes, nullptr);
+    int64_t sum = 0;
+    const int64_t before = p.probes();
+    const std::string err = withChunk("128", [&] { sum = p.crowded(20000, 500); });
+    EXPECT_EQ(sum, 2000) << err.substr(0, 400);
+    const int64_t probes = p.probes() - before;
+    EXPECT_GT(probes, 0) << "the count is not the launching runtime's";
+    EXPECT_LE(probes, 2 * (20000 + 2000)) << "22000 slots examined " << probes << " table entries";
 }

@@ -39,6 +39,7 @@ static struct cajeta_xpu_module* cajeta_xpu_find_module(const char* name,
                                                         int backend) {
     struct cajeta_xpu_module* wild = NULL;
     const int n = g_xpu_module_count;
+    g_xpu_stat_name_scans++;
     for (int base = 0; base < n; base += CAJ_REG_CHUNK) {
         struct cajeta_xpu_module* c = CAJ_MODULE(base);
         const int end = n - base < CAJ_REG_CHUNK ? n - base : CAJ_REG_CHUNK;
@@ -457,6 +458,7 @@ void __cajeta_xpu_register_cpu_kernel(const char* name, void* fn) {
  * `host` copy, else -1 (with `lowest` the lowest level built, for the refusal). */
 static int caj_cpu_resolve(const char* name, int32_t* lowest) {
     int32_t host = __cajeta_xpu_cpu_host_level();
+    g_xpu_stat_name_scans++;
     int best = -1, hostCopy = -1;
     int32_t bestLevel = -1, low = 1000;
     for (int i = 0; i < g_cpu_kernel_count; ++i) {
@@ -2287,6 +2289,53 @@ void __cajeta_xpu_cpu_trace_dump(void) {
     pthread_mutex_unlock(&g_cpu_trace_mu);
 }
 
+// What a cpu launch site's kernel name resolves to, kept until a registration or a level change.
+struct caj_cpu_res {
+    const char* key;      // the launch site's name pointer
+    char name[232];       // ... and what it pointed at, verified per hit
+    uint64_t cpuGen;      // g_cpu_level_gen when filled
+    unsigned gen;         // g_xpu_registry_gen when filled
+    void* fn;
+    struct cajeta_kparams* kp;
+};
+#define CAJ_CPU_RES_SLOTS 1024   // a power of two
+static struct caj_cpu_res g_cpu_res[CAJ_CPU_RES_SLOTS];
+static pthread_mutex_t g_cpu_res_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The thunk and parameter record of `name`, found once a launch site; a refused or absent kernel is asked again.
+static void* caj_cpu_found(const char* name, struct cajeta_kparams** kp) {
+    const size_t len = strlen(name);
+    uintptr_t h = (uintptr_t) name;
+    h ^= h >> 17; h *= (uintptr_t) 0x9E3779B97F4A7C15ull; h ^= h >> 29;
+    struct caj_cpu_res* r = &g_cpu_res[(unsigned) h & (CAJ_CPU_RES_SLOTS - 1)];
+    void* fn = NULL;
+    if (len < sizeof(r->name)) {
+        pthread_mutex_lock(&g_cpu_res_lock);
+        if (r->key == name && r->fn && r->cpuGen == g_cpu_level_gen && r->gen == g_xpu_registry_gen
+                && memcmp(r->name, name, len + 1) == 0) {
+            fn = r->fn;
+            *kp = r->kp;
+        }
+        pthread_mutex_unlock(&g_cpu_res_lock);
+        if (fn) return fn;
+    }
+    const uint64_t cpuGen = g_cpu_level_gen;
+    const unsigned gen = g_xpu_registry_gen;
+    fn = __cajeta_xpu_lookup_cpu_kernel(name);
+    *kp = fn ? cajeta_xpu_find_kparams(name) : NULL;
+    if (fn && len < sizeof(r->name)) {
+        pthread_mutex_lock(&g_cpu_res_lock);
+        r->key = name;
+        memcpy(r->name, name, len + 1);
+        r->cpuGen = cpuGen;
+        r->gen = gen;
+        r->fn = fn;
+        r->kp = *kp;
+        pthread_mutex_unlock(&g_cpu_res_lock);
+    }
+    return fn;
+}
+
 // CPU launch: resolve the registered thunk and run the grid, chunked across
 // min(blocks, cores) workers — blocks fan out, never one block's work-items.
 static void cajeta_xpu_launch_cpu(const char* name,
@@ -2294,7 +2343,8 @@ static void cajeta_xpu_launch_cpu(const char* name,
                                   int32_t blockX, int32_t blockY, int32_t blockZ,
                                   int32_t sharedBytes, void* argv,
                                   int32_t specCount, const int32_t* specValues) {
-    void* p = __cajeta_xpu_lookup_cpu_kernel(name);
+    struct cajeta_kparams* kp = NULL;
+    void* p = caj_cpu_found(name, &kp);
     if (!p) {
         // Counted like every dispatch that did not run (Device.launchFailures()),
         // and recorded by name so Device.checkLaunch() can raise on it.
@@ -2303,7 +2353,6 @@ static void cajeta_xpu_launch_cpu(const char* name,
                 name);
         return;
     }
-    struct cajeta_kparams* kp = cajeta_xpu_find_kparams(name);
     if (kp && argv) {
         for (int i = 0; i < kp->count; ++i) {
             if (kp->kind[i] != CAJETA_KP_BUFFER_ARRAY) continue;

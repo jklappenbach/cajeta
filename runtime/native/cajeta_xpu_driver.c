@@ -227,6 +227,10 @@ static pthread_mutex_t g_xpu_cuda_lock = PTHREAD_MUTEX_INITIALIZER;
 // Bumped by every registration (module, kernel params, dynamic shared, OptiX
 // program): the launch resolution cache re-resolves a name when it moves.
 static unsigned g_xpu_registry_gen = 1;
+static uint64_t g_xpu_stat_name_scans;   // registry tables searched by name
+
+// How many times a registry table has been searched by name in this process.
+int64_t __cajeta_xpu_registry_searches(void) { return (int64_t) g_xpu_stat_name_scans; }
 
 // The driver entries as bound, before the deferral wrappers below replace the
 // ones that OBSERVE device state. Every site in the runtime calls through
@@ -1762,6 +1766,7 @@ static uint32_t cajeta_xpu_dynamic_shared_bytes(const char* name) {
 
 static struct cajeta_kparams* cajeta_xpu_find_kparams(const char* name) {
     const int n = g_xpu_kparam_count;
+    g_xpu_stat_name_scans++;
     for (int base = 0; base < n; base += CAJ_REG_CHUNK) {
         struct cajeta_kparams* c = CAJ_KPARAMS(base);
         const int end = n - base < CAJ_REG_CHUNK ? n - base : CAJ_REG_CHUNK;

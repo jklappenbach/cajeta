@@ -352,18 +352,23 @@ struct cajeta_vk_buf {
 #define CAJETA_VK_MAX_BUFFERS 65536
 static struct cajeta_vk_buf g_vk_bufs[CAJETA_VK_MAX_BUFFERS];
 static int g_vk_buf_count;
-// Rotating hint so dead-slot scans stay O(1) once the table is dense.
-static int g_vk_buf_free_hint;
+// Dead slots as a stack, so taking one never scans the table.
+static int g_vk_buf_dead[CAJETA_VK_MAX_BUFFERS];
+static int g_vk_buf_ndead;
+static uint64_t g_vk_stat_probe;   // buffer-table entries examined for a free slot
+
+// How many buffer-table entries this process has examined looking for a free slot.
+int64_t __cajeta_xpu_vk_slot_probes(void) { return (int64_t) g_vk_stat_probe; }
 static int caj_vk_find_dead_slot(void) {
-    for (int k = 0; k < g_vk_buf_count; ++k) {
-        int i = g_vk_buf_free_hint + k;
-        if (i >= g_vk_buf_count) i -= g_vk_buf_count;
-        if (!g_vk_bufs[i].live) {
-            g_vk_buf_free_hint = i + 1;
-            return i;
-        }
+    while (g_vk_buf_ndead > 0) {
+        int i = g_vk_buf_dead[--g_vk_buf_ndead];
+        g_vk_stat_probe++;
+        if (i < g_vk_buf_count && !g_vk_bufs[i].live) return i;
     }
     return -1;
+}
+static void caj_vk_slot_died(int i) {
+    if (g_vk_buf_ndead < CAJETA_VK_MAX_BUFFERS) g_vk_buf_dead[g_vk_buf_ndead++] = i;
 }
 
 static int cajeta_xpu_vk_find_memory_type(uint32_t typeBits,
@@ -2354,7 +2359,7 @@ static void cajeta_xpu_vk_free_now(int64_t handle) {
     pthread_mutex_lock(&g_xpu_vk_submit_mu);
     struct cajeta_vk_buf* r = cajeta_xpu_vk_rec(handle);
     if (r) {
-        g_vk_buf_free_hint = (int) (handle - 1);
+        caj_vk_slot_died((int) (handle - 1));
         if (r->is_view) {
             // A view borrows the parent's buffer/memory: clear the slot only.
             r->live = 0; r->mapped = NULL; r->buffer = VK_NULL_HANDLE;
@@ -2374,7 +2379,7 @@ static void cajeta_xpu_vk_free_now(int64_t handle) {
 static void cajeta_xpu_vk_view_release_now(int64_t handle) {
     struct cajeta_vk_buf* r = cajeta_xpu_vk_rec(handle);
     if (r && r->is_view) {
-        g_vk_buf_free_hint = (int) (handle - 1);
+        caj_vk_slot_died((int) (handle - 1));
         r->live = 0; r->mapped = NULL; r->buffer = VK_NULL_HANDLE;
         r->memory = VK_NULL_HANDLE; r->is_view = 0; r->view_offset = 0;
     }
