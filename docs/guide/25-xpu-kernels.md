@@ -1331,6 +1331,11 @@ A kernel may take its piece as an argument, as `F p` above.
   fields nothing.
 - An instance method that reads fields, called on the type instead of on a
   piece argument, is refused and the build names the class and its fields.
+- A piece may hold another piece as a field, when the held class is final. The
+  held piece's fields go by value inside the holder's, and one with no fields
+  adds nothing. A method calls it through the field
+  (`this.inner.keep(v, i)`). This is how a wrapper piece carries the piece it
+  wraps. An ordinary class that holds a class is still not a kernel argument.
 
 ### 25.10.2 A lambda or a piece literal
 
@@ -1360,8 +1365,9 @@ SegmentPlan<float32, float32> peak #= Reduce.of<order: Stable>(piece {
   evaluated and reaches the kernel as an argument, so one kernel serves every
   value. Anything else read from the surroundings (an array, a buffer, a
   field, `this`) is `CAJETA_ERROR_PIECE_CAPTURE` and names what was read.
-- Captures need a pattern whose kernel takes its piece (25.10.1). Under one
-  that does not, the build refuses the kernel and names the captured values.
+- Captures need a pattern whose kernel takes its piece (25.10.1): `Map`,
+  `Map2`, `Select` and `Reduce` do. Under one that does not, the build refuses
+  the kernel and names the captured values.
 - The lambda or literal is written at the call. A function-typed variable or
   parameter is a closure the pattern cannot read, and
   `CAJETA_ERROR_PIECE_LITERAL` says so.

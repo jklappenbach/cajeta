@@ -24,6 +24,10 @@ namespace xpu {
     /// one, all primitive: the by-value struct path, shared with the marshaller.
     bool isPodStructType(const CajetaTypePtr& type);
 
+    /// Whether `type` is a piece another piece may hold by value: a final class outside the stdlib
+    /// that is a by-value struct of scalars (kernel-patterns plan 9a.2.2.4.7).
+    bool isHeldPodPieceType(const CajetaTypePtr& type);
+
     /// A concrete class outside the stdlib with no instance field of its own or inherited: as a kernel
     /// argument it names its `@Device` functions and adds nothing to the kernel (kernel-patterns spec 16.23).
     bool isFieldlessClassType(const CajetaTypePtr& type);

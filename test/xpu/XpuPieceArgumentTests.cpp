@@ -3,6 +3,8 @@
 // nothing, and a static function called on the argument is the call it always was.
 #include "gtest/gtest.h"
 
+#include <string>
+
 #include "../jit/JitTestHelper.h"
 #include "cajeta/xpu/XpuTarget.h"
 
@@ -26,6 +28,12 @@ public final class Affine {
     public Affine(float32 s, float32 t) { this.scale = s; this.shift = t; }
     @Device
     public float32 apply(float32 v) { return v * this.scale + this.shift; }
+}
+public final class Wrap<P> {
+    public P inner;
+    public Wrap(P p) { this.inner #= p; }
+    @Device
+    public float32 apply(float32 v) { return this.inner.apply(v) + 1.0f; }
 }
 public final class Items<F> {
     public Items() { return; }
@@ -61,6 +69,20 @@ public class M {
 }
 )CJ";
 
+const char* kNestedMain = R"CJ(
+public class N {
+    public static int64 run() {
+        Items<Wrap<Twice>> a #= heap Items<Wrap<Twice>>();
+        Items<Wrap<Affine>> b #= heap Items<Wrap<Affine>>();
+        Wrap<Twice> t #= heap Wrap<Twice>(#heap Twice());
+        Wrap<Affine> f #= heap Wrap<Affine>(#heap Affine(3.0f, 1.0f));
+        float32 x = a.at(t, 3);
+        float32 y = b.at(f, 3);
+        return (int64) x * 100L + (int64) y;
+    }
+}
+)CJ";
+
 } // namespace
 
 // Twice: 3 * 2 = 6. Affine(3, 1): 3 * 3 + 1 = 10. Affine(5, 2): 3 * 5 + 2 = 17, through the same kernel.
@@ -72,4 +94,17 @@ TEST(XpuPieceArgument, aKernelTakesItsPieceByValueOnCpu) {
     auto fn = jit->lookup<int64_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
     EXPECT_EQ(fn(), 6LL * 10000LL + 10LL * 100LL + 17LL);
+}
+
+// kernel-patterns plan 9a.2.2.4.7: a piece that holds a piece. Around Twice it adds nothing to the
+// kernel (3 * 2 + 1 = 7); around Affine(3, 1) the inner fields go by value (3 * 3 + 1 + 1 = 11).
+TEST(XpuPieceArgument, aPieceHoldsAPieceOnCpu) {
+    CajetaJit::Options o;
+    o.xpuBackends = {cajeta::xpu::Backend::Cpu};
+    std::string src = std::string(kPieceSource) + kNestedMain;
+    auto jit = CajetaJit::compile(src, "test.N", o);
+    ASSERT_TRUE(jit);
+    auto fn = jit->lookup<int64_t (*)()>("run");
+    ASSERT_NE(fn, nullptr);
+    EXPECT_EQ(fn(), 7LL * 100LL + 11LL);
 }

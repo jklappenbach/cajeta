@@ -2,6 +2,7 @@
 // Postfix call applied to the result of an expression.
 //
 
+#include <functional>
 #include "CallExpression.h"
 #include <cctype>
 #include <set>
@@ -549,26 +550,44 @@ namespace cajeta {
                 // By-value marshalling for a POD struct or a Sampler: copy the
                 // FIELDS only, in declaration order, into a vtable-stripped
                 // buffer — the shape the device kernel reads (deviceStructInfo).
-                std::vector<llvm::Type*> ftys;
-                std::vector<StructurePropertyPtr> fields;
-                for (auto& prop : klass->getPropertyList()) {
-                    if (!prop || prop->isStatic()) continue;
-                    fields.push_back(prop);
-                    ftys.push_back(prop->getType()->getLlvmType());
-                }
-                llvm::StructType* podTy = llvm::StructType::get(ctx, ftys);
+                // A piece the class holds has its fields laid flat inside it; one with no fields is left out.
+                std::function<void(const CajetaClassPtr&, std::vector<llvm::Type*>&)> podFields =
+                        [&](const CajetaClassPtr& k, std::vector<llvm::Type*>& tys) {
+                    for (auto& prop : k->getPropertyList()) {
+                        if (!prop || prop->isStatic()) continue;
+                        CajetaTypePtr ft = prop->getType();
+                        if (xpu::isFieldlessClassType(ft)) continue;
+                        if (xpu::isHeldPodPieceType(ft)) podFields(std::dynamic_pointer_cast<CajetaClass>(ft), tys);
+                        else tys.push_back(ft->getLlvmType());
+                    }
+                };
+                auto podTypeOf = [&](const CajetaClassPtr& k) {
+                    std::vector<llvm::Type*> tys;
+                    podFields(k, tys);
+                    return llvm::StructType::get(ctx, tys);
+                };
+                unsigned podAt = 0;
+                std::function<void(const CajetaClassPtr&, llvm::Value*, llvm::StructType*, llvm::Value*)> copyPod =
+                        [&](const CajetaClassPtr& k, llvm::Value* src, llvm::StructType* ty, llvm::Value* dst) {
+                    for (auto& prop : k->getPropertyList()) {
+                        if (!prop || prop->isStatic()) continue;
+                        CajetaTypePtr ft = prop->getType();
+                        if (xpu::isFieldlessClassType(ft)) continue;
+                        unsigned hostIdx = (unsigned) k->getFieldLlvmIndex(prop);
+                        llvm::Value* from = builder->CreateStructGEP(k->getLlvmType(), src, hostIdx, "pod.src");
+                        if (xpu::isHeldPodPieceType(ft)) {
+                            llvm::Value* held = builder->CreateLoad(ptrTy, from, "pod.held");
+                            copyPod(std::dynamic_pointer_cast<CajetaClass>(ft), held, ty, dst);
+                            continue;
+                        }
+                        llvm::Value* to = builder->CreateStructGEP(ty, dst, podAt, "pod.dst");
+                        builder->CreateStore(builder->CreateLoad(ty->getElementType(podAt), from, "pod.field"), to);
+                        ++podAt;
+                    }
+                };
+                llvm::StructType* podTy = podTypeOf(klass);
                 slot = module->createEntryAlloca(podTy, "arg.pod");
-                for (unsigned di = 0; di < fields.size(); ++di) {
-                    unsigned hostIdx =
-                        (unsigned) klass->getFieldLlvmIndex(fields[di]);
-                    llvm::Value* src = builder->CreateStructGEP(
-                        klass->getLlvmType(), v, hostIdx, "pod.src");
-                    llvm::Value* fv =
-                        builder->CreateLoad(ftys[di], src, "pod.field");
-                    llvm::Value* dst =
-                        builder->CreateStructGEP(podTy, slot, di, "pod.dst");
-                    builder->CreateStore(fv, dst);
-                }
+                copyPod(klass, v, podTy, slot);
             } else {
                 slot = module->createEntryAlloca(v->getType(), "arg.scalar");
                 builder->CreateStore(v, slot);

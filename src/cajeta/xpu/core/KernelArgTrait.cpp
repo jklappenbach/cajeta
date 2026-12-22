@@ -1,5 +1,6 @@
 // KernelArg admissibility — see header for the trait.
 
+#include <set>
 #include "KernelArgTrait.h"
 #include "XpuAttributes.h"
 
@@ -107,28 +108,67 @@ bool implementsKernelArg(const std::shared_ptr<CajetaClass>& klass) {
     return false;
 }
 
-/// A non-interface, non-Buffer class with no inherited fields and at least one,
-/// every instance field a primitive or a nested @ValueType POD. Marshalling
+bool fieldlessClass(const CajetaTypePtr& type, std::set<const CajetaClass*>& seen);
+
+/// Whether a class may be held by value in another piece: final, and not the stdlib's.
+bool isHeldPieceClass(const std::shared_ptr<CajetaClass>& klass) {
+    if (!klass || klass->isInterface()) return false;
+    if (klass->getModifiers().find(FINAL) == klass->getModifiers().end()) return false;
+    return klass->toCanonical().rfind("cajeta.", 0) != 0;
+}
+
+/// A non-interface, non-Buffer class with no inherited fields whose instance fields are primitives,
+/// nested @ValueType PODs or pieces held by value, with at least one scalar among them. Marshalling
 /// strips an ordinary class's vtable word, so it does not affect admissibility.
-bool isPodStruct(const std::shared_ptr<CajetaClass>& klass) {
+bool podStruct(const std::shared_ptr<CajetaClass>& klass, std::set<const CajetaClass*>& seen) {
     if (!klass) return false;
     if (klass->isInterface()) return false;
     if (isBufferInstantiation(klass->toCanonical())) return false;
     if (klass->countInheritedFields() != 0) return false;  // no inheritance v1
-    bool sawField = false;
+    if (!seen.insert(klass.get()).second) return false;
+    bool carries = false;
     for (auto& prop : klass->getPropertyList()) {
         if (!prop || prop->isStatic()) continue;
-        sawField = true;
         auto ft = prop->getType();
         if (!ft) return false;
-        if (ft->getTypeFlags() & PRIMITIVE_FLAG) continue;
+        if (ft->getTypeFlags() & PRIMITIVE_FLAG) { carries = true; continue; }
+        auto held = std::dynamic_pointer_cast<CajetaClass>(ft);
+        std::set<const CajetaClass*> inner = seen;
         // A value-type field is still flat by-value POD all the way down.
         if (ft->getTypeFlags() & VALUE_TYPE_FLAG) {
-            if (isPodStruct(std::dynamic_pointer_cast<CajetaClass>(ft))) continue;
+            if (podStruct(held, inner)) { carries = true; continue; }
+            return false;
         }
+        // A piece this one holds goes by value inside it; it must be final, so no subclass is cut short.
+        if (!isHeldPieceClass(held)) return false;
+        if (fieldlessClass(ft, inner)) continue;
+        inner = seen;
+        if (podStruct(held, inner)) { carries = true; continue; }
         return false;
     }
-    return sawField;
+    return carries;
+}
+
+bool isPodStruct(const std::shared_ptr<CajetaClass>& klass) {
+    std::set<const CajetaClass*> seen;
+    return podStruct(klass, seen);
+}
+
+/// {@link isFieldlessClassType} with the classes already entered, so a class that reaches itself is not one.
+bool fieldlessClass(const CajetaTypePtr& type, std::set<const CajetaClass*>& seen) {
+    auto klass = std::dynamic_pointer_cast<CajetaClass>(type);
+    if (!klass || klass->isInterface() || klass->isTemplate() || klass->isPlaceholder()) return false;
+    if (type->getTypeFlags() & (PRIMITIVE_FLAG | ENUM_FLAG | VALUE_TYPE_FLAG)) return false;
+    // The stdlib's own parameter kinds (fragments, shared panels, resources) are never pieces.
+    if (klass->toCanonical().rfind("cajeta.", 0) == 0) return false;
+    if (klass->countInheritedFields() != 0) return false;
+    if (!seen.insert(klass.get()).second) return false;
+    for (auto& prop : klass->getPropertyList()) {
+        if (!prop || prop->isStatic()) continue;
+        if (!isHeldPieceClass(std::dynamic_pointer_cast<CajetaClass>(prop->getType()))) return false;
+        if (!fieldlessClass(prop->getType(), seen)) return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -169,15 +209,14 @@ bool isKernelArgAdmissible(const CajetaTypePtr& type) {
 }
 
 bool isFieldlessClassType(const CajetaTypePtr& type) {
+    std::set<const CajetaClass*> seen;
+    return fieldlessClass(type, seen);
+}
+
+bool isHeldPodPieceType(const CajetaTypePtr& type) {
+    if (!type || (type->getTypeFlags() & (PRIMITIVE_FLAG | VALUE_TYPE_FLAG))) return false;
     auto klass = std::dynamic_pointer_cast<CajetaClass>(type);
-    if (!klass || klass->isInterface() || klass->isTemplate() || klass->isPlaceholder()) return false;
-    if (type->getTypeFlags() & (PRIMITIVE_FLAG | ENUM_FLAG | VALUE_TYPE_FLAG)) return false;
-    // The stdlib's own parameter kinds (fragments, shared panels, resources) are never pieces.
-    if (klass->toCanonical().rfind("cajeta.", 0) == 0) return false;
-    if (klass->countInheritedFields() != 0) return false;
-    for (auto& prop : klass->getPropertyList())
-        if (prop && !prop->isStatic()) return false;
-    return true;
+    return isHeldPieceClass(klass) && isPodStruct(klass);
 }
 
 bool isPodStructType(const CajetaTypePtr& type) {

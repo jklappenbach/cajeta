@@ -738,4 +738,9 @@ public final class Reduce<piece extends ReducePiece<element>, layout = Rows, ord
 - **16.25** Patterns take their piece kernel by kernel: `Map`, `Map2`, `Select` and `Reduce`
   first. A capturing literal under a pattern whose kernel does not take its piece is refused
   naming the pattern and the captured names.
+- **16.26** (added 2026-12-22 while building 16.25; not yet reviewed) A piece may hold another
+  piece as a field when the held class is final: its fields go by value inside the holder's,
+  and one with no fields adds nothing. `Select` and `Reduce` reach their piece through wrapper
+  pieces (`Kept`, `Join`), which carry it this way. An ordinary class that holds a class is
+  still refused as a kernel argument.
 

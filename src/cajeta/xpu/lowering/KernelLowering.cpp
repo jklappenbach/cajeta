@@ -210,11 +210,14 @@ struct DeviceStructInfo {
     llvm::StructType* type = nullptr;
     // `sub` is non-empty only for a nested @ValueType field: its own field map,
     // so `param.vfield.subfield` resolves to a multi-index extractvalue.
+    // `span` is nonzero only for a piece this class holds: the held piece's own fields sit flat
+    // in this struct from `index`, `span` of them, and `type` is the held piece's struct.
     struct Field {
         unsigned index;
         llvm::Type* type;
         bool isSigned;
         std::map<std::string, Field> sub;
+        unsigned span = 0;
     };
     std::map<std::string, Field> fields;
 };
@@ -250,6 +253,20 @@ DeviceStructInfo deviceStructInfo(const CajetaTypePtr& t, llvm::LLVMContext& ctx
             ftys.push_back(mty);
             ++idx;
             continue;
+        }
+        if (isFieldlessClassType(pt)) continue;                // a held piece with no fields adds nothing
+        if (isHeldPodPieceType(pt)) {
+            DeviceStructInfo held = deviceStructInfo(pt, ctx);
+            if (held.type) {
+                unsigned span = held.type->getNumElements();
+                DeviceStructInfo::Field f{idx, held.type, false, {}};
+                f.sub = held.fields;
+                f.span = span;
+                info.fields[prop->getName()] = std::move(f);
+                for (unsigned k = 0; k < span; ++k) ftys.push_back(held.type->getElementType(k));
+                idx += span;
+                continue;
+            }
         }
         if (pt && (pt->getTypeFlags() & VALUE_TYPE_FLAG)) {
             DeviceStructInfo nested = deviceStructInfo(pt, ctx);
@@ -3419,6 +3436,41 @@ private:
         return "";
     }
 
+    // `p.inner` (or `this.inner`, or deeper) where each step is a piece: names the held piece by its
+    // dotted path and binds its value here; "" when `e` is not that.
+    std::string heldPieceName(const ExpressionPtr& e) {
+        auto dot = std::dynamic_pointer_cast<DotExpression>(e);
+        if (!dot || dot->getChildren().empty()) return "";
+        auto baseExpr = std::dynamic_pointer_cast<Expression>(dot->getChildren()[0]);
+        std::string base = structBaseName(baseExpr);
+        if (base.empty() || !pieceParams.count(base)) base = heldPieceName(baseExpr);
+        auto owner = pieceParams.find(base);
+        if (base.empty() || owner == pieceParams.end() || !owner->second) return "";
+        auto& props = owner->second->getProperties();
+        auto pit = props.find(dot->getIdentifier());
+        if (pit == props.end() || !pit->second) return "";
+        CajetaTypePtr heldType = pit->second->getType();
+        auto held = std::dynamic_pointer_cast<CajetaClass>(heldType);
+        if (!held || !(isFieldlessClassType(heldType) || isHeldPodPieceType(heldType))) return "";
+        std::string name = base + "." + dot->getIdentifier();
+        pieceParams[name] = held;
+        DeviceStructInfo si = deviceStructInfo(heldType, ctx);
+        if (si.type) {
+            auto vit = structValues.find(base);
+            auto sit = structFields.find(base);
+            if (vit == structValues.end() || sit == structFields.end()) return "";
+            auto fit = sit->second.fields.find(dot->getIdentifier());
+            if (fit == sit->second.fields.end() || fit->second.span == 0) return "";
+            llvm::Value* agg = llvm::UndefValue::get(si.type);
+            for (unsigned k = 0; k < fit->second.span; ++k)
+                agg = builder.CreateInsertValue(
+                    agg, builder.CreateExtractValue(vit->second, {fit->second.index + k}), {k});
+            structValues[name] = agg;
+            structFields[name] = std::move(si);
+        }
+        return name;
+    }
+
     // A bare field name inside an instance `@Device` method: the field of `this`, or null.
     llvm::Value* ownField(const std::string& nm) {
         auto vit = structValues.find("this");
@@ -3466,6 +3518,10 @@ private:
                 unsupported("unknown field '" + dot->getIdentifier() +
                             "' on value-type field '" + baseDot->getIdentifier() +
                             "' of struct param '" + rootId->getTextValue() + "'");
+            if (vfit->second.span)
+                return builder.CreateExtractValue(vit->second, {vfit->second.index + subit->second.index},
+                                                  rootId->getTextValue() + "." + baseDot->getIdentifier() + "."
+                                                      + dot->getIdentifier());
             return builder.CreateExtractValue(
                 vit->second, {vfit->second.index, subit->second.index},
                 rootId->getTextValue() + "." + baseDot->getIdentifier() +
@@ -3566,6 +3622,9 @@ private:
             if (auto id = std::dynamic_pointer_cast<IdentifierExpression>(
                     mc->getChildren()[0])) {
                 recv = id->getTextValue();
+            } else if (std::string held = heldPieceName(std::dynamic_pointer_cast<Expression>(
+                           mc->getChildren()[0])); !held.empty()) {
+                recv = held;
             } else {
                 // `acc[i][j].mma(...)`: the element's own fragment slot.
                 recv = fragmentSlotName(std::dynamic_pointer_cast<Expression>(
