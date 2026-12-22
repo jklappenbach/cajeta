@@ -582,6 +582,25 @@ namespace cajeta {
         const std::vector<std::string>& getParamNames() const { return paramNames; }
         const std::vector<CajetaTypePtr>& getParamTypes() const { return paramTypes; }
         AbstractSyntaxNodePtr getBody() const { return body; }
+        // The body as written, when it is an expression: a lambda piece is rebuilt from it.
+        const std::string& getBodySource() const { return bodySource; }
+        void setBodySource(std::string text) { bodySource = std::move(text); }
+        // Where this lambda falls among its method's lambdas and piece literals, from 1.
+        int pieceOrdinal = 0;
+        // The names `node` reads that `bound` does not bind, in first-use order.
+        static void freeIdentifiers(const AbstractSyntaxNodePtr& node, const std::set<std::string>& bound,
+                                    std::vector<std::string>& out);
+        // Sets the count of lambdas and piece literals read so far in the current method; returns the old one.
+        static int swapPieceOrdinals(int count);
+        // The next lambda's or piece literal's place in its method.
+        static int nextPieceOrdinal();
+        // Counts a method's lambdas and piece literals from 1 while it is read, then restores the
+        // enclosing count (a template instantiated mid-method reads other methods).
+        struct OrdinalScope {
+            int saved;
+            OrdinalScope() : saved(swapPieceOrdinals(0)) { }
+            ~OrdinalScope() { swapPieceOrdinals(saved); }
+        };
 
         // 7.2.4 — the body lives in a private slot, not `children`.
         void forEachSubNode(
@@ -598,6 +617,42 @@ namespace cajeta {
         llvm::Value* generateCode(CajetaModulePtr module) override;
     private:
         CajetaTypePtr expectedType;
+        std::string bodySource;
+    };
+
+    // One function of a piece literal, `name(params) => expr;`. A parameter's type is "" when not written.
+    struct PieceFunction {
+        std::string name;
+        std::vector<std::string> paramNames;
+        std::vector<std::string> paramTypes;
+        std::string source;
+        ExpressionPtr expression;
+        int line = 0;
+    };
+
+    // `piece { name(params) => expr; ... }` (kernel-patterns spec 16.8): a piece class written in place.
+    // The pattern call it is an argument of builds the class; anywhere else it is refused.
+    class PieceLiteralExpression : public Expression {
+    private:
+        std::vector<PieceFunction> functions;
+    public:
+        PieceLiteralExpression(antlr4::Token* token, std::vector<PieceFunction> functions)
+            : Expression(token), functions(std::move(functions)) { }
+
+        const std::vector<PieceFunction>& getFunctions() const { return functions; }
+        // Where this literal falls among its method's lambdas and piece literals, from 1.
+        int pieceOrdinal = 0;
+
+        void forEachSubNode(
+                const std::function<void(const AbstractSyntaxNodePtr&)>& fn) override {
+            for (auto& f : functions) if (f.expression) fn(f.expression);
+            AbstractSyntaxNode::forEachSubNode(fn);
+        }
+
+        // The literal read from its parse context; refuses a leading word other than `piece`.
+        static ExpressionPtr fromContext(CajetaParser::PieceLiteralContext* ctx);
+
+        llvm::Value* generateCode(CajetaModulePtr module) override;
     };
 
     // Placeholder for grammar forms not yet implemented: generateCode throws a

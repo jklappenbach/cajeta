@@ -818,6 +818,9 @@ namespace cajeta {
         // or repeated name, a name a positional argument filled, a positional argument after a
         // named one, and a skipped parameter with no default (CAJETA_ERROR_NAMED_TEMPLATE_ARGUMENT).
         vector<CajetaTypePtr> placeNamedArgs(const vector<CajetaTypePtr>& args, const vector<string>& names) const;
+        // Whether `c` is a `@Shape` interface: a bound that names a piece's functions and is met by
+        // a class's static functions, not by `implements` (kernel-patterns spec 16.18, 16.19).
+        static bool isShapeInterface(const shared_ptr<CajetaClass>& c);
         // {@link placeNamedArgs} over any template's parameters; `fillTrailing` also fills the
         // omitted trailing ones from their defaults (a method template's arguments are all bound).
         static vector<CajetaTypePtr> placeNamedArgsFor(const string& templateName, const vector<TypeParameter>& params,

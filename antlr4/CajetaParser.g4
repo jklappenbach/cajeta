@@ -949,9 +949,26 @@ primary
     | SUPER
     | literal
     | arrayLiteral
+    | pieceLiteral
     | aggregateInitializer
     | identifier
     | typeTypeOrVoid '.' CLASS
+    ;
+
+// kernel-patterns spec 16.8: a piece class written in place,
+// `piece { identity() => 0.0f; combine(a, b) => a + b; }`. The leading identifier must be
+// `piece` (checked when the tree is read); `=>` after the parameter list tells it from an
+// aggregate initializer.
+pieceLiteral
+    : identifier '{' pieceFunction+ '}'
+    ;
+
+pieceFunction
+    : identifier '(' (pieceParameter (',' pieceParameter)*)? ')' FATARROW expression ';'
+    ;
+
+pieceParameter
+    : typeType? identifier
     ;
 
 // S6.2 — struct aggregate initializer (Structs.md). Syntax mirrors Rust:

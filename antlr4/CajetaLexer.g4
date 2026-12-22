@@ -226,6 +226,7 @@ URSHIFT_ASSIGN:     '>>>=';
 // Cajeta 8 tokens
 
 ARROW:              '->';
+FATARROW:           '=>';
 COLONCOLON:         '::';
 
 // Additional symbols not defined in the lexical specification

@@ -111,6 +111,13 @@ void cajetaSharpStoreArms(const ExpressionPtr& rhs) {
     }
 }
 
+    // The source text a parse context spans, as written (spaces kept); "" when its tokens are gone.
+    static std::string sourceTextOf(antlr4::ParserRuleContext* ctx) {
+        if (!ctx || !ctx->getStart() || !ctx->getStop() || !ctx->getStart()->getInputStream()) return "";
+        return ctx->getStart()->getInputStream()->getText(
+            antlr4::misc::Interval(ctx->getStart()->getStartIndex(), ctx->getStop()->getStopIndex()));
+    }
+
     // `(Name)(operand)` — returns the destination type when this postfix-call node is
     // really a CAST (parenthesized single identifier, one plain argument, and the name
     // resolves to a type), else null to leave it a call. Shape first, resolution last.
@@ -336,8 +343,11 @@ void cajetaSharpStoreArms(const ExpressionPtr& rhs) {
                 body = Statement::buildBlockFromContext(lb->block());
             }
             if (acceptable && body) {
-                result = make_shared<LambdaExpression>(token,
+                auto lambda = make_shared<LambdaExpression>(token,
                     std::move(names), std::move(types), std::move(body));
+                if (lb->expression()) lambda->setBodySource(sourceTextOf(lb->expression()));
+                lambda->pieceOrdinal = LambdaExpression::nextPieceOrdinal();
+                result = lambda;
             } else {
                 result = make_shared<UnsupportedExpression>(
                     "lambda expression (this form needs var-list params, "
@@ -2241,6 +2251,34 @@ void cajetaSharpStoreArms(const ExpressionPtr& rhs) {
     }
 
 
+    ExpressionPtr PieceLiteralExpression::fromContext(CajetaParser::PieceLiteralContext* ctx) {
+        if (ctx->identifier()->getText() != "piece") {
+            throw Exception("'" + ctx->identifier()->getText() + " { name(...) => ...; }' is not a piece literal: "
+                            "the word before the brace must be `piece`", "CAJETA_ERROR_PIECE_LITERAL");
+        }
+        std::vector<PieceFunction> functions;
+        for (auto* fc : ctx->pieceFunction()) {
+            PieceFunction f;
+            f.name = fc->identifier()->getText();
+            for (auto* pc : fc->pieceParameter()) {
+                f.paramNames.push_back(pc->identifier()->getText());
+                f.paramTypes.push_back(pc->typeType() ? sourceTextOf(pc->typeType()) : std::string());
+            }
+            f.source = sourceTextOf(fc->expression());
+            f.expression = Expression::fromContext(fc->expression());
+            f.line = fc->getStart() ? (int) fc->getStart()->getLine() : 0;
+            functions.push_back(std::move(f));
+        }
+        auto literal = make_shared<PieceLiteralExpression>(ctx->getStart(), std::move(functions));
+        literal->pieceOrdinal = LambdaExpression::nextPieceOrdinal();
+        return literal;
+    }
+
+    llvm::Value* PieceLiteralExpression::generateCode(CajetaModulePtr module) {
+        throw Exception("a piece literal is written as the argument of a pattern's `of(...)`; it has no value elsewhere",
+                        "CAJETA_ERROR_PIECE_LITERAL");
+    }
+
     // Builds the node for a `primary` context: aggregate initializer, bracket literal,
     // `T.class`, `this`/`super` (with an optional `<Base>` ancestor), a literal, an
     // identifier, or a parenthesized expression.
@@ -2250,6 +2288,8 @@ void cajetaSharpStoreArms(const ExpressionPtr& rhs) {
             result = Expression::fromContext(ctx->expression());
         } else if (ctx->literal()) {
             result = LiteralExpression::fromContext(ctx->literal());
+        } else if (ctx->pieceLiteral()) {
+            result = PieceLiteralExpression::fromContext(ctx->pieceLiteral());
         } else if (ctx->aggregateInitializer()) {
             // Matched before the identifier alternative so the longer form wins; a bare `Foo`
             // still takes the identifier branch, since this one requires the `{ ... }`.
@@ -3793,6 +3833,22 @@ void cajetaSharpStoreArms(const ExpressionPtr& rhs) {
             cmap[canon] = static_pointer_cast<CajetaType>(fnType);
             resolvedType = fnType;
         }
+    }
+
+    static thread_local int pieceOrdinalCount = 0;
+
+    int LambdaExpression::swapPieceOrdinals(int count) {
+        int old = pieceOrdinalCount;
+        pieceOrdinalCount = count;
+        return old;
+    }
+
+    int LambdaExpression::nextPieceOrdinal() { return ++pieceOrdinalCount; }
+
+    void LambdaExpression::freeIdentifiers(const AbstractSyntaxNodePtr& node, const std::set<std::string>& bound,
+                                           std::vector<std::string>& out) {
+        std::set<std::string> seen(out.begin(), out.end());
+        collectFreeIdentifiers(node, bound, seen, out);
     }
 
     // Emits the lambda as its own internal function plus a closure record

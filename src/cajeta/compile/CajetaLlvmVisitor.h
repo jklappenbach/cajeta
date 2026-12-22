@@ -2085,6 +2085,7 @@ namespace cajeta {
         // body parse is deferred to the per-call monomorphization re-parse.
         virtual std::any visitMethodDeclaration(CajetaParser::MethodDeclarationContext* ctx) override {
             string name = ctx->identifier()->getText();
+            LambdaExpression::OrdinalScope pieceOrdinals;
 
             vector<TypeParameter> methodTypeParameters;
             bool isMethodTemplate = false;
@@ -2264,6 +2265,7 @@ namespace cajeta {
 
         virtual std::any visitConstructorDeclaration(CajetaParser::ConstructorDeclarationContext* ctx) override {
             string name = ctx->identifier()->getText();
+            LambdaExpression::OrdinalScope pieceOrdinals;
             vector<FormalParameterPtr> formalParameters;
             if (ctx->formalParameters()->formalParameterList()) {
                 for (auto& formalParameterContext: ctx->formalParameters()->formalParameterList()->formalParameter()) {
@@ -2766,6 +2768,18 @@ namespace cajeta {
         }
 
         virtual std::any visitPattern(CajetaParser::PatternContext* ctx) override {
+            return visitChildren(ctx);
+        }
+
+        virtual std::any visitPieceLiteral(CajetaParser::PieceLiteralContext* ctx) override {
+            return visitChildren(ctx);
+        }
+
+        virtual std::any visitPieceFunction(CajetaParser::PieceFunctionContext* ctx) override {
+            return visitChildren(ctx);
+        }
+
+        virtual std::any visitPieceParameter(CajetaParser::PieceParameterContext* ctx) override {
             return visitChildren(ctx);
         }
 

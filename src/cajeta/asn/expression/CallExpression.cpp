@@ -409,6 +409,7 @@ namespace cajeta {
         llvm::ArrayType* argvTy = llvm::ArrayType::get(ptrTy, n ? n : 1);
         llvm::Value* argv = module->createEntryAlloca(argvTy, "launch.argv");
 
+        size_t slotIndex = 0;
         for (size_t i = 0; i < n; ++i) {
             ExpressionPtr argExpr = args[i].expression;
             llvm::Value* v = preGen[i];
@@ -420,6 +421,7 @@ namespace cajeta {
             }
 
             if (!argExpr->getResolvedType()) argExpr->resolveTypes(module);
+            if (xpu::isFieldlessClassType(argExpr->getResolvedType())) continue;
             auto klass = std::dynamic_pointer_cast<CajetaClass>(
                 argExpr->getResolvedType());
             bool isBuffer = klass &&
@@ -575,7 +577,7 @@ namespace cajeta {
             llvm::Value* gep = builder->CreateInBoundsGEP(
                 argvTy, argv,
                 {llvm::ConstantInt::get(i64Ty, 0),
-                 llvm::ConstantInt::get(i64Ty, i)}, "argv.slot");
+                 llvm::ConstantInt::get(i64Ty, slotIndex++)}, "argv.slot");
             builder->CreateStore(slot, gep);
         }
 

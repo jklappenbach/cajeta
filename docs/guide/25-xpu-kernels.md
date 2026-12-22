@@ -1295,3 +1295,80 @@ libraries' `setPays` pins).
   route's dispatcher knew two kernels while its admission knew six. A test
   through the route caught it, where the kernel tests had not.
 
+
+## 25.10 Pieces: a kernel's functions as a template argument
+
+A kernel written once over its functions is a class template whose argument, a
+*piece*, gives those functions as static `@Device` methods. The kernel is built
+for each piece, with the piece's code inlined.
+
+<!-- snippet: skip -->
+```cajeta
+public final class Scale {
+    public Scale() { return; }
+    @Device
+    public static float32 apply(float32 v, float32 c) { return v * c; }
+}
+
+public final class MapItems<F> {
+    @Kernel
+    public static void run(KernelBuffer<float32> out, KernelBuffer<float32> x, uint32 n, float32 c, F p) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) { out[i] = p.apply(x[i], c); }
+    }
+}
+```
+
+### 25.10.1 A piece as a kernel argument
+
+A kernel may take its piece as an argument, as `F p` above.
+
+- A final class whose fields are all scalars is passed by value. A `@Device`
+  method of such a class may be an instance method and read the fields.
+- A class with no fields adds nothing to the kernel. A static method called on
+  the argument (`p.apply(...)` on a `Scale`) is the same call as
+  `Scale.apply(...)`, so a kernel that takes its piece costs the pieces without
+  fields nothing.
+- An instance method that reads fields, called on the type instead of on a
+  piece argument, is refused and the build names the class and its fields.
+
+### 25.10.2 A lambda or a piece literal
+
+A pattern that names its piece's functions with a `@Shape` interface (14,
+"Shape bounds") takes a lambda or a piece literal where it is created:
+
+<!-- snippet: skip -->
+```cajeta
+float32 gain = 2.0f;
+UnaryPlan<float32> scaled #= Map.of((v) -> v * gain);
+SegmentPlan<float32, float32> peak #= Reduce.of<order: Stable>(piece {
+    identity() => -3.4e38f;
+    combine(a, b) => a > b ? a : b;
+    commutative() => 1;
+});
+```
+
+- A piece literal is a piece class written in place. Each function takes its
+  parameter and result types from the shape's function of the same name, so a
+  parameter is written without a type. A function the shape gives a body is
+  the default for a literal that leaves it out. A function the shape does not
+  name is `CAJETA_ERROR_PIECE_SHAPE`.
+- A lambda is the shape's one function with no body, and its parameters are
+  that function's leading parameters. When the shape leaves several functions
+  to the piece, write a literal.
+- A scalar local read inside is captured: it is copied when the lambda is
+  evaluated and reaches the kernel as an argument, so one kernel serves every
+  value. Anything else read from the surroundings (an array, a buffer, a
+  field, `this`) is `CAJETA_ERROR_PIECE_CAPTURE` and names what was read.
+- Captures need a pattern whose kernel takes its piece (25.10.1). Under one
+  that does not, the build refuses the kernel and names the captured values.
+- The lambda or literal is written at the call. A function-typed variable or
+  parameter is a closure the pattern cannot read, and
+  `CAJETA_ERROR_PIECE_LITERAL` says so.
+- The class made is named for its place: the enclosing class, the method and
+  the literal's ordinal among that method's lambdas and literals
+  (`Stats_variance_piece1`). `name:` gives it a name instead
+  (`Map.of(name: "Square", (v) -> v * v)`). Two literals given one name are
+  refused. The kernel's registered name carries that class name, so it does
+  not change when unrelated code moves.
+- `piece` stays an ordinary name everywhere else.

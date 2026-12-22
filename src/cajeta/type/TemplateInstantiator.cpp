@@ -144,11 +144,20 @@ namespace cajeta {
             + param + "'";
     }
 
+    bool CajetaClass::isShapeInterface(const shared_ptr<CajetaClass>& c) {
+        if (!c || !c->isInterface()) return false;
+        if (c->findAnnotation("Shape")) return true;
+        const string& src = c->getTemplateSource();
+        size_t at = src.find("@Shape");
+        return at != string::npos && at < src.find("interface");
+    }
+
     void CajetaClass::checkDeferredBounds() {
         auto checks = std::move(deferredBoundChecks());
         deferredBoundChecks().clear();
         for (auto& d : checks) {
             auto boundClass = boundClassOf(d.bound);
+            if (isShapeInterface(boundClass)) continue;
             if (!boundClass) {
                 throw Exception("template " + d.templateClass->getQName()->toCanonical()
                                     + ": bound '" + d.bound->getTypeName() + "' on parameter '"
@@ -537,6 +546,7 @@ namespace cajeta {
                     continue;
                 }
                 auto boundClass = boundClassOf(bound);
+                if (isShapeInterface(boundClass)) continue;
                 if (boundClass && satisfiesBound(argClass, boundClass)) continue;
                 std::set<const CajetaClass*> seen;
                 if (!boundClass || (argClass && !supertypesSettled(argClass, seen))) {

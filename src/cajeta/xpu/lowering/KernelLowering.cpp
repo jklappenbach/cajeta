@@ -269,6 +269,13 @@ DeviceStructInfo deviceStructInfo(const CajetaTypePtr& t, llvm::LLVMContext& ctx
     return info;
 }
 
+// The fields an instance `@Device` method reads through `this`: its class as a by-value struct.
+// Empty for a static method and for a class with no fields.
+static DeviceStructInfo instanceDeviceSelf(const MethodPtr& m, llvm::LLVMContext& ctx) {
+    if (!m || m->isStatic() || !isDevice(*m) || !m->getParent()) return DeviceStructInfo{};
+    return deviceStructInfo(m->getParent(), ctx);
+}
+
 // Coordinate components a texture kind's sample/fetch takes, keyed by the
 // KernelParam::textureDim code (1=1D, 2=2D, 3=3D, 4=2D-array, 5=cube): the
 // linear kinds have arity = dim, 2D-array and cube are both 3.
@@ -424,9 +431,16 @@ public:
                 signedness[p.name] = p.isSigned;
             }
         }
+        if (!method->isStatic() && isDevice(*method) && method->getParent()) {
+            pieceParams["this"] = method->getParent();
+            if (DeviceStructInfo self = instanceDeviceSelf(method, ctx); self.type)
+                structFields["this"] = std::move(self);
+        }
         for (auto& p : method->getParameterList()) {
             if (!p || p->getName() == "this") continue;
             DeviceStructInfo si = deviceStructInfo(p->getType(), ctx);
+            if (si.type || isFieldlessClassType(p->getType()))
+                pieceParams[p->getName()] = std::dynamic_pointer_cast<CajetaClass>(p->getType());
             if (si.type) structFields[p->getName()] = std::move(si);
             if (auto mt = std::dynamic_pointer_cast<CajetaMatrix>(p->getType()))
                 matrixShapes[p->getName()] = {mt->getRows(), mt->getCols()};
@@ -599,6 +613,8 @@ private:
     // field map. Field reads are extractvalue, never an alloca (SPIR-V logical).
     std::map<std::string, llvm::Value*> structValues;       // name -> struct value
     std::map<std::string, DeviceStructInfo> structFields;   // name -> field map
+    // A parameter (or `this`) that is a piece: a class of scalar fields or of none, by name.
+    std::map<std::string, std::shared_ptr<CajetaClass>> pieceParams;
     // @ValueType-typed names -> their CajetaType. Kernel bodies are not
     // host-type-resolved, so this is how `a OP b` recovers an operand's class.
     std::map<std::string, CajetaTypePtr> valueTypeNames;
@@ -2297,6 +2313,7 @@ private:
                 return builder.CreateLoad(slotTypes[nm], it->second, nm);  // load slot
             auto sv = structValues.find(nm);
             if (sv != structValues.end()) return sv->second;
+            if (llvm::Value* own = ownField(nm)) return own;
             if (llvm::Constant* c = templateConstant(nm)) return c;
             if (bindStaticTable(nm)) return bufferBase(nm);
             if (StructurePropertyPtr prop = staticConstant(nm))
@@ -3386,14 +3403,30 @@ private:
     const DeviceStructInfo::Field* structFieldOf(const ExpressionPtr& e) {
         auto dot = std::dynamic_pointer_cast<DotExpression>(e);
         if (!dot || dot->getChildren().empty()) return nullptr;
-        auto baseId = std::dynamic_pointer_cast<IdentifierExpression>(
-            std::dynamic_pointer_cast<Expression>(dot->getChildren()[0]));
-        if (!baseId) return nullptr;
-        auto sit = structFields.find(baseId->getTextValue());
+        std::string base = structBaseName(std::dynamic_pointer_cast<Expression>(dot->getChildren()[0]));
+        if (base.empty()) return nullptr;
+        auto sit = structFields.find(base);
         if (sit == structFields.end()) return nullptr;
         auto fit = sit->second.fields.find(dot->getIdentifier());
         if (fit == sit->second.fields.end()) return nullptr;
         return &fit->second;
+    }
+
+    // The struct a field access starts from: a parameter's or local's name, or "this"; "" otherwise.
+    static std::string structBaseName(const ExpressionPtr& base) {
+        if (auto id = std::dynamic_pointer_cast<IdentifierExpression>(base)) return id->getTextValue();
+        if (base && base->kind() == ExprKind::This) return "this";
+        return "";
+    }
+
+    // A bare field name inside an instance `@Device` method: the field of `this`, or null.
+    llvm::Value* ownField(const std::string& nm) {
+        auto vit = structValues.find("this");
+        auto sit = structFields.find("this");
+        if (vit == structValues.end() || sit == structFields.end()) return nullptr;
+        auto fit = sit->second.fields.find(nm);
+        if (fit == sit->second.fields.end()) return nullptr;
+        return builder.CreateExtractValue(vit->second, {fit->second.index}, "this." + nm);
     }
 
     // Read `name.field` on a POD-struct kernel param as an extractvalue from the
@@ -3403,19 +3436,18 @@ private:
         auto dot = std::dynamic_pointer_cast<DotExpression>(e);
         if (!dot || dot->getChildren().empty()) return nullptr;
         auto baseExpr = std::dynamic_pointer_cast<Expression>(dot->getChildren()[0]);
-        if (auto baseId =
-                std::dynamic_pointer_cast<IdentifierExpression>(baseExpr)) {
-            auto vit = structValues.find(baseId->getTextValue());
-            auto sit = structFields.find(baseId->getTextValue());
+        if (std::string base = structBaseName(baseExpr); !base.empty()) {
+            auto vit = structValues.find(base);
+            auto sit = structFields.find(base);
             if (vit == structValues.end() || sit == structFields.end())
                 return nullptr;
             auto fit = sit->second.fields.find(dot->getIdentifier());
             if (fit == sit->second.fields.end())
                 unsupported("unknown field '" + dot->getIdentifier() +
-                            "' on struct param '" + baseId->getTextValue() + "'");
+                            "' on struct param '" + base + "'");
             return builder.CreateExtractValue(
                 vit->second, {fit->second.index},
-                baseId->getTextValue() + "." + dot->getIdentifier());
+                base + "." + dot->getIdentifier());
         }
         if (auto baseDot = std::dynamic_pointer_cast<DotExpression>(baseExpr)) {
             if (baseDot->getChildren().empty()) return nullptr;
@@ -4442,7 +4474,8 @@ private:
             }
         }
 
-        if (auto found = resolveDeviceMethod(recv, name, mc)) {
+        MethodPtr onPiece = pieceMethod(recv, name, mc);
+        if (auto found = onPiece ? onPiece : resolveDeviceMethod(recv, name, mc)) {
             // Overloads of one name and arity with scalar formals: the arguments, lowered first,
             // pick the one whose formals are their device types; none or several keeps the first.
             std::vector<llvm::Value*> ahead;
@@ -4481,13 +4514,28 @@ private:
                 builder.SetInsertPoint(lead);
             }
             std::vector<llvm::Value*> argv;
-            argv.reserve(args.size());
+            argv.reserve(args.size() + 1);
+            if (instanceDeviceSelf(m, ctx).type) {
+                auto self = structValues.find(recv.empty() ? std::string("this") : recv);
+                if (!onPiece && !recv.empty()) self = structValues.end();
+                if (self == structValues.end()) {
+                    std::string kept;
+                    for (auto& prop : m->getParent()->getPropertyList())
+                        if (prop && !prop->isStatic()) kept += (kept.empty() ? "" : ", ") + prop->getName();
+                    unsupported("`" + recv + "." + name + "()`: " + m->getParent()->toCanonical() + " keeps values ("
+                                + kept + ") that " + name + " reads, and this kernel does not take its piece as an "
+                                "argument; a lambda or literal piece that captures needs a pattern whose kernel does");
+                }
+                argv.push_back(self->second);
+            }
             unsigned i = 0;
             for (auto& p : m->getParameterList()) {
                 if (!p || p->getName() == "this") continue;
                 if (i >= args.size()) break;
                 const ExpressionPtr& ae = args[i].expression;
                 CajetaTypePtr pt = p->getType();
+                if (isFieldlessClassType(pt)) { ++i; continue; }
+                unsigned h = (unsigned) argv.size();
                 if (isCooperativeMatrixType(pt)) {
                     // The caller's fragment, by reference: its slot pointer,
                     // and only when its shape is the parameter's.
@@ -4496,14 +4544,14 @@ private:
                                      0, 18, "cajeta.xpu.Shared<") == 0) {
                     llvm::Value* base = nullptr; llvm::Type* et = nullptr;
                     if (!resolveBufferBase(ae, base, et) ||
-                        base->getType() != hfn->getArg(i)->getType())
+                        base->getType() != hfn->getArg(h)->getType())
                         unsupported("@Device helper " + name + ": argument " +
                                     std::to_string(i + 1) + " for `" + p->getName() +
                                     "` must be a Shared<T> array of the kernel");
                     argv.push_back(base);
                 } else {
                     argv.push_back(coerceTo(i < ahead.size() ? ahead[i] : lowerExpr(ae),
-                                            hfn->getArg(i)->getType()));
+                                            hfn->getArg(h)->getType()));
                 }
                 ++i;
             }
@@ -7883,6 +7931,28 @@ private:
         return nullptr;
     }
 
+    // The `@Device` method `name` of the class of piece `recv` (a parameter, or `this`) taking the
+    // call's arguments; null when `recv` is not a piece or its class has none.
+    MethodPtr pieceMethod(const std::string& recv, const std::string& name,
+                          const std::shared_ptr<MethodCallExpression>& mc) {
+        auto it = pieceParams.find(recv);
+        if (it == pieceParams.end() || !it->second || !deviceFns) return nullptr;
+        std::size_t argc = mc->getParameters().size();
+        MethodPtr pick;
+        for (auto& m : it->second->getMethodList()) {
+            if (!m || m->getName() != name || !isDevice(*m)) continue;
+            std::size_t formals = 0;
+            for (auto& p : m->getParameterList()) if (p && p->getName() != "this") ++formals;
+            if (formals != argc) continue;
+            if (pick)
+                unsupported("`" + recv + "." + name + "()`: " + it->second->toCanonical() + " has several @Device "
+                            "methods " + name + " taking " + std::to_string(argc) + " argument(s)");
+            pick = m;
+        }
+        if (pick) deviceOverloads.clear();
+        return pick;
+    }
+
     // The @Device methods of the last {@link resolveDeviceMethod}'s name and arity in the class it found them in.
     std::vector<MethodPtr> deviceOverloads;
 
@@ -7918,9 +7988,10 @@ private:
             std::vector<MethodPtr> all;
             for (auto& kv : c->getMethods()) {
                 const MethodPtr& m = kv.second;
-                if (m && m->getName() == name && (isDevice(*m) || hasTargetArms(*m)) &&
-                    m->getParameters().size() == argc)
-                    all.push_back(m);
+                if (!m || m->getName() != name || !(isDevice(*m) || hasTargetArms(*m))) continue;
+                unsigned formals = 0;
+                for (auto& p : m->getParameterList()) if (p && p->getName() != "this") ++formals;
+                if (formals == argc) all.push_back(m);
             }
             if (all.empty()) return nullptr;
             deviceOverloads = all;
@@ -10320,10 +10391,13 @@ llvm::Type* LoweringTarget::textureParamType(llvm::Module& m) {
 static std::vector<LoweringTarget::KernelParam> collectParams(
         const MethodPtr& method, llvm::LLVMContext& ctx) {
     std::vector<LoweringTarget::KernelParam> params;
+    if (DeviceStructInfo self = instanceDeviceSelf(method, ctx); self.type)
+        params.push_back({"this", /*isBuffer=*/false, self.type, /*isSigned=*/false});
     for (auto& p : method->getParameterList()) {
         if (!p) continue;
         if (p->getName() == "this") continue;
         CajetaTypePtr t = p->getType();
+        if (isFieldlessClassType(t)) continue;
         if (isTextureType(t) || isTexture3DType(t) || isTexture1DType(t) ||
             isTexture2DArrayType(t) || isTextureCubeType(t)) {
             llvm::Type* texel = nullptr;

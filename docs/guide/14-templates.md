@@ -82,6 +82,29 @@ public class Reduce<piece, layout = Rows> {
 not a class, or a class with no such method, is `CAJETA_ERROR_TYPEOF`.
 `typeof` is a reserved word.
 
+## Shape bounds
+
+A bound that is a `@Shape` interface names the functions a type parameter's
+argument gives as static `@Device` methods. It is met by those functions, not
+by `implements`, so the classes passed for the parameter declare no interface.
+
+<!-- snippet: skip -->
+```cajeta
+@Shape
+public interface MapPiece<E> {
+    E apply(E v, float32 c);
+}
+
+public final class Map<piece extends MapPiece<element>, element = float32> {
+    public static #MapPlan<piece, element> of(piece p) { return heap MapPlan<piece, element>(#p); }
+}
+```
+
+The shape is what lets a lambda or a piece literal stand for the argument at a
+call of a static method whose formal is the parameter (`Map.of((v) -> v * v)`):
+it gives the made class its function names, types and defaults. A function with
+a body in the shape is a default. See 25.10.2.
+
 ## Numeric pseudo-bounds
 
 Class bounds (`<T extends Base>`) can't admit primitives, so three built-in

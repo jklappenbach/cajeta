@@ -86,6 +86,14 @@ namespace cajeta {
         // Puts named explicit type arguments in the method template's parameter order and fills
         // omitted ones from their defaults (kernel-patterns spec 16.1, 16.2); once per call.
         void placeNamedMethodTypeArgs(CajetaModulePtr module);
+        // Turns a lambda or piece-literal argument of a pattern's static method into the class it
+        // stands for, bound as the pattern's piece (kernel-patterns spec 16.8 to 16.22); once per call.
+        void expandPieceArguments(CajetaModulePtr module);
+        // Whether an argument is a piece literal, or a lambda this call has not yet taken as a piece.
+        bool hasPieceArgument() const;
+        bool pieceExpanded = false;
+        // The pattern instantiated over the made piece: the class this static call is on.
+        shared_ptr<CajetaClass> pieceReceiver;
         // The un-projected wildcard sentinel behind `resolvedType`'s projected bound: an
         // outer call site compares it to detect a value from the same wildcard receiver.
         CajetaTypePtr preProjectionReturnType;

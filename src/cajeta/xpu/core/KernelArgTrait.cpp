@@ -159,12 +159,25 @@ bool isKernelArgAdmissible(const CajetaTypePtr& type) {
         if (isSamplerCanonical(canonical)) return true;
         if (isAccelStructCanonical(canonical)) return true;
         if (isPodStruct(klass)) return true;
+        if (isFieldlessClassType(type)) return true;
         // `implements KernelArg` still requires a by-value POD: it is the only
         // shape the marshaller lowers, and a non-POD would be silently dropped.
         if (implementsKernelArg(klass) && isPodStruct(klass)) return true;
     }
 
     return false;
+}
+
+bool isFieldlessClassType(const CajetaTypePtr& type) {
+    auto klass = std::dynamic_pointer_cast<CajetaClass>(type);
+    if (!klass || klass->isInterface() || klass->isTemplate() || klass->isPlaceholder()) return false;
+    if (type->getTypeFlags() & (PRIMITIVE_FLAG | ENUM_FLAG | VALUE_TYPE_FLAG)) return false;
+    // The stdlib's own parameter kinds (fragments, shared panels, resources) are never pieces.
+    if (klass->toCanonical().rfind("cajeta.", 0) == 0) return false;
+    if (klass->countInheritedFields() != 0) return false;
+    for (auto& prop : klass->getPropertyList())
+        if (prop && !prop->isStatic()) return false;
+    return true;
 }
 
 bool isPodStructType(const CajetaTypePtr& type) {

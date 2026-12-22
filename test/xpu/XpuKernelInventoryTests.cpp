@@ -113,6 +113,7 @@ const Entry kInventory[] = {
     {"InstanceOfExpression",     "        boolean b = y instanceof KernelBuffer; y[i] = 1.0f;\n", "never: a kernel has no runtime type objects"},
     {"MethodReferenceExpression","        (float32) -> float32 f = M::twice; y[i] = 1.0f;\n", ""},
     {"LambdaExpression",         "        y[i] = 1.0f; (float32) -> float32 f = (float32 v) -> v;\n", "never: a lambda is a closure; a function-typed local in a kernel takes a @Device method reference or a dispatch table"},
+    {"PieceLiteralExpression",   "        y[i] = 1.0f; float32 q = piece { identity() => 0.0f; };\n", "never: a piece literal is the argument of a pattern's static method on the host; the class made from it is what a kernel meets"},
     {"SwitchExpression",         "        y[i] = switch (which) { case 0 -> 1.0f; default -> 2.0f; };\n", ""},
     {"AwaitExpression",          "        y[i] = await 1.0f;\n", "never: a kernel is not a fiber"},
     {"SpawnExpression",          "        spawn twice(1.0f); y[i] = 1.0f;\n", "never: a kernel is not a fiber"},

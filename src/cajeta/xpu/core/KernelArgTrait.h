@@ -24,6 +24,10 @@ namespace xpu {
     /// one, all primitive: the by-value struct path, shared with the marshaller.
     bool isPodStructType(const CajetaTypePtr& type);
 
+    /// A concrete class outside the stdlib with no instance field of its own or inherited: as a kernel
+    /// argument it names its `@Device` functions and adds nothing to the kernel (kernel-patterns spec 16.23).
+    bool isFieldlessClassType(const CajetaTypePtr& type);
+
     /// cajeta.gfx.Texture2D, by canonical name. Sampler is matched by name too
     /// rather than falling into the by-value POD path it would otherwise take.
     bool isTextureType(const CajetaTypePtr& type);

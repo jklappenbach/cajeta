@@ -1445,6 +1445,7 @@ namespace cajeta {
         CajetaClassPtr recv = resolveReceiverClassShallow(self, module,
                                                           /*allowSuper=*/true);
         if (!recv) return nullptr;
+        if (pieceReceiver && pieceReceiver->getTemplateOrigin() == recv) recv = pieceReceiver;
 
         // A static generic call on an OPEN template: it holds no Method objects, so the
         // candidate walk below can never match - materialize the instantiation first.
@@ -1980,6 +1981,10 @@ namespace cajeta {
         };
         walk(recv);
         if (found != 1) {
+            if (!pieceExpanded && hasPieceArgument()) {
+                explicitMethodTypeArgNames = std::move(names);
+                return;
+            }
             if (anyNamed) {
                 throw Exception("named template arguments on '" + methodCallName + "' need one method template of that "
                                 "name on the receiver; " + std::to_string(found) + " found",
@@ -1994,6 +1999,7 @@ namespace cajeta {
     }
 
     llvm::Value* MethodCallExpression::generateCode(CajetaModulePtr module) {
+        expandPieceArguments(module);
         placeNamedMethodTypeArgs(module);
         codegenRan = true;
         // Opens this call site for its codegen: CajetaClass::resolveMethod attributes
@@ -6484,6 +6490,8 @@ namespace cajeta {
                             }
                             if (self) {
                                 receiverType = self;
+                            } else if (pieceReceiver && pieceReceiver->getTemplateOrigin() == cls) {
+                                receiverType = pieceReceiver;
                             } else if (cls->isTemplate()) {
                                 std::vector<CajetaTypePtr> wildArgs;
                                 for (size_t i = 0;
