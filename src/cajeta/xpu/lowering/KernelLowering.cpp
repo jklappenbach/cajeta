@@ -632,6 +632,8 @@ private:
     std::map<std::string, DeviceStructInfo> structFields;   // name -> field map
     // A parameter (or `this`) that is a piece: a class of scalar fields or of none, by name.
     std::map<std::string, std::shared_ptr<CajetaClass>> pieceParams;
+    // The piece function each call result in this function came from (kernel-patterns 16.7).
+    std::map<llvm::Value*, MethodPtr> pieceResults;
     // @ValueType-typed names -> their CajetaType. Kernel bodies are not
     // host-type-resolved, so this is how `a OP b` recovers an operand's class.
     std::map<std::string, CajetaTypePtr> valueTypeNames;
@@ -4534,6 +4536,7 @@ private:
         }
 
         MethodPtr onPiece = pieceMethod(recv, name, mc);
+        const bool ofPiece = onPiece || namesTypeParameter(recv);
         if (auto found = onPiece ? onPiece : resolveDeviceMethod(recv, name, mc)) {
             // Overloads of one name and arity with scalar formals: the arguments, lowered first,
             // pick the one whose formals are their device types; none or several keeps the first.
@@ -4609,13 +4612,18 @@ private:
                                     "` must be a Shared<T> array of the kernel");
                     argv.push_back(base);
                 } else {
-                    argv.push_back(coerceTo(i < ahead.size() ? ahead[i] : lowerExpr(ae),
-                                            hfn->getArg(h)->getType()));
+                    llvm::Value* given = i < ahead.size() ? ahead[i] : lowerExpr(ae);
+                    llvm::Type* want = hfn->getArg(h)->getType();
+                    if (ofPiece && given->getType() != want && !llvm::isa<llvm::Constant>(given))
+                        pieceTypesRefused(m, "takes " + pt->toCanonical() + " for `" + p->getName()
+                                             + "` and is given " + givenTypeWord(given));
+                    argv.push_back(coerceTo(given, want));
                 }
                 ++i;
             }
             llvm::Value* callV = builder.CreateCall(hfn, argv, hfn->getReturnType()->isVoidTy()
                                                                    ? "" : "dev.call");
+            if (ofPiece && !hfn->getReturnType()->isVoidTy()) pieceResults[callV] = m;
             if (tileCont) {
                 builder.CreateBr(tileCont);
                 builder.SetInsertPoint(tileCont);
@@ -7992,6 +8000,32 @@ private:
 
     // The `@Device` method `name` of the class of piece `recv` (a parameter, or `this`) taking the
     // call's arguments; null when `recv` is not a piece or its class has none.
+    // Whether `recv` names a type parameter of the kernel's class template: a piece's static function.
+    bool namesTypeParameter(const std::string& recv) {
+        if (!cls || recv.empty()) return false;
+        CajetaClassPtr origin = cls->getTemplateOrigin();
+        for (auto& tp : (origin ? origin : cls)->getTypeParameters())
+            if (!tp.isNonType && tp.name == recv) return true;
+        return false;
+    }
+
+    // A device scalar as a refusal names it; a piece function's result names the function too.
+    std::string givenTypeWord(llvm::Value* v) {
+        auto from = pieceResults.find(v);
+        if (from != pieceResults.end() && from->second && from->second->getReturnType())
+            return from->second->getReturnType()->toCanonical() + ", which `" + from->second->getName() + "` returns";
+        llvm::Type* t = v->getType();
+        if (t->isIntegerTy() && !t->isIntegerTy(1)) return "int" + std::to_string(t->getIntegerBitWidth());
+        return armTypeWord(t);
+    }
+
+    // kernel-patterns 16.7: a piece's functions agree on their types; nothing is converted between them.
+    [[noreturn]] void pieceTypesRefused(const MethodPtr& m, const std::string& what) {
+        unsupported("piece " + (m->getParent() ? m->getParent()->toCanonical() : std::string("?")) + ": `"
+                    + m->getName() + "` " + what + "; a piece's functions must agree on their types, and a "
+                    "kernel converts nothing between them");
+    }
+
     MethodPtr pieceMethod(const std::string& recv, const std::string& name,
                           const std::shared_ptr<MethodCallExpression>& mc) {
         auto it = pieceParams.find(recv);
@@ -9412,6 +9446,10 @@ private:
     // same-width casts ignore it. The default suits index/config coercions.
     llvm::Value* coerceTo(llvm::Value* v, llvm::Type* ty, bool isSigned = true) {
         if (v->getType() == ty) return v;
+        if (auto from = pieceResults.find(v); from != pieceResults.end() && from->second)
+            pieceTypesRefused(from->second, "returns "
+                + (from->second->getReturnType() ? from->second->getReturnType()->toCanonical() : std::string("?"))
+                + " where " + givenTypeWord(llvm::UndefValue::get(ty)) + " is needed");
         if (v->getType()->isFloatingPointTy() && ty->isFloatingPointTy())
             return builder.CreateFPCast(v, ty);
         if (v->getType()->isIntegerTy() && ty->isIntegerTy())

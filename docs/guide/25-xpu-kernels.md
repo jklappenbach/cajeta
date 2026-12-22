@@ -1377,4 +1377,10 @@ SegmentPlan<float32, float32> peak #= Reduce.of<order: Stable>(piece {
   (`Map.of(name: "Square", (v) -> v * v)`). Two literals given one name are
   refused. The kernel's registered name carries that class name, so it does
   not change when unrelated code moves.
+- A registered name is at most 218 characters. A longer one is its first 200
+  characters and a 16-digit hash of the whole name.
+- A piece's functions agree on their types. In a kernel, a value given to a
+  piece's function, or returned by one, is not converted: an `identity()` that
+  returns int64 beside a `combine(float32, float32)` is refused, naming the
+  piece, the function and both types. A literal constant still converts.
 - `piece` stays an ordinary name everywhere else.

@@ -743,4 +743,11 @@ public final class Reduce<piece extends ReducePiece<element>, layout = Rows, ord
   and one with no fields adds nothing. `Select` and `Reduce` reach their piece through wrapper
   pieces (`Kept`, `Join`), which carry it this way. An ordinary class that holds a class is
   still refused as a kernel argument.
+- **16.27** (added 2026-12-22 while building 16.7; not yet reviewed) In a kernel, a value given
+  to a piece's function and the value the function returns are already the type the function
+  names: nothing is converted between them, a literal constant excepted. This is how 16.7 is
+  refused, and the refusal names the piece, the function and both types.
+- **16.28** (added 2026-12-22; not yet reviewed) A kernel's registered name is at most 218
+  characters. A longer one is its first 200 characters and a 16-digit hash of the whole name,
+  so it does not change between builds and two long names stay distinct.
 

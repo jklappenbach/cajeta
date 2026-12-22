@@ -112,7 +112,8 @@ namespace xpu {
     // uses as its device entry symbol. A kernel of an ordinary class keeps its
     // bare method name. A kernel of a class template instantiation is named
     // per instantiation, `pkg.Tile<4>.fill` registering as `Tile_4_fill`, so
-    // two instantiations of one template never share a name.
+    // two instantiations of one template never share a name. A name past 218
+    // characters is its first 200 and a 16-digit hash of the whole name.
     std::string registryNameOf(const std::string& qualified);
     std::string kernelRegistryName(const MethodPtr& kernel);
 

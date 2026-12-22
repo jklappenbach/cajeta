@@ -49,7 +49,18 @@ namespace xpu {
         return out;
     }
 
-    std::string registryNameOf(const std::string& qualified) {
+    // A name past the runtime's tables as its head and a hash of the whole name.
+    static std::string fittedName(const std::string& name) {
+        constexpr std::size_t limit = 218, head = 200;
+        if (name.size() <= limit) return name;
+        const auto digest = llvm::SHA256::hash(llvm::ArrayRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(name.data()), name.size()));
+        char hex[17];
+        for (int i = 0; i < 8; ++i) std::snprintf(hex + 2 * i, 3, "%02x", (unsigned) digest[i]);
+        return name.substr(0, head) + "_x" + hex;
+    }
+
+    static std::string unfittedRegistryNameOf(const std::string& qualified) {
         // A qualified kernel name ends with its method, so a trailing `>` closes the
         // method's own type arguments.
         if (!qualified.empty() && qualified.back() == '>') {
@@ -60,7 +71,7 @@ namespace xpu {
                 else if (qualified[i] == '<' && --depth == 0) break;
             }
             if (i < qualified.size())
-                return symbolOfMethodPart(registryNameOf(qualified.substr(0, i)) + qualified.substr(i));
+                return symbolOfMethodPart(unfittedRegistryNameOf(qualified.substr(0, i)) + qualified.substr(i));
         }
         const auto open = qualified.find('<');
         const auto dot = qualified.rfind('.');
@@ -80,6 +91,10 @@ namespace xpu {
         }
         if (out.empty() || out.back() != '_') out += '_';
         return out + qualified.substr(dot + 1);
+    }
+
+    std::string registryNameOf(const std::string& qualified) {
+        return fittedName(unfittedRegistryNameOf(qualified));
     }
 
     std::string kernelRegistryName(const MethodPtr& kernel) {
