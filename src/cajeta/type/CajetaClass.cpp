@@ -3911,8 +3911,21 @@ namespace cajeta {
         MethodPtr method;
         int score;
         int enumDecays;
-        MethodEntry(MethodPtr method) { this->method = method; score = 0; enumDecays = 0; }
+        int kindCrossings;
+        MethodEntry(MethodPtr method) { this->method = method; score = 0; enumDecays = 0; kindCrossings = 0; }
     };
+
+    // Whether passing `a` where `f` is declared would pass an integer as a float or a float as an
+    // integer, which a call does not convert.
+    static bool crossesNumberKind(const CajetaTypePtr& a, const CajetaTypePtr& f) {
+        if (!a || !f) return false;
+        int af = a->getTypeFlags(), ff = f->getTypeFlags();
+        if (!(af & PRIMITIVE_FLAG) || !(ff & PRIMITIVE_FLAG)) return false;
+        if ((af | ff) & (VECTOR_FLAG | MATRIX_FLAG | ENUM_FLAG)) return false;
+        bool aInt = af & INT_FLAG, aFloat = af & FLOAT_FLAG;
+        bool fInt = ff & INT_FLAG, fFloat = ff & FLOAT_FLAG;
+        return (aInt && fFloat && !fInt) || (aFloat && fInt && !fFloat);
+    }
 
     // The candidate in `canonical` whose labeled parameters accept `parameters` with
     // the smallest cumulative rank widening; null when none of them does. An enum
@@ -3941,6 +3954,8 @@ namespace cajeta {
                     CajetaTypePtr ft = formals[i]->getType();
                     if (!ft || ft->toCanonical() != a->toCanonical()) ++methodEntry.enumDecays;
                 }
+                for (size_t i = 0; i < argTypes.size(); ++i)
+                    if (crossesNumberKind(argTypes[i], formals[i]->getType())) ++methodEntry.kindCrossings;
             }
             for (auto& parameter : parameters) {
                 if (methodParameters.find(parameter.label) != methodParameters.end()) {
@@ -3962,7 +3977,8 @@ namespace cajeta {
         }
         stable_sort(entries.begin(), entries.end(), [](const MethodEntry& a, const MethodEntry& b) {
             if (a.enumDecays != b.enumDecays) return a.enumDecays < b.enumDecays;
-            return a.score < b.score;
+            if (a.score != b.score) return a.score < b.score;
+            return a.kindCrossings < b.kindCrossings;
         });
         return entries[0].method;
     }
