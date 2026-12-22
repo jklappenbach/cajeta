@@ -26,6 +26,11 @@ const char* TO_PRE =
     "    public Reader() { return; }\n"
     "    public typeof(R.identity()) start() { return R.identity(); }\n"
     "    public #Holder<typeof(R.identity())> held() { return heap Holder<typeof(R.identity())>(R.identity()); }\n"
+    "    public typeof(R.identity()) last(int64 n) {\n"
+    "        typeof(R.identity())[] all = heap typeof(R.identity())[n];\n"
+    "        for (int64 i = 0L; i < n; i = i + 1L) { all[i] = R.identity(); }\n"
+    "        return all[n - 1L];\n"
+    "    }\n"
     "}\n";
 
 int64_t run(const std::string& body) {
@@ -69,6 +74,22 @@ TEST(TypeofResultTypeTests, aLocalTakesTheType) {
     EXPECT_EQ(run("        typeof(IntPiece.identity()) v = IntPiece.identity();\n"
                   "        return v + 1L;\n"),
               5000000001LL);
+}
+
+// kernel-patterns plan 9a.2.2.4.10: an array of a typeof type, declared and created.
+TEST(TypeofResultTypeTests, anArrayOfTheTypeIsDeclaredAndCreated) {
+    EXPECT_EQ(run("        typeof(IntPiece.identity())[] a = heap typeof(IntPiece.identity())[3L];\n"
+                  "        a[0] = 3L;\n"
+                  "        a[2] = IntPiece.identity();\n"
+                  "        return a[2] + a[0];\n"),
+              5000000003LL);
+}
+
+TEST(TypeofResultTypeTests, aTemplateMakesAnArrayOfItsArgumentsResultType) {
+    EXPECT_EQ(run("        Reader<IntPiece> a = heap Reader<IntPiece>();\n"
+                  "        Reader<FloatPiece> b = heap Reader<FloatPiece>();\n"
+                  "        return a.last(4L) + (int64) (b.last(2L) * 10.0f);\n"),
+              5000000015LL);
 }
 
 TEST(TypeofResultTypeTests, aMissingMethodIsRefusedNamingBoth) {

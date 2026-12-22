@@ -80,6 +80,8 @@ public class Reduce<piece, layout = Rows> {
 `Reduce<Sum>.start()` returns `float32` and `Reduce<ArgMaxKey>.start()` returns
 `int64`, because that is what each piece's `identity()` returns. A type that is
 not a class, or a class with no such method, is `CAJETA_ERROR_TYPEOF`.
+An array of it is declared and created like any other:
+`typeof(piece.identity())[] all = heap typeof(piece.identity())[n];`.
 `typeof` is a reserved word.
 
 ## Shape bounds

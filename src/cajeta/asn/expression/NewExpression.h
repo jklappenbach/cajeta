@@ -21,6 +21,7 @@ namespace cajeta {
         CreatorRestPtr creatorRest;
         // Bound in the parse walk; the substitution stack is gone by resolveTypes.
         CajetaTypePtr boundElementType;
+        CajetaTypePtr typeofElement;   // `heap typeof(T.m())[n]`: the type the creator names
         // `stack X(args)`: an entry-block alloca instead of a malloc.
         bool stackAlloc = false;
         // `shared X(args)`: device-only workgroup-shared placement (addrspace 3).
@@ -59,6 +60,10 @@ namespace cajeta {
             if (creatorContext->createdName() != nullptr) {
                 if (creatorContext->createdName()->primitiveType()) {
                     typeName = creatorContext->createdName()->primitiveType()->getText();
+                } else if (creatorContext->createdName()->TYPEOF()) {
+                    typeofElement = CajetaType::typeofResult(
+                        creatorContext->createdName()->classOrInterfaceType()->getText(), CajetaModule::getActiveModule());
+                    if (typeofElement && typeofElement->getQName()) typeName = typeofElement->getQName()->getTypeName();
                 } else if (!creatorContext->createdName()->identifier().empty()) {
                     int count = creatorContext->createdName()->identifier().size();
                     int n = 0;
@@ -140,7 +145,9 @@ namespace cajeta {
             }
             creatorRest = CreatorRest::fromContext(creatorContext, token);
             // The substitution stack is still live here, in the parse walk.
-            if (!typeName.empty()) {
+            if (typeofElement) {
+                boundElementType = typeofElement;
+            } else if (!typeName.empty()) {
                 if (auto am = CajetaModule::getActiveModule()) {
                     boundElementType = am->lookupTypeParameter(typeName);
                 }

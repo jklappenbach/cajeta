@@ -973,7 +973,12 @@ namespace cajeta {
             module = CajetaModule::getActiveModule();
         }
         if (ctx->TYPEOF() != nullptr) {
-            return typeofResult(ctx->classOrInterfaceType()->getText(), module);
+            CajetaTypePtr type = typeofResult(ctx->classOrInterfaceType()->getText(), module);
+            for (std::size_t i = 0; type && i < ctx->LBRACK().size(); i++) {
+                type = make_shared<CajetaArray>(module, type);
+                module->getStructures()[type->toCanonical()] = static_pointer_cast<CajetaClass>(type);
+            }
+            return type;
         }
         if (auto* fnt = ctx->functionType()) {
             std::vector<CajetaTypePtr> paramTypes;

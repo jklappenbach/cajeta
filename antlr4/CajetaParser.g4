@@ -1025,6 +1025,7 @@ creator
 createdName
     : identifier typeArgumentsOrDiamond? ('.' identifier typeArgumentsOrDiamond?)*
     | primitiveType
+    | TYPEOF '(' classOrInterfaceType '(' ')' ')'
     ;
 
 innerCreator
@@ -1068,7 +1069,7 @@ typeType
     | '(' functionType ')' (annotation* '[' ']')*
     // The type a static no-argument method returns: `typeof(R.identity())`. The dotted name's
     // last part is the method; what precedes it is the type.
-    | TYPEOF '(' classOrInterfaceType '(' ')' ')'
+    | TYPEOF '(' classOrInterfaceType '(' ')' ')' (annotation* '[' ']')*
     | annotation* (classOrInterfaceType | primitiveType) (annotation* '[' ']')*
     | annotation* (classOrInterfaceType | primitiveType) (annotation* '[' expression ']')*
     ;
