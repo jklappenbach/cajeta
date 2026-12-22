@@ -345,6 +345,11 @@ Built from the patterns and shipped with them: `Sort`, `Fft`, `Partition` (exist
   scope: template arguments only; holding for revision.
 - **14.8** 2026-12-21: the patterns' view parameter is named `layout` (16.5), since `view` is a
   reserved word. Not chosen: `over`; keeping `view` by relaxing the keyword.
+- **14.9** 2026-12-21: a pattern declares its piece's functions with a `@Shape` interface named as
+  the parameter's bound (16.18 to 16.21). Not chosen: no shape, with types written in the
+  literal, no defaults and a second kernel for each `of`. Captured scalars reach the kernel in
+  the piece, passed by value (16.22 to 16.25), copied when the literal is evaluated (16.11
+  reworded). Not chosen: four fixed float32 slots on each `of` kernel; no captures in Unit 9a.
 
 ## 15. Named operations: attention, windowed operations and the decoder layer
 
@@ -667,8 +672,8 @@ ReducePlan<float32> mx #= Reduce.of<order: Stable>(piece {
 - **16.10** A lambda piece is a literal at the call. When a function-typed variable or parameter
   is passed, the build refuses it: the pattern cannot see its body.
 - **16.11** When a lambda or a piece literal reads a scalar local of the enclosing method, the
-  value arrives as a kernel argument, read when the plan runs. Two runs with different values
-  use one kernel.
+  value arrives as a kernel argument. It is copied when the literal is evaluated, as the
+  language's lambdas capture a primitive. Two evaluations with different values use one kernel.
 - **16.12** When a lambda or piece literal reads anything else of its surroundings (an object,
   an array, a buffer, a field through `this`), the build refuses it naming what was read.
   Captured buffers stay deferred (plan, 2026-12-16).
@@ -690,4 +695,47 @@ ReducePlan<float32> mx #= Reduce.of<order: Stable>(piece {
   `@Device` are refused as in a piece class.
 - **16.17** The IDE plugin's parser takes the new syntax in the same change; a file that uses it
   must not show as an error in the editor.
+
+**Declaring a piece's functions** (Julian 2026-12-21, 14.9)
+
+```
+@Shape
+public interface ReducePiece<E> {
+    E identity();
+    E lift(E v, int64 i) { return v; }
+    E combine(E a, E b);
+    int32 commutative();
+}
+public final class Reduce<piece extends ReducePiece<element>, layout = Rows, order = Stable,
+                          element = float32> {
+    public static #SegmentPlan<element, typeof(piece.identity())> of(piece p) { ... }
+}
+```
+
+- **16.18** A pattern names the functions its piece gives with a `@Shape` interface as the bound
+  of its piece parameter. A function with no body comes from the piece; a function with a body
+  is the default a literal takes when it leaves that function out.
+- **16.19** A `@Shape` bound is met by a class's static `@Device` functions, not by
+  `implements`. The piece classes in the tree compile unchanged.
+- **16.20** A piece literal's functions take their parameter and result types from the shape's
+  function of the same name. A function the shape does not name is refused naming the literal
+  and the shape. A function the literal leaves out that has no default is absent from the made
+  class, and the pattern refuses it where it needs it, as it refuses a piece class.
+- **16.21** A lambda is the shape's one function with no body. Its parameters are that
+  function's leading parameters. When the shape has more than one such function the lambda is
+  refused, naming the pattern and the functions a literal must give.
+
+**Captured values**
+
+- **16.22** The class made from a lambda or a literal keeps each captured scalar as a field, and
+  a pattern's `of` holds the piece it was given.
+- **16.23** A kernel may take a piece as an argument: a final class whose fields are all
+  scalars is passed by value. A class with no fields is accepted and adds nothing to the
+  kernel, so a kernel that takes its piece keeps its bits for the pieces in the tree.
+- **16.24** A `@Device` method of such a class may be an instance method and read the fields. A
+  kernel calls it on its piece argument (`p.apply(v, c)`); a static function called the same way
+  is the same call as today.
+- **16.25** Patterns take their piece kernel by kernel: `Map`, `Map2`, `Select` and `Reduce`
+  first. A capturing literal under a pattern whose kernel does not take its piece is refused
+  naming the pattern and the captured names.
 
