@@ -1049,6 +1049,9 @@ typeType
     // the `(`...`)` here never collides with the C-style cast `'(' typeType ')' expr`:
     // it only matches when a `->` proves the parens wrap a function type.
     | '(' functionType ')' (annotation* '[' ']')*
+    // The type a static no-argument method returns: `typeof(R.identity())`. The dotted name's
+    // last part is the method; what precedes it is the type.
+    | TYPEOF '(' classOrInterfaceType '(' ')' ')'
     | annotation* (classOrInterfaceType | primitiveType) (annotation* '[' ']')*
     | annotation* (classOrInterfaceType | primitiveType) (annotation* '[' expression ']')*
     ;

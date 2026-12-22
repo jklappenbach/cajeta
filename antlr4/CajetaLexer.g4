@@ -100,6 +100,7 @@ THROW:              'throw';
 THROWS:             'throws';
 TRANSIENT:          'transient';
 TRY:                'try';
+TYPEOF:             'typeof';
 VIEW:               'view';
 VOID:               'void';
 VOLATILE:           'volatile';

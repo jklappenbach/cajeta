@@ -65,6 +65,23 @@ filled, a positional argument after a named one, and a skipped parameter with
 no default are each `CAJETA_ERROR_NAMED_TEMPLATE_ARGUMENT`. Names are not
 taken in an `extends` or `implements` clause.
 
+## A type read from an argument
+
+`typeof(T.method())` is the type a static method of `T` taking no arguments
+returns. Inside a template it lets one argument decide another type:
+
+<!-- snippet: skip -->
+```cajeta
+public class Reduce<piece, layout = Rows> {
+    public typeof(piece.identity()) start() { return piece.identity(); }
+}
+```
+
+`Reduce<Sum>.start()` returns `float32` and `Reduce<ArgMaxKey>.start()` returns
+`int64`, because that is what each piece's `identity()` returns. A type that is
+not a class, or a class with no such method, is `CAJETA_ERROR_TYPEOF`.
+`typeof` is a reserved word.
+
 ## Numeric pseudo-bounds
 
 Class bounds (`<T extends Base>`) can't admit primitives, so three built-in

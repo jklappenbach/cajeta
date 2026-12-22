@@ -284,6 +284,11 @@ class CajetaType : public Modifiable, public Annotatable,
         static CajetaTypePtr resolveNamed(QualifiedNamePtr qName,
                                           CajetaModulePtr module);
 
+        // `typeof(T.method())` for the dotted text `T.method`: the return type of T's static
+        // no-argument method. Refuses an unresolved or non-class T and a missing method
+        // (CAJETA_ERROR_TYPEOF).
+        static CajetaTypePtr typeofResult(const std::string& dotted, CajetaModulePtr module);
+
         static CajetaTypePtr of(string typeName, string package);
 
         static CajetaTypePtr of(QualifiedNamePtr qName);

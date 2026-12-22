@@ -927,9 +927,53 @@ namespace cajeta {
         return type;
     }
 
+    // `typeof(T.method())`: the return type of T's static no-argument `method`, T resolved as a
+    // declared type is (template substitution included).
+    CajetaTypePtr CajetaType::typeofResult(const std::string& dotted, CajetaModulePtr module) {
+        const char* const kId = "CAJETA_ERROR_TYPEOF";
+        const size_t dot = dotted.rfind('.');
+        if (dot == std::string::npos || dotted.find('<') != std::string::npos) {
+            throw Exception("typeof(" + dotted + "()) names a type and a static method of it: typeof(T.method())", kId);
+        }
+        const std::string typeName = dotted.substr(0, dot);
+        const std::string methodName = dotted.substr(dot + 1);
+        CajetaTypePtr owner = resolveNamed(QualifiedName::getOrCreate(typeName), module);
+        if (!owner) {
+            throw Exception("typeof(" + dotted + "()): the type '" + typeName + "' is unresolved", kId);
+        }
+        auto klass = std::dynamic_pointer_cast<CajetaClass>(owner);
+        if (!klass) {
+            throw Exception("typeof(" + dotted + "()): '" + owner->toCanonical() + "' is not a class and has no method '"
+                            + methodName + "'", kId);
+        }
+        std::function<CajetaTypePtr(const CajetaClassPtr&)> find = [&](const CajetaClassPtr& c) -> CajetaTypePtr {
+            if (!c) return nullptr;
+            for (auto& entry : c->getMethods()) {
+                auto& m = entry.second;
+                if (!m || m->getName() != methodName) continue;
+                if (m->getModifiers().find(STATIC) == m->getModifiers().end()) continue;
+                if (!m->getParameterList().empty()) continue;
+                if (auto rt = m->getReturnType()) return rt;
+            }
+            for (auto& sup : c->getSuperClasses()) {
+                if (auto rt = find(sup)) return rt;
+            }
+            return nullptr;
+        };
+        CajetaTypePtr result = find(klass);
+        if (!result) {
+            throw Exception("typeof(" + dotted + "()): '" + klass->getQName()->toCanonical()
+                            + "' has no static method '" + methodName + "' taking no arguments", kId);
+        }
+        return result;
+    }
+
     cajeta::CajetaTypePtr cajeta::CajetaType::fromContextImpl(CajetaParser::TypeTypeContext* ctx, CajetaModulePtr module) {
         if (!module) {
             module = CajetaModule::getActiveModule();
+        }
+        if (ctx->TYPEOF() != nullptr) {
+            return typeofResult(ctx->classOrInterfaceType()->getText(), module);
         }
         if (auto* fnt = ctx->functionType()) {
             std::vector<CajetaTypePtr> paramTypes;

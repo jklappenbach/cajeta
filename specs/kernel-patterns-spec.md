@@ -343,6 +343,8 @@ Built from the patterns and shipped with them: `Sort`, `Fft`, `Partition` (exist
   `ReduceKeyed`. A lambda or literal piece's kernel is named by its class, method and ordinal,
   or by `name:` (16.14). Not chosen: an explicit name required; a content hash. Not chosen for
   scope: template arguments only; holding for revision.
+- **14.8** 2026-12-21: the patterns' view parameter is named `layout` (16.5), since `view` is a
+  reserved word. Not chosen: `over`; keeping `view` by relaxing the keyword.
 
 ## 15. Named operations: attention, windowed operations and the decoder layer
 
@@ -624,7 +626,7 @@ is a closure record passed as an opaque pointer and called indirectly, so a patt
 a lambda's body through a function-typed parameter.
 
 ```
-Reduce<piece: Sum, order: Exact> r;                    // view Rows, element float32
+Reduce<piece: Sum, order: Exact> r;                    // layout Rows, element float32
 Reduce<piece: ArgMaxKey, order: Stable> k;             // the int64 form, no ReduceKeyed
 MapPlan<float32> sq #= Map.of((v) -> v * v);
 MapPlan<float32> ax #= Map.of((v) -> v * a + b);       // a and b arrive as kernel arguments
@@ -636,7 +638,7 @@ ReducePlan<float32> mx #= Reduce.of<order: Stable>(piece {
 
 **Template arguments**
 - **16.1** A class or method template parameter may declare a default
-  (`class Reduce<piece, view = Rows, order = Stable, element = float32>`). Parameters with
+  (`class Reduce<piece, layout = Rows, order = Stable, element = float32>`). Parameters with
   defaults follow those without. When an argument is omitted, its default is used.
 - **16.2** A template argument may be given by its parameter's name (`piece: Sum`). Positional
   arguments come first; named ones follow in any order.
@@ -644,13 +646,14 @@ ReducePlan<float32> mx #= Reduce.of<order: Stable>(piece {
   instantiation, one registered kernel name.
 - **16.4** When a name is unknown, is given twice, or names a parameter a positional argument
   already filled, the build refuses it naming the template and the argument.
-- **16.5** The pattern classes' parameters are renamed to words (`piece`, `view`, `order`,
+- **16.5** The pattern classes' parameters are renamed to words (`piece`, `layout`, `order`,
   `element`, and for `Contract` `left`, `right`, `pair`); the positional spellings in the tree
-  keep compiling.
+  keep compiling. The view parameter is `layout` because `view` is a reserved word.
 
 **Piece-declared types**
 - **16.6** A pattern reads its piece's accumulator type from the piece: the type `identity()`
-  returns. `Reduce<piece: ArgMaxKey>` builds the int64 form, and `ReduceKeyed` is removed.
+  returns, spelled `typeof(piece.identity())`. `Reduce<piece: ArgMaxKey>` builds the int64 form,
+  and `ReduceKeyed` is removed.
 - **16.7** When a piece's functions disagree on the accumulator type (`identity` returns one
   type and `combine` takes another), the build refuses it naming the piece and both types.
 
