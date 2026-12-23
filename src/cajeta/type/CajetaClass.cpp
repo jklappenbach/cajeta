@@ -4021,6 +4021,22 @@ namespace cajeta {
         return nullptr;
     }
 
+    CajetaClassPtr CajetaClass::declaredOwnPackageParent(const QualifiedNamePtr& parent, CajetaModulePtr inModule) const {
+        if (auto own = ownPackageParent(parent)) return own;
+        if (!parent || !qName) return nullptr;
+        const std::string& parentPkg = parent->getPackageName();
+        if (!parentPkg.empty() && parentPkg != "code") return nullptr;
+        const std::string& ownPkg = qName->getPackageName();
+        if (ownPkg.empty() || ownPkg == "code") return nullptr;
+        const std::string canonical = ownPkg + "." + parent->getTypeName();
+        if (CajetaType::getArchive().count(canonical) == 0) return nullptr;
+        if (CajetaType::lookupArchiveTemplateParameters(canonical) != nullptr) return nullptr;
+        auto declared = std::dynamic_pointer_cast<CajetaClass>(
+            CajetaType::resolveNamed(QualifiedName::getOrInsert(parent->getTypeName(), ownPkg), inModule));
+        if (!declared || declared.get() == this || !declared->getQName()) return nullptr;
+        return declared->getQName()->toCanonical() == canonical ? declared : nullptr;
+    }
+
     // A QUALIFIED supertype name is the class of that canonical name wherever it is
     // registered, or nothing: a short-name scan must never answer for `a.Shape`.
     CajetaClassPtr CajetaClass::qualifiedSupertype(const QualifiedNamePtr& parent) const {

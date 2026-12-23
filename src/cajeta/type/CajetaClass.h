@@ -769,6 +769,10 @@ namespace cajeta {
         // name (a bare identifier alone can pick the wrong package).
         void resolveSuperClasses();
 
+        // ownPackageParent, or a placeholder for an own-package type that is declared but
+        // not yet registered; what a template's bare parent names wherever it is instantiated.
+        CajetaClassPtr declaredOwnPackageParent(const QualifiedNamePtr& parent, CajetaModulePtr inModule) const;
+
         // A bare declared parent (`implements Clock`) names the declaring package's
         // type when that package has one, before any short-name scan: two archives
         // may each hold a `Clock`. Null when the name is qualified or the package

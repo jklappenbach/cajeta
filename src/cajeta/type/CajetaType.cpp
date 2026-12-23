@@ -792,13 +792,16 @@ namespace cajeta {
                 ownPkgArchived =
                     getArchive().count(ownPkgCanonical) > 0;
             }
+            const bool qualifiedArchived = !type && !bareName && getArchive().count(qName->toCanonical()) > 0;
             if (!type && importedCanonical.empty() && !ownPkgArchived) {
                 if (it != canonicalMap.end() && !annHit) {
                     type = it->second;
                 } else {
                     // Fall back to the native ("") package: built-in aliases.
                     auto nativeIt = canonicalMap.find(qName->getTypeName());
-                    if (nativeIt != canonicalMap.end()) {
+                    if (nativeIt != canonicalMap.end()
+                            && (!qualifiedArchived
+                                || (nativeIt->second && nativeIt->second->toCanonical() == qName->toCanonical()))) {
                         type = nativeIt->second;
                     }
                 }

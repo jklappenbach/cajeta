@@ -720,6 +720,12 @@ namespace cajeta {
                 for (auto* tt : tl->typeType()) {
                     auto* coi = tt->classOrInterfaceType();
                     if (!coi) continue;
+                    if (coi->typeArguments().empty()) {
+                        if (auto own = declaredOwnPackageParent(QualifiedName::fromContext(coi), module)) {
+                            ifExtended.push_back(own->getQName());
+                            continue;
+                        }
+                    }
                     CajetaTypePtr resolvedSuper = CajetaType::fromContext(tt, module);
                     auto superIface = dynamic_pointer_cast<CajetaClass>(resolvedSuper);
                     if (superIface) {
@@ -863,6 +869,12 @@ namespace cajeta {
                 auto* coi = tt->classOrInterfaceType();
                 if (!coi) continue;
                 if (which == 0) {
+                    if (coi->typeArguments().empty()) {
+                        if (auto own = declaredOwnPackageParent(QualifiedName::fromContext(coi), module)) {
+                            instExtended.push_back(own->getQName());
+                            continue;
+                        }
+                    }
                     CajetaTypePtr resolvedSuper = CajetaType::fromContext(tt, module);
                     auto superClass = dynamic_pointer_cast<CajetaClass>(resolvedSuper);
                     if (superClass) {
