@@ -760,3 +760,99 @@ public final class Reduce<piece extends ReducePiece<element>, layout = Rows, ord
   characters. A longer one is its first 200 characters and a 16-digit hash of the whole name,
   so it does not change between builds and two long names stay distinct.
 
+## 17. Dense products (draft 2026-12-23, not approved; plan 10.2.1.1)
+
+**17.1 Definition.** `Contract` over two dense operands with a sum of products: the matrix
+product ml's layers, autograd and attention heads use, and the f16 and bf16 products llm's
+dense route uses. Today it is 29 kernels in `Gemm.cajeta` and five more classes (`Linear`,
+`FusedGemm`, `DecodedGemm`, `DecodedGemm16`, `MatVec`). They are one result written again for
+each element type (float32, float16, bfloat16, int8), tile (16, 64, 128 or 256 wide, on matrix
+hardware or on plain lanes, rolled or unrolled), orientation (as stored, right operand
+transposed, left operand transposed), batch form (stacked, strided), split of the shared
+dimension (2, 4, 8, n) and epilogue (none, bias, bias and relu, GELU slope, accumulate, scale,
+convert). Most of ml's call sites carry a fallback branch because a kernel can decline.
+This section makes each of those a template argument or a plan decision. It amends 4.7.
+
+Not in scope: quantized block weights (kernel drivers), an exact tiled product (deferred in
+plan Unit 7), float64 on the device, tile shapes that do not exist today, NVIDIA tuning (plan
+Unit 18).
+
+**17.2 Operands.**
+
+- **17.2.1** When an operand is stored transposed, its view says so (`Rows` or `Columns` on
+  either side) and no transposed copy is made.
+- **17.2.2** When the operands are stacks of equal matrices, the batch count is a `run`
+  argument and one launch covers the stack.
+- **17.2.3** When an operand sits inside a larger tensor (attention heads in batch x heads x
+  rows x cols), its view is bound with the strides and the product reads and writes in place.
+- **17.2.4** Orientation, batch form and strides are resolved when the kernel is built (3.1).
+  The tile has no layout switch at run time.
+
+**17.3 Elements.**
+
+- **17.3.1** An element type is a codec piece: float32, float16, bfloat16, int8. It names the
+  stored type, the type the tile multiplies, the accumulator and the output type, and gives a
+  vector load.
+- **17.3.2** When the device has matrix hardware for the stored type, a member may feed it the
+  stored values directly. That is allowed under `Stable`. A member that rounds operands to a
+  narrower type is allowed only under `Free` (4.7).
+- **17.3.3** When the device has no matrix hardware for a codec (bfloat16 on Vulkan), the plan
+  takes a lanes member. The author's code does not change.
+- **17.3.4** int8 operands accumulate in int32 and give the same bits on every device.
+- **17.3.5** The output is the accumulator's type or the operands' type, as the output codec
+  says. A converted output is written by the tile, not by a second launch.
+
+**17.4 Epilogue.**
+
+- **17.4.1** An epilogue piece is applied to each sum before it is stored. It sees the sum, the
+  output's row and column, and up to two bound buffers (one value a column, or one a cell).
+- **17.4.2** The library's epilogues: none, column bias, column bias then an activation, the
+  sum times an activation's slope at a bound cell (a layer's backward), the sum added to the
+  output (accumulate), a scale.
+- **17.4.3** An author's epilogue may be a lambda or a piece literal (section 16).
+- **17.4.4** The epilogue is built into the tile's store: no second launch and no intermediate
+  buffer. When the shared dimension is split, it is applied once, at the join.
+
+**17.5 Members and choice.**
+
+- **17.5.1** The tiles are members of one family for each codec, orientation and epilogue. The
+  tuner times the members that fit, as it does for the block drivers; with no tune store a
+  fixed rule picks.
+- **17.5.2** When the output has few tiles and the shared dimension is long, the plan splits it
+  into slices and joins them in slice order. The slice count is the tuner's choice.
+- **17.5.3** A prepared plan runs every shape. Where no fast member fits (a length that is not
+  a multiple of the vector load, a split a member cannot take), it runs a member that does.
+  The caller has no fallback branch.
+- **17.5.4** Partials, scratch buffers and choices belong to the plan (7.1, 7.2). Nothing is
+  static.
+- **17.5.5** A member is built for a wave width (32 or 64) as a template argument and does not
+  branch on the width at run time.
+- **17.5.6** On the cpu the plan runs a cpu member (8.3).
+
+**17.6 Order.**
+
+- **17.6.1** Under `Stable` a prepared plan gives the same bits run to run on its device.
+  Different members may differ in the last places, so the choice is kept once made (5.1.2).
+- **17.6.2** `Exact` holds for int8. An exact float product stays the untiled form.
+
+**17.7 Acceptance.**
+
+- **17.7.1** G1: each member against the hand kernel it replaces, bit for bit where the order
+  of operations is the same and within the hand kernel's tolerance otherwise, on every backend
+  the hand kernel ran on.
+- **17.7.2** G2: within 2% on the GPU and 5% on the cpu of the hand kernel on one buffer, at
+  ml's bench shapes and llm's dense shapes. A member that fails stays a raw operation and is
+  added to 4.16.
+- **17.7.3** ml's `linear`, the three matrix products, the batched product, the two attention
+  head products, the GELU backward product and `SpelaHead`'s accumulate run through `Contract`
+  plans with no fallback branches. ml's suite and bench rows hold.
+- **17.7.4** A hand kernel is removed only after 17.7.1 and 17.7.2. The census is re-run and
+  the dense twins removed are counted (12.5).
+
+**17.8 Stages.** Proposed, for the plan:
+
+- **17.8.1** First the float32 lanes tiles ml's operations call (the 16, 64 and 128 tiles,
+  their transposed, split, batched and strided forms, `Linear`): 17.2, 17.4, 17.5.
+- **17.8.2** Then the matrix-hardware tiles (16, 128, 256; float16, bfloat16, int8; converted
+  outputs) that the f16 and bf16 routes use: 17.3.
+
