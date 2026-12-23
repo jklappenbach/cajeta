@@ -80,6 +80,7 @@ layout.
 |---|---|
 | `Rows` | dense rows |
 | `Strided` | every n-th element, with an offset |
+| `Axis` | the elements along one axis of a dense block, one run per position on the other axes |
 | `Paged` | rows through a page table |
 | `Indexed` | elements through an index array |
 | `Segments` | ragged rows by offsets; readable and writable |
@@ -105,6 +106,9 @@ layout.
   result is within the declared tolerance; under `Exact` it does not.
 - **3.8** When a `Pyramid` is built, each level is computed from the one below by the author's
   reduce piece.
+- **3.9** When `Reduce` reads through `Axis` over a block of outer x axis x inner elements, output
+  (o, j) is the reduction over k of the element at (o, k, j), under the same order contract as
+  over `Rows`. (Approved by Julian 2026-12-23.)
 
 ## 4. Patterns
 
