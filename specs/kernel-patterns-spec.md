@@ -760,7 +760,7 @@ public final class Reduce<piece extends ReducePiece<element>, layout = Rows, ord
   characters. A longer one is its first 200 characters and a 16-digit hash of the whole name,
   so it does not change between builds and two long names stay distinct.
 
-## 17. Dense products (draft 2026-12-23, not approved; plan 10.2.1.1)
+## 17. Dense products (approved 2026-12-23, Julian; plan Unit 10a)
 
 **17.1 Definition.** `Contract` over two dense operands with a sum of products: the matrix
 product ml's layers, autograd and attention heads use, and the f16 and bf16 products llm's
@@ -849,7 +849,7 @@ Unit 18).
 - **17.7.4** A hand kernel is removed only after 17.7.1 and 17.7.2. The census is re-run and
   the dense twins removed are counted (12.5).
 
-**17.8 Stages.** Proposed, for the plan:
+**17.8 Stages.**
 
 - **17.8.1** First the float32 lanes tiles ml's operations call (the 16, 64 and 128 tiles,
   their transposed, split, batched and strided forms, `Linear`): 17.2, 17.4, 17.5.
