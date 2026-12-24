@@ -827,8 +827,10 @@ namespace cajeta {
         static bool isShapeInterface(const shared_ptr<CajetaClass>& c);
         // {@link placeNamedArgs} over any template's parameters; `fillTrailing` also fills the
         // omitted trailing ones from their defaults (a method template's arguments are all bound).
+        // A default no loaded class answers to is read in `owner`'s module.
         static vector<CajetaTypePtr> placeNamedArgsFor(const string& templateName, const vector<TypeParameter>& params,
-            const vector<CajetaTypePtr>& args, const vector<string>& names, bool fillTrailing);
+            const vector<CajetaTypePtr>& args, const vector<string>& names, bool fillTrailing,
+            CajetaClass* owner = nullptr);
         // The actual instantiation logic; `instantiate` wraps it and also records
         // cross-module instantiation obligations for incremental compilation.
         CajetaClassPtr instantiateInternal(vector<CajetaTypePtr> args);

@@ -348,14 +348,38 @@ namespace cajeta {
         return type;
     }
 
+    // A parameter's default: a primitive, else the type of that name in `owner`'s package (loaded or
+    // only declared in the archive), else the loaded class of that name, else the name read in `owner`'s module.
+    static CajetaTypePtr defaultTypeOf(const TypeParameter& tp, CajetaClass* owner) {
+        auto& cmap = CajetaType::getCanonicalMap();
+        auto it = cmap.find(tp.defaultType);
+        CajetaTypePtr loaded = it != cmap.end() ? it->second : nullptr;
+        if (loaded && (loaded->getTypeFlags() & PRIMITIVE_FLAG)) return loaded;
+        if (owner && tp.defaultType.find_first_of(".<[ ") == string::npos) {
+            if (auto own = owner->declaredOwnPackageParent(QualifiedName::getOrInsert(tp.defaultType, ""),
+                                                            CajetaModule::getActiveModule())) {
+                return own;
+            }
+        }
+        if (loaded) return loaded;
+        if (!owner) return nullptr;
+        try {
+            return owner->typeFromText(tp.defaultType);
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
     vector<CajetaTypePtr> CajetaClass::placeNamedArgs(
             const vector<CajetaTypePtr>& args, const vector<string>& names) const {
-        return placeNamedArgsFor(qName->toCanonical(), typeParameters, args, names, /*fillTrailing=*/false);
+        return placeNamedArgsFor(qName->toCanonical(), typeParameters, args, names, /*fillTrailing=*/false,
+                                 const_cast<CajetaClass*>(this));
     }
 
     vector<CajetaTypePtr> CajetaClass::placeNamedArgsFor(
             const string& templateName, const vector<TypeParameter>& params,
-            const vector<CajetaTypePtr>& args, const vector<string>& names, bool fillTrailing) {
+            const vector<CajetaTypePtr>& args, const vector<string>& names, bool fillTrailing,
+            CajetaClass* owner) {
         const char* const kNamedArgId = "CAJETA_ERROR_NAMED_TEMPLATE_ARGUMENT";
         vector<CajetaTypePtr> placed(params.size());
         vector<bool> given(params.size(), false);
@@ -398,13 +422,13 @@ namespace cajeta {
                 throw Exception("template " + templateName + ": parameter '" + tp.name
                                 + "' is not given and has no default", kNamedArgId);
             }
-            auto it = CajetaType::canonicalMap.find(tp.defaultType);
-            if (it == CajetaType::canonicalMap.end() || !it->second) {
+            CajetaTypePtr dflt = defaultTypeOf(tp, owner);
+            if (!dflt) {
                 throw Exception("template " + templateName + ": default type '" + tp.defaultType
                                 + "' for parameter '" + tp.name + "' is unresolved",
                                 "CAJETA_ERROR_TYPE_PARAMETER_DEFAULT");
             }
-            placed[p] = it->second;
+            placed[p] = dflt;
         }
         placed.resize(last);
         return placed;
@@ -446,15 +470,15 @@ namespace cajeta {
             for (size_t i = args.size(); i < typeParameters.size(); ++i) {
                 const auto& p = typeParameters[i];
                 if (p.defaultType.empty()) break;
-                auto it = CajetaType::canonicalMap.find(p.defaultType);
-                if (it == CajetaType::canonicalMap.end() || !it->second) {
+                CajetaTypePtr dflt = defaultTypeOf(p, this);
+                if (!dflt) {
                     throw Exception(
                         "template " + qName->toCanonical() + ": default type '"
                             + p.defaultType + "' for parameter '" + p.name
                             + "' is unresolved",
                         "CAJETA_ERROR_TYPE_PARAMETER_DEFAULT");
                 }
-                args.push_back(it->second);
+                args.push_back(dflt);
             }
         }
 

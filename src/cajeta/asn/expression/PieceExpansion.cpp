@@ -397,7 +397,7 @@ namespace {
         given.push_back(standIn);
         names.push_back(tps[slot.classParam].name);
         std::vector<CajetaTypePtr> full = CajetaClass::placeNamedArgsFor(patternName, tps, given, names,
-                                                                          /*fillTrailing=*/true);
+                                                                          /*fillTrailing=*/true, pattern.get());
 
         // The made class: a template over the shape's parameters and one per captured scalar.
         MethodPtr method = module->getCurrentMethod();
