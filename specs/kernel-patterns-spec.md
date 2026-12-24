@@ -862,7 +862,7 @@ Unit 18).
 - **17.8.2** Then the matrix-hardware tiles (16, 128, 256; float16, bfloat16, int8; converted
   outputs) that the f16 and bf16 routes use: 17.3.
 
-**17.9 Spelling (draft 2026-12-24; the front decided, the rest not approved; plan 10b.1).** A dense product is written in
+**17.9 Spelling (approved by Julian 2026-12-24; plan 10b.1).** A dense product is written in
 matrix terms, `c` (m x n) = `a` (m x k) . `b` (k x n), by someone who has not read `Contract`'s
 operand roles.
 
