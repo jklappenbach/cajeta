@@ -862,7 +862,7 @@ Unit 18).
 - **17.8.2** Then the matrix-hardware tiles (16, 128, 256; float16, bfloat16, int8; converted
   outputs) that the f16 and bf16 routes use: 17.3.
 
-**17.9 Spelling (draft 2026-12-24, not approved; plan 10b.1).** A dense product is written in
+**17.9 Spelling (draft 2026-12-24; the front decided, the rest not approved; plan 10b.1).** A dense product is written in
 matrix terms, `c` (m x n) = `a` (m x k) . `b` (k x n), by someone who has not read `Contract`'s
 operand roles.
 
@@ -878,7 +878,7 @@ ProductPlan<float32> scaled #= Product.of((sum) -> sum * alpha);
 - **17.9.1** `Product<left = Rows, right = Rows, epilogue = Plain, order = Stable, element =
   float32>` is `Contract` by add and multiply over two dense operands of one element type.
   `left` and `right` say how each operand is stored: `Rows` as its matrix (m x k, k x n),
-  `Columns` transposed (k x m, n x k).
+  `Columns` transposed (k x m, n x k). (Julian 2026-12-24: "Product, matrix terms".)
 - **17.9.2** `prepare()` gives a `ProductPlan<element>`. `run(s, c, a, b, m, n, k)` is the
   product; an epilogue that reads a bound buffer takes it as a last argument of `run`. The plan
   holds no per-call state, so one plan serves any number of buffers.
