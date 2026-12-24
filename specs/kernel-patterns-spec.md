@@ -780,7 +780,13 @@ Unit 18).
 **17.2 Operands.**
 
 - **17.2.1** When an operand is stored transposed, its view says so (`Rows` or `Columns` on
-  either side) and no transposed copy is made.
+  either side) and the caller makes no transposed copy. The family for that orientation has
+  a member that reads the operand in place. Where a copy and the as-stored tile is faster on
+  a device and shape, the family also has that member, with the copy in scratch the plan
+  owns (17.5.4), and the tuner picks between them (17.5.1). (Amended 2026-12-23, Julian:
+  "Two members, tuner picks". Measured on gfx1151: the right operand read in place loses to
+  the copy by 15 to 30% at 8192x2048x512 and 8192x512x2048 and wins or ties elsewhere; the
+  left operand read in place is the fastest member at every shape.)
 - **17.2.2** When the operands are stacks of equal matrices, the batch count is a `run`
   argument and one launch covers the stack.
 - **17.2.3** When an operand sits inside a larger tensor (attention heads in batch x heads x
