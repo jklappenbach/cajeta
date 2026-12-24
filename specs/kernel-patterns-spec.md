@@ -855,6 +855,13 @@ Unit 18).
 - **17.7.4** A hand kernel is removed only after 17.7.1 and 17.7.2. The census is re-run and
   the dense twins removed are counted (12.5).
 
+**17.8 Stages.**
+
+- **17.8.1** First the float32 lanes tiles ml's operations call (the 16, 64 and 128 tiles,
+  their transposed, split, batched and strided forms, `Linear`): 17.2, 17.4, 17.5.
+- **17.8.2** Then the matrix-hardware tiles (16, 128, 256; float16, bfloat16, int8; converted
+  outputs) that the f16 and bf16 routes use: 17.3.
+
 **17.9 Spelling (draft 2026-12-24, not approved; plan 10b.1).** A dense product is written in
 matrix terms, `c` (m x n) = `a` (m x k) . `b` (k x n), by someone who has not read `Contract`'s
 operand roles.
@@ -890,11 +897,3 @@ ProductPlan<float32> scaled #= Product.of((sum) -> sum * alpha);
 - **17.9.8** Tiles, stagers, members and families are not part of the public surface. A plan
   exposes the kernel it ran, its tune store and the count of its timings, as the other plans
   do (7.2, 7.3).
-
-**17.8 Stages.**
-
-- **17.8.1** First the float32 lanes tiles ml's operations call (the 16, 64 and 128 tiles,
-  their transposed, split, batched and strided forms, `Linear`): 17.2, 17.4, 17.5.
-- **17.8.2** Then the matrix-hardware tiles (16, 128, 256; float16, bfloat16, int8; converted
-  outputs) that the f16 and bf16 routes use: 17.3.
-
