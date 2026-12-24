@@ -884,8 +884,10 @@ ProductPlan<float32> scaled #= Product.of((sum) -> sum * alpha);
   holds no per-call state, so one plan serves any number of buffers.
 - **17.9.3** A stack of equal products is `runStack(s, c, a, b, m, n, k, batch)`, one launch
   (17.2.2).
-- **17.9.4** An operand or output inside a larger tensor is placed by its strides
-  (`Inside.of(outer, inner, row, col)`) for the runs that follow (17.2.3).
+- **17.9.4** An operand or output inside a larger tensor is placed by its strides, given to the
+  run: `runInside(s, c, a, b, m, n, k, batch, heads, cAt, aAt, bAt)` with each place an
+  `Inside.of(outer, inner, row, col)`. Strides are arguments of the run and not bound to the
+  plan, so 17.9.2 holds (17.2.3).
 - **17.9.5** An epilogue is a piece of three functions: `apply(sum, column, cell)`, and
   `columns()` and `cells()`, which say whether it reads a bound value a column or a cell and
   default to no. A lambda is `apply` over the sum alone; a scalar it reads arrives as a kernel
