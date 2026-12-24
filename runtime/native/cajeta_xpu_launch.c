@@ -646,6 +646,42 @@ static void cajeta_xpu_launch_cuda(const char* kernelName,
     }
 }
 
+// What a HIP launch site's kernel name resolves to, kept until the next registration.
+struct caj_hip_res {
+    const char* key;                 // the launch site's name pointer
+    char name[232];                  // ... and what it pointed at, verified per hit
+    unsigned gen;                    // g_xpu_registry_gen when filled
+    struct cajeta_xpu_module* e;
+    struct cajeta_kparams* kp;
+    void* mod;                       // the loaded module the globals below were read from
+    void* specCount;                 // its __cajeta_xpu_spec_count, or NULL
+    void* specValues;                // its __cajeta_xpu_spec_values, or NULL
+    size_t specValuesBytes;
+    void* alignFault;                // its __cajeta_xpu_align_fault, or NULL
+};
+#define CAJ_HIP_RES_SLOTS 1024   // a power of two
+static struct caj_hip_res g_hip_res[CAJ_HIP_RES_SLOTS];
+
+// The record for launch site `name`, its registry lookups made; NULL for a name too long to keep.
+// The caller holds g_xpu_cuda_lock.
+static struct caj_hip_res* caj_hip_res_locked(const char* name) {
+    const size_t len = strlen(name);
+    if (len >= sizeof(g_hip_res[0].name)) return NULL;
+    uintptr_t h = (uintptr_t) name;
+    h ^= h >> 17; h *= (uintptr_t) 0x9E3779B97F4A7C15ull; h ^= h >> 29;
+    struct caj_hip_res* r = &g_hip_res[(unsigned) h & (CAJ_HIP_RES_SLOTS - 1)];
+    const unsigned gen = g_xpu_registry_gen;
+    if (r->key != name || r->gen != gen || memcmp(r->name, name, len + 1) != 0) {
+        r->key = name;
+        memcpy(r->name, name, len + 1);
+        r->gen = gen;
+        r->e = cajeta_xpu_find_module(name, CAJ_XPU_HIP);
+        r->kp = cajeta_xpu_find_kparams(name);
+        r->mod = NULL;
+    }
+    return r;
+}
+
 // HIP launch: mirrors cajeta_xpu_launch_cuda with hip* entry points, over the shared
 // module table. Texture/image objects are built here and destroyed after the launch.
 static void cajeta_xpu_launch_hip(const char* kernelName,
@@ -655,7 +691,8 @@ static void cajeta_xpu_launch_hip(const char* kernelName,
                                   int64_t streamHandle,
                                   int32_t specCount, const int32_t* specValues) {
     pthread_mutex_lock(&g_xpu_cuda_lock);
-    struct cajeta_xpu_module* e = cajeta_xpu_find_module(kernelName, CAJ_XPU_HIP);
+    struct caj_hip_res* site = caj_hip_res_locked(kernelName);
+    struct cajeta_xpu_module* e = site ? site->e : cajeta_xpu_find_module(kernelName, CAJ_XPU_HIP);
     if (e) {
         if (!e->module) {
             if (g_xpu_hip.hipModuleLoadData(&e->module, e->image) != 0)
@@ -669,33 +706,58 @@ static void cajeta_xpu_launch_hip(const char* kernelName,
     }
     void* fn = e ? e->function : NULL;
     void* mod = e ? e->module : NULL;
+    // The module's spec and fault globals, read once a site and a loaded module.
+    void* specCountG = NULL;
+    void* specValuesG = NULL;
+    size_t specValuesBytes = 0;
+    void* alignFaultG = NULL;
+    if (mod && g_xpu_hip.hipModuleGetGlobal) {
+        if (site && site->mod == mod) {
+            specCountG = site->specCount;
+            specValuesG = site->specValues;
+            specValuesBytes = site->specValuesBytes;
+            alignFaultG = site->alignFault;
+        } else {
+            void* g; size_t gbytes;
+            if (g_xpu_hip.hipModuleGetGlobal(&g, &gbytes, mod, "__cajeta_xpu_spec_count") == 0
+                    && gbytes >= sizeof(int32_t)) {
+                specCountG = g;
+                if (g_xpu_hip.hipModuleGetGlobal(&g, &gbytes, mod, "__cajeta_xpu_spec_values") == 0) {
+                    specValuesG = g;
+                    specValuesBytes = gbytes;
+                }
+            }
+            if (g_xpu_hip.hipModuleGetGlobal(&g, &gbytes, mod, "__cajeta_xpu_align_fault") == 0
+                    && gbytes >= 2 * sizeof(int64_t))
+                alignFaultG = g;
+            if (site) {
+                site->mod = mod;
+                site->specCount = specCountG;
+                site->specValues = specValuesG;
+                site->specValuesBytes = specValuesBytes;
+                site->alignFault = alignFaultG;
+            }
+        }
+    }
+    struct cajeta_kparams* siteKp = site ? site->kp : NULL;
+    const int haveSite = site != NULL;
     pthread_mutex_unlock(&g_xpu_cuda_lock);
     // Spec override: count 0 clears a prior launch; an absent symbol means none.
-    if (mod && g_xpu_hip.hipModuleGetGlobal && g_xpu_hip.hipMemcpyHtoD) {
-        void* g; size_t gbytes;
+    if (specCountG && g_xpu_hip.hipMemcpyHtoD) {
         int32_t count = (specCount > 0 && specValues) ? specCount : 0;
         if (count > 60) count = 60;
-        if (g_xpu_hip.hipModuleGetGlobal(&g, &gbytes, mod,
-                "__cajeta_xpu_spec_count") == 0 && gbytes >= sizeof(int32_t)) {
-            g_xpu_hip.hipMemcpyHtoD(g, &count, sizeof(int32_t));
-            if (count > 0 && g_xpu_hip.hipModuleGetGlobal(&g, &gbytes, mod,
-                    "__cajeta_xpu_spec_values") == 0) {
-                size_t want = (size_t) count * sizeof(int32_t);
-                g_xpu_hip.hipMemcpyHtoD(g, specValues,
-                                        want <= gbytes ? want : gbytes);
-            }
+        g_xpu_hip.hipMemcpyHtoD(specCountG, &count, sizeof(int32_t));
+        if (count > 0 && specValuesG) {
+            size_t want = (size_t) count * sizeof(int32_t);
+            g_xpu_hip.hipMemcpyHtoD(specValuesG, specValues,
+                                    want <= specValuesBytes ? want : specValuesBytes);
         }
     }
     // The fault record of a checked `align:` build, as on CUDA.
     void* alignFaultHip = NULL;
-    if (mod && g_xpu_hip.hipModuleGetGlobal && g_xpu_hip.hipMemcpyHtoD
-            && g_xpu_hip.hipMemcpyDtoH && g_xpu_hip.hipStreamSynchronize) {
-        void* g; size_t gbytes;
-        if (g_xpu_hip.hipModuleGetGlobal(&g, &gbytes, mod, "__cajeta_xpu_align_fault") == 0
-                && gbytes >= 2 * sizeof(int64_t)) {
-            const int64_t zero[2] = {0, 0};
-            if (g_xpu_hip.hipMemcpyHtoD(g, (void*) zero, sizeof zero) == 0) alignFaultHip = g;
-        }
+    if (alignFaultG && g_xpu_hip.hipMemcpyHtoD && g_xpu_hip.hipMemcpyDtoH && g_xpu_hip.hipStreamSynchronize) {
+        const int64_t zero[2] = {0, 0};
+        if (g_xpu_hip.hipMemcpyHtoD(alignFaultG, (void*) zero, sizeof zero) == 0) alignFaultHip = alignFaultG;
     }
     if (!fn) {
         cajeta_xpu_note_launch_refusal(kernelName, CAJ_XPU_HIP);
@@ -720,7 +782,7 @@ static void cajeta_xpu_launch_hip(const char* kernelName,
     void* bufArrDev[8];    // device copies of [count, h…] to free after the launch
     int nbufarr = 0;
     int launchOk = 1;
-    struct cajeta_kparams* kp = cajeta_xpu_find_kparams(kernelName);
+    struct cajeta_kparams* kp = haveSite ? siteKp : cajeta_xpu_find_kparams(kernelName);
     if (kp && kp->count > 0 && kp->count <= 64) {
         int hasTex = 0, hasImg = 0, hasBufArr = 0;
         for (int i = 0; i < kp->count; ++i) {

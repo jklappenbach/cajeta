@@ -1,5 +1,5 @@
 // A launch site finds its kernel by name once: later launches search no registry table, and a
-// kernel registered again under the same name runs its new code (cpu and Vulkan).
+// kernel registered again under the same name runs its new code (cpu, Vulkan and HIP).
 
 #include <gtest/gtest.h>
 
@@ -108,6 +108,17 @@ TEST(XpuLaunchSite, aRepeatedVulkanLaunchDoesNotSearchTheRegistryAgain) {
     EXPECT_LE(searches, 16) << "500 launches searched the registry " << searches << " times";
 }
 
+TEST(XpuLaunchSite, aRepeatedHipLaunchDoesNotSearchTheRegistryAgain) {
+    CAJETA_SKIP_IF_NO_HIP();
+    Prog p = compile(cajeta::xpu::Backend::Amdgpu);
+    ASSERT_NE(p.run, nullptr);
+    ASSERT_NE(p.searches, nullptr);
+    int64_t sum = 0;
+    const int64_t searches = searchesOver500(p, &sum);
+    EXPECT_EQ(sum, 2000);
+    EXPECT_LE(searches, 16) << "500 launches searched the registry " << searches << " times";
+}
+
 TEST(XpuLaunchSite, aCpuKernelRegisteredAgainRunsItsNewCode) {
     runsItsNewCode(cajeta::xpu::Backend::Cpu);
 }
@@ -115,4 +126,9 @@ TEST(XpuLaunchSite, aCpuKernelRegisteredAgainRunsItsNewCode) {
 TEST(XpuLaunchSite, aVulkanKernelRegisteredAgainRunsItsNewCode) {
     CAJETA_SKIP_IF_NO_VULKAN();
     runsItsNewCode(cajeta::xpu::Backend::Spirv);
+}
+
+TEST(XpuLaunchSite, aHipKernelRegisteredAgainRunsItsNewCode) {
+    CAJETA_SKIP_IF_NO_HIP();
+    runsItsNewCode(cajeta::xpu::Backend::Amdgpu);
 }
