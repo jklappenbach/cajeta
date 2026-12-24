@@ -869,7 +869,7 @@ operand roles.
 ```
 Product<epilogue: ColumnBias> layer;                  // both operands as stored, float32, Stable
 Product<right: Columns> back;                         // b stored n x k
-Product<left: Columns, epilogue: Accumulate> grad;    // a stored k x m
+Product<left: Columns, epilogue: Added> grad;         // a stored k x m
 ProductPlan<float32> p #= layer.prepare();
 p.run(s, c, a, b, m, n, k, bias);
 ProductPlan<float32> scaled #= Product.of((sum) -> sum * alpha);
