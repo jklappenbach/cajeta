@@ -855,6 +855,42 @@ Unit 18).
 - **17.7.4** A hand kernel is removed only after 17.7.1 and 17.7.2. The census is re-run and
   the dense twins removed are counted (12.5).
 
+**17.9 Spelling (draft 2026-12-24, not approved; plan 10b.1).** A dense product is written in
+matrix terms, `c` (m x n) = `a` (m x k) . `b` (k x n), by someone who has not read `Contract`'s
+operand roles.
+
+```
+Product<epilogue: ColumnBias> layer;                  // both operands as stored, float32, Stable
+Product<right: Columns> back;                         // b stored n x k
+Product<left: Columns, epilogue: Accumulate> grad;    // a stored k x m
+ProductPlan<float32> p #= layer.prepare();
+p.run(s, c, a, b, m, n, k, bias);
+ProductPlan<float32> scaled #= Product.of((sum) -> sum * alpha);
+```
+
+- **17.9.1** `Product<left = Rows, right = Rows, epilogue = Plain, order = Stable, element =
+  float32>` is `Contract` by add and multiply over two dense operands of one element type.
+  `left` and `right` say how each operand is stored: `Rows` as its matrix (m x k, k x n),
+  `Columns` transposed (k x m, n x k).
+- **17.9.2** `prepare()` gives a `ProductPlan<element>`. `run(s, c, a, b, m, n, k)` is the
+  product; an epilogue that reads a bound buffer takes it as a last argument of `run`. The plan
+  holds no per-call state, so one plan serves any number of buffers.
+- **17.9.3** A stack of equal products is `runStack(s, c, a, b, m, n, k, batch)`, one launch
+  (17.2.2).
+- **17.9.4** An operand or output inside a larger tensor is placed by its strides
+  (`Inside.of(outer, inner, row, col)`) for the runs that follow (17.2.3).
+- **17.9.5** An epilogue is a piece of three functions: `apply(sum, column, cell)`, and
+  `columns()` and `cells()`, which say whether it reads a bound value a column or a cell and
+  default to no. A lambda is `apply` over the sum alone; a scalar it reads arrives as a kernel
+  argument (16.11). `Product.of(...)` takes a lambda or a piece literal (17.4.3).
+- **17.9.6** Under `Exact` a float `Product` is refused naming `Contract`, whose exact form is
+  the untiled one (17.6.2).
+- **17.9.7** `Contract` over a dense left operand and dense right rows keeps compiling and runs
+  the same tiles. `ContractPlan` is not changed by this section.
+- **17.9.8** Tiles, stagers, members and families are not part of the public surface. A plan
+  exposes the kernel it ran, its tune store and the count of its timings, as the other plans
+  do (7.2, 7.3).
+
 **17.8 Stages.**
 
 - **17.8.1** First the float32 lanes tiles ml's operations call (the 16, 64 and 128 tiles,
