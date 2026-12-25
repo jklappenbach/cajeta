@@ -2583,15 +2583,19 @@ int64_t __cajeta_xpu_stream_sync_count(void) {
     return __atomic_load_n(&g_xpu_stream_syncs, __ATOMIC_RELAXED);
 }
 
-// --- Device block cache (cajeta-ml-gpu 28.2.2) --------------------------------
-// A freed Device-kind block on hip or cuda is kept here and handed to the next
-// allocation of its size class (512 B steps below 1 MB, 2 MB steps above), so
+// --- Device block cache (cajeta-ml-gpu 28.2.2, 28.2.10) -----------------------
+// A freed Device-kind block on hip, cuda or vulkan is kept here and handed to the
+// next allocation of its size class (512 B steps below 1 MB, 2 MB steps above), so
 // an op that returns a fresh tensor does not pay the driver's allocate and free
-// (0.7 ms of a 0.75 ms elementwise op on gfx1151). Every free is ordered after
-// the stream that used the buffer synced (XPU-K02), so a cached block is idle
-// when it is reused. On cpu it keeps only the mapped blocks, so a loop reuses one
-// without faulting it in again and a burst of frees past the cap goes back to the
-// OS. Pinned and unified kinds and vulkan go to the backend.
+// (0.7 ms of a 0.75 ms elementwise op on gfx1151 hip; 2.5 ms for 64 MB on RADV).
+// Every free is ordered after the stream that used the buffer synced (XPU-K02), so
+// a cached block is idle when it is reused; on vulkan a block freed with a dispatch
+// still recorded keeps its VkBuffer, so later dispatches follow it in queue order
+// and a host access lands the batch first. On cpu it keeps only the mapped blocks,
+// so a loop reuses one without faulting it in again and a burst of frees past the
+// cap goes back to the OS. Pinned and unified kinds go to the backend.
+// A block belongs to the backend that allocated it: only that backend is served
+// it, and a trim returns it there, since one process can run several backends.
 // CAJETA_XPU_ALLOC_CACHE=0 turns it off; CAJETA_XPU_ALLOC_CACHE_MB caps it
 // (default 2048, 64 on cpu); a backend allocation that fails flushes the cache and retries.
 static pthread_mutex_t g_xpu_bcache_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2599,7 +2603,7 @@ static int64_t g_xpu_buffer_raw_allocs;      // backend allocations (the misses)
 static int g_xpu_bcache_mode = -1;           // -1 unread env, 0 off, 1 on
 static int64_t g_xpu_bcache_limit = -2;      // bytes held at most; -1 none, -2 unread env
 static int64_t g_xpu_bcache_bytes;           // bytes in the free list
-struct caj_bcache_block { int64_t handle; uint64_t bytes; };
+struct caj_bcache_block { int64_t handle; uint64_t bytes; int backend; };
 static struct caj_bcache_block* g_xpu_bcache_free;   // freed blocks, newest last
 static int g_xpu_bcache_free_n, g_xpu_bcache_free_cap;
 static struct caj_bcache_block* g_xpu_bcache_live;   // handles the cache owns -> class bytes
@@ -2623,10 +2627,10 @@ static int64_t caj_bcache_limit(void) {
 }
 static int caj_bcache_backend(void) {
     int be = cajeta_xpu_active_backend();
-    return be == CAJ_XPU_HIP || be == CAJ_XPU_CUDA || be == CAJ_XPU_CPU;
+    return be == CAJ_XPU_HIP || be == CAJ_XPU_CUDA || be == CAJ_XPU_CPU || be == CAJ_XPU_VULKAN;
 }
 static int64_t caj_cpu_mmap_min(void);
-// Every device-kind block on hip and cuda; on cpu only the mapped ones (xpu-buffer-host-memory 2).
+// Every device-kind block on hip, cuda and vulkan; on cpu only the mapped ones (xpu-buffer-host-memory 2).
 static int caj_bcache_wants(uint64_t bytes) {
     if (!caj_bcache_backend()) return 0;
     if (cajeta_xpu_active_backend() != CAJ_XPU_CPU) return 1;
@@ -2641,7 +2645,7 @@ static size_t caj_bcache_slot(int64_t h, size_t cap) {
     return (size_t) (((uint64_t) h * 0x9E3779B97F4A7C15ull) >> 17) & (cap - 1);
 }
 // The live table: open addressing on the handle, -1 a tombstone; grows at half full.
-static void caj_bcache_live_insert(int64_t h, uint64_t bytes) {
+static void caj_bcache_live_insert(int64_t h, uint64_t bytes, int backend) {
     if ((g_xpu_bcache_live_used + 1) * 2 > g_xpu_bcache_live_cap) {
         size_t ncap = g_xpu_bcache_live_cap ? g_xpu_bcache_live_cap * 2 : 1024;
         struct caj_bcache_block* nt = (struct caj_bcache_block*) calloc(ncap, sizeof(*nt));
@@ -2663,23 +2667,28 @@ static void caj_bcache_live_insert(int64_t h, uint64_t bytes) {
         j = (j + 1) & (g_xpu_bcache_live_cap - 1);
     g_xpu_bcache_live[j].handle = h;
     g_xpu_bcache_live[j].bytes = bytes;
+    g_xpu_bcache_live[j].backend = backend;
     g_xpu_bcache_live_used++;
 }
-// Removes `h` from the live table; its class bytes, or 0 when the cache never owned it.
-static uint64_t caj_bcache_live_take(int64_t h) {
+// Removes `backend`'s `h` from the live table; its class bytes, or 0 when the cache never owned it.
+static uint64_t caj_bcache_live_take(int64_t h, int backend) {
     if (!g_xpu_bcache_live_cap) return 0;
     size_t j = caj_bcache_slot(h, g_xpu_bcache_live_cap);
     for (size_t n = 0; n < g_xpu_bcache_live_cap; n++, j = (j + 1) & (g_xpu_bcache_live_cap - 1)) {
         int64_t oh = g_xpu_bcache_live[j].handle;
         if (oh == 0) return 0;
-        if (oh == h) { g_xpu_bcache_live[j].handle = -1; return g_xpu_bcache_live[j].bytes; }
+        if (oh == h && g_xpu_bcache_live[j].backend == backend) {
+            g_xpu_bcache_live[j].handle = -1;
+            return g_xpu_bcache_live[j].bytes;
+        }
     }
     return 0;
 }
 static void caj_buffer_free_raw(int64_t handle, int32_t kind);
-static int64_t caj_bcache_take(uint64_t cls) {
+static void caj_buffer_free_on(int backend, int64_t handle, int32_t kind);
+static int64_t caj_bcache_take(uint64_t cls, int backend) {
     for (int i = g_xpu_bcache_free_n - 1; i >= 0; i--) {
-        if (g_xpu_bcache_free[i].bytes != cls) continue;
+        if (g_xpu_bcache_free[i].bytes != cls || g_xpu_bcache_free[i].backend != backend) continue;
         int64_t h = g_xpu_bcache_free[i].handle;
         g_xpu_bcache_free[i] = g_xpu_bcache_free[--g_xpu_bcache_free_n];
         g_xpu_bcache_bytes -= (int64_t) cls;
@@ -2687,7 +2696,7 @@ static int64_t caj_bcache_take(uint64_t cls) {
     }
     return 0;
 }
-static int caj_bcache_put(int64_t h, uint64_t cls) {
+static int caj_bcache_put(int64_t h, uint64_t cls, int backend) {
     int64_t lim = caj_bcache_limit();
     if (lim >= 0 && g_xpu_bcache_bytes + (int64_t) cls > lim) return 0;
     if (g_xpu_bcache_free_n == g_xpu_bcache_free_cap) {
@@ -2699,6 +2708,7 @@ static int caj_bcache_put(int64_t h, uint64_t cls) {
     }
     g_xpu_bcache_free[g_xpu_bcache_free_n].handle = h;
     g_xpu_bcache_free[g_xpu_bcache_free_n].bytes = cls;
+    g_xpu_bcache_free[g_xpu_bcache_free_n].backend = backend;
     g_xpu_bcache_free_n++;
     g_xpu_bcache_bytes += (int64_t) cls;
     return 1;
@@ -2707,7 +2717,7 @@ static int caj_bcache_put(int64_t h, uint64_t cls) {
 static void caj_bcache_trim_locked(int64_t keep) {
     int i = 0;
     while (i < g_xpu_bcache_free_n && g_xpu_bcache_bytes > keep) {
-        caj_buffer_free_raw(g_xpu_bcache_free[i].handle, CAJ_MEMKIND_DEVICE);
+        caj_buffer_free_on(g_xpu_bcache_free[i].backend, g_xpu_bcache_free[i].handle, CAJ_MEMKIND_DEVICE);
         g_xpu_bcache_bytes -= (int64_t) g_xpu_bcache_free[i].bytes;
         i++;
     }
@@ -2752,8 +2762,9 @@ int64_t __cajeta_xpu_buffer_alloc(void* self, uint64_t byteCount, int32_t kind) 
     int64_t h = 0;
     if (byteCount && kind == CAJ_MEMKIND_DEVICE && caj_bcache_wants(byteCount) && caj_bcache_on()) {
         uint64_t cls = caj_bcache_round(byteCount);
+        const int be = cajeta_xpu_active_backend();
         pthread_mutex_lock(&g_xpu_bcache_lock);
-        h = caj_bcache_take(cls);
+        h = caj_bcache_take(cls, be);
         if (!h) {
             h = caj_buffer_alloc_raw(cls, kind);
             if (!h && g_xpu_bcache_free_n) {
@@ -2762,7 +2773,7 @@ int64_t __cajeta_xpu_buffer_alloc(void* self, uint64_t byteCount, int32_t kind) 
             }
             if (h) __atomic_fetch_add(&g_xpu_buffer_raw_allocs, (int64_t) 1, __ATOMIC_RELAXED);
         }
-        if (h) caj_bcache_live_insert(h, cls);
+        if (h) caj_bcache_live_insert(h, cls, be);
         pthread_mutex_unlock(&g_xpu_bcache_lock);
     } else {
         h = caj_buffer_alloc_raw(byteCount, kind);
@@ -3561,16 +3572,21 @@ void __cajeta_xpu_buffer_free(void* self, int64_t handle, int32_t kind) {
     if (caj_alloc_trace_on()) caj_ledger_note(handle, 0, kind, 0);
     caj_record_free(handle);
     if (kind == CAJ_MEMKIND_DEVICE && caj_bcache_backend()) {
+        const int be = cajeta_xpu_active_backend();
         pthread_mutex_lock(&g_xpu_bcache_lock);
-        uint64_t cls = caj_bcache_live_take(handle);
-        int kept = cls && caj_bcache_on() && caj_bcache_put(handle, cls);
+        uint64_t cls = caj_bcache_live_take(handle, be);
+        int kept = cls && caj_bcache_on() && caj_bcache_put(handle, cls, be);
         pthread_mutex_unlock(&g_xpu_bcache_lock);
         if (kept) return;
     }
     caj_buffer_free_raw(handle, kind);
 }
 static void caj_buffer_free_raw(int64_t handle, int32_t kind) {
-    switch (cajeta_xpu_active_backend()) {
+    caj_buffer_free_on(cajeta_xpu_active_backend(), handle, kind);
+}
+// Returns `handle` to `backend`'s allocator, whichever backend is active.
+static void caj_buffer_free_on(int backend, int64_t handle, int32_t kind) {
+    switch (backend) {
         case CAJ_XPU_CUDA:
             // Pinned frees with cuMemFreeHost; device + managed with cuMemFree.
             if (kind == CAJ_MEMKIND_PINNED && g_xpu_cuda.cuMemFreeHost)

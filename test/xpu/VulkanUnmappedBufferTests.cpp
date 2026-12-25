@@ -119,13 +119,14 @@ std::string buildProbe(std::string& log) {
     return exe;
 }
 
-// The probe's output with the allocation log on, plus `extra` in its environment.
+// The probe's output with the allocation log on and the block cache off (each allocation reaches the driver at its own size), plus `extra` in its environment.
 std::string runProbe(std::initializer_list<std::pair<const char*, std::string>> extra) {
     std::string log;
     std::string exe = buildProbe(log);
     if (exe.empty()) return "BUILD FAILED\n" + log;
     std::string env = cajeta_env_prefix({{"CAJETA_XPU_BACKEND", "vulkan"}, {"CAJETA_XPU_VK_ALLOC_LOG", "1"},
-                                          {"CAJETA_XPU_VK_UNMAPPED", "0"}, {"CAJETA_XPU_VK_SMALL_BAR", "0"}});
+                                          {"CAJETA_XPU_VK_UNMAPPED", "0"}, {"CAJETA_XPU_VK_SMALL_BAR", "0"},
+                                          {"CAJETA_XPU_ALLOC_CACHE", "0"}});
     return run(env + cajeta_env_prefix(extra) + "\"" + exe + "\"");
 }
 

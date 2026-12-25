@@ -60,18 +60,23 @@ its allocation fill is the complement of the byte, never `0xFF`, and it
 does not reach a GPU. Run a suite under the lever before trusting a
 nondeterministic red to be flaky.
 
-## Freed blocks are cached on hip and cuda
+## Freed blocks are cached
 
-A `Device`-kind block freed on the hip or cuda backend is not returned to the
-driver. It is kept in a per-process cache and handed to the next allocation of
-its size class: requests round up to 512-byte steps below 1 MB and 2 MB steps
-above, and a freed block serves any request that rounds to its class. The
-driver's allocate and free cost about 0.7 ms for a 16 MB block on gfx1151,
-which was most of the time of every op that returned a fresh tensor; a cache
-hit costs a table lookup. A cached block is idle when it is reused, because a
+A `Device`-kind block freed on the hip, cuda or vulkan backend is not returned
+to the driver. It is kept in a per-process cache and handed to the next
+allocation of its size class: requests round up to 512-byte steps below 1 MB
+and 2 MB steps above, and a freed block serves any request that rounds to its
+class. The driver's allocate and free cost about 0.7 ms for a 16 MB block on
+gfx1151 through hip, and a fresh 64 MB block costs about 2.5 ms on RADV, which
+was most of the time of every op that returned a fresh tensor; a cache hit
+costs a table lookup. A cached block is idle when it is reused, because a
 buffer a launch borrowed cannot be freed before its stream synced (XPU-K02).
-Pinned and unified blocks, and every block on the cpu and vulkan backends, go
-to the backend each time.
+The cpu backend keeps only its mapped blocks (1 MB and up), up to 64 MB.
+Pinned and unified blocks go to the backend each time.
+
+A block's contents are unspecified until something writes them, on every
+backend. A fresh vulkan block used to arrive zeroed from the driver; a reused
+one holds what its last owner left.
 
 The cache holds at most 2 GB by default; `CAJETA_XPU_ALLOC_CACHE_MB` sets the
 cap and `CAJETA_XPU_ALLOC_CACHE=0` turns the cache off for a process. A

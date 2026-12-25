@@ -1,13 +1,14 @@
 //
-// XpuBufferCacheTests — cajeta-ml-gpu 28.2.2: a caching device allocator under
-// KernelBuffer on the pointer GPU backends (hip, cuda).
+// XpuBufferCacheTests — cajeta-ml-gpu 28.2.2 and 28.2.10: a caching device allocator
+// under KernelBuffer on hip, cuda and vulkan.
 //
 // Every ml device op that returned a fresh 16 MB tensor landed at 740-830 us on
 // proton whatever its arithmetic (2026-11-08), against 83-234 us for torch: the
 // floor was hipMalloc + hipFree per output. A freed device-kind block is now kept
 // in a per-process cache and handed to the next allocation of its size class;
-// pinned and unified kinds, and the cpu and vulkan backends, still go to the
-// backend every time. `Device.deviceAllocationCount` keeps counting logical
+// pinned and unified kinds still go to the backend every time. On vulkan a fresh
+// 64 MB buffer cost 2.5 ms more than a kept one (2026-12-24), about half of a
+// transformer block's step. `Device.deviceAllocationCount` keeps counting logical
 // allocations, so "this op allocates nothing" assertions keep their meaning;
 // `Device.deviceRawAllocationCount` counts the backend's.
 //
@@ -37,15 +38,19 @@ const char* PRE =
     "    public static void fill(KernelBuffer<float32> x, float32 v) {\n"
     "        uint32 t = KernelThread.globalIdX();\n"
     "        x[t] = v;\n"
+    "    }\n"
+    "    static void fillInto(KernelStream s, KernelBuffer<float32> x, float32 v) {\n"
+    "        fill.launch(s, grid: [256], block: [256])(x, v);\n"
     "    }\n";
 
-int32_t runOnHip(const std::string& body) {
+// Runs `body` on `backend` with the cache on; `flushFirst` empties the cache before it.
+int32_t runOn(cajeta::xpu::Backend backend, const std::string& body, bool flushFirst = true) {
     CajetaJit::Options o;
-    o.xpuBackends = {cajeta::xpu::Backend::Amdgpu};
+    o.xpuBackends = {backend};
     std::string src = std::string(PRE) +
         "    public static int32 run() {\n"
-        "        Device.setDeviceCache(true);\n"
-        "        Device.deviceCacheFlush();\n" + body +
+        "        Device.setDeviceCache(true);\n" +
+        (flushFirst ? "        Device.deviceCacheFlush();\n" : "") + body +
         "    }\n"
         "}\n";
     auto jit = CajetaJit::compile(src, "test.C", o);
@@ -53,6 +58,10 @@ int32_t runOnHip(const std::string& body) {
     auto fn = jit->lookup<int32_t (*)()>("run");
     return fn ? fn() : -2;
 }
+
+int32_t runOnHip(const std::string& body) { return runOn(cajeta::xpu::Backend::Amdgpu, body); }
+
+int32_t runOnVulkan(const std::string& body) { return runOn(cajeta::xpu::Backend::Spirv, body); }
 
 } // namespace
 
@@ -188,5 +197,117 @@ TEST(XpuBufferCache, pinnedAndUnifiedKindsBypassTheCache) {
         "        q.free();\n"
         "        if (Device.deviceRawAllocationCount() - raw0 != 2) { return 1; }\n"
         "        if (Device.deviceCacheBytes() != 0) { return 2; }\n"
+        "        return 0;\n"), 0);
+}
+
+// On vulkan too a freed block serves the next allocation of its size, and the
+// cache reports, flushes and switches off as on hip.
+TEST(XpuBufferCache, aFreedVulkanBlockServesTheNextAllocationOfItsSize) {
+    CAJETA_SKIP_IF_NO_VULKAN();
+    EXPECT_EQ(runOnVulkan(
+        "        int64 logical0 = Device.deviceAllocationCount();\n"
+        "        int64 raw0 = Device.deviceRawAllocationCount();\n"
+        "        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) 4194304);\n"
+        "        int64 ha = a.handle();\n"
+        "        a.free();\n"
+        "        if (Device.deviceCacheBytes() != 16777216) { return 4; }\n"
+        "        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) 4194304);\n"
+        "        if (b.handle() != ha) { return 1; }\n"
+        "        if (Device.deviceAllocationCount() - logical0 != 2) { return 2; }\n"
+        "        if (Device.deviceRawAllocationCount() - raw0 != 1) { return 3; }\n"
+        "        b.free();\n"
+        "        Device.deviceCacheFlush();\n"
+        "        if (Device.deviceCacheBytes() != 0) { return 5; }\n"
+        "        Device.setDeviceCache(false);\n"
+        "        int64 raw1 = Device.deviceRawAllocationCount();\n"
+        "        KernelBuffer<float32> c = heap KernelBuffer<float32>((uint64) 4194304);\n"
+        "        c.free();\n"
+        "        KernelBuffer<float32> d = heap KernelBuffer<float32>((uint64) 4194304);\n"
+        "        if (Device.deviceRawAllocationCount() - raw1 != 2) { return 6; }\n"
+        "        d.free();\n"
+        "        Device.setDeviceCache(true);\n"
+        "        return 0;\n"), 0);
+}
+
+// A reused vulkan block holds the new kernel's results.
+TEST(XpuBufferCache, aReusedVulkanBlockHoldsTheNewKernelsResults) {
+    CAJETA_SKIP_IF_NO_VULKAN();
+    EXPECT_EQ(runOnVulkan(
+        "        KernelStream s #= KernelStream.current();\n"
+        "        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) 65536);\n"
+        "        int64 ha = a.handle();\n"
+        "        fill.launch(s, grid: [256], block: [256])(a, 1.0f);\n"
+        "        s.sync();\n"
+        "        a.free();\n"
+        "        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) 65536);\n"
+        "        if (b.handle() != ha) { return 1; }\n"
+        "        fill.launch(s, grid: [256], block: [256])(b, 2.0f);\n"
+        "        s.sync();\n"
+        "        float32[] out = heap float32[65536];\n"
+        "        b.download(out);\n"
+        "        int32 i = 0;\n"
+        "        while (i < 65536) {\n"
+        "            if (out[i] != 2.0f) { return 10; }\n"
+        "            i = i + 1;\n"
+        "        }\n"
+        "        b.free();\n"
+        "        return 0;\n"), 0);
+}
+
+// A block freed with a dispatch still queued on it is reused, and an upload to its
+// new owner lands after that dispatch: the batch is flushed before the host writes.
+TEST(XpuBufferCache, anUploadToAReusedVulkanBlockLandsAfterTheQueuedDispatch) {
+    CAJETA_SKIP_IF_NO_VULKAN();
+    EXPECT_EQ(runOnVulkan(
+        "        KernelStream s #= KernelStream.current();\n"
+        "        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) 65536);\n"
+        "        int64 ha = a.handle();\n"
+        "        C.fillInto(s, a, 1.0f);\n"
+        "        a.free();\n"
+        "        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) 65536);\n"
+        "        if (b.handle() != ha) { return 1; }\n"
+        "        float32[] threes = heap float32[65536];\n"
+        "        int32 i = 0;\n"
+        "        while (i < 65536) { threes[i] = 3.0f; i = i + 1; }\n"
+        "        b.upload(threes);\n"
+        "        s.sync();\n"
+        "        float32[] out = heap float32[65536];\n"
+        "        b.download(out);\n"
+        "        i = 0;\n"
+        "        while (i < 65536) {\n"
+        "            if (out[i] != 3.0f) { return 10; }\n"
+        "            i = i + 1;\n"
+        "        }\n"
+        "        b.free();\n"
+        "        return 0;\n"), 0);
+}
+
+// A block cached on one backend is not served to another, and a flush returns
+// each block to the backend it came from.
+TEST(XpuBufferCache, aBlockCachedOnOneBackendIsNotServedToAnother) {
+    CAJETA_SKIP_IF_NO_HIP();
+    CAJETA_SKIP_IF_NO_VULKAN();
+    ASSERT_EQ(runOnVulkan(
+        "        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) 4194304);\n"
+        "        a.free();\n"
+        "        if (Device.deviceCacheBytes() != 16777216) { return 1; }\n"
+        "        return 0;\n"), 0);
+    EXPECT_EQ(runOn(cajeta::xpu::Backend::Amdgpu,
+        "        int64 raw0 = Device.deviceRawAllocationCount();\n"
+        "        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) 4194304);\n"
+        "        if (Device.deviceRawAllocationCount() - raw0 != 1) { return 1; }\n"
+        "        b.free();\n"
+        "        Device.deviceCacheFlush();\n"
+        "        if (Device.deviceCacheBytes() != 0) { return 3; }\n"
+        "        return 0;\n", /*flushFirst=*/false), 0);
+    EXPECT_EQ(runOnVulkan(
+        "        KernelStream s #= KernelStream.current();\n"
+        "        KernelBuffer<float32> c = heap KernelBuffer<float32>((uint64) 65536);\n"
+        "        fill.launch(s, grid: [256], block: [256])(c, 5.0f);\n"
+        "        s.sync();\n"
+        "        float32[] out = heap float32[65536];\n"
+        "        c.download(out);\n"
+        "        if (out[0] != 5.0f || out[65535] != 5.0f) { return 1; }\n"
+        "        c.free();\n"
         "        return 0;\n"), 0);
 }
