@@ -247,6 +247,22 @@ operands' values there and the bound column and row values.
 - **6.14** `RowChain` and `RowChain2` keep compiling with their one-value pieces: a chain over
   one operand is a chain over cells of one operand and gives the same bits.
 
+**Proposed amendments to 6.6, 6.9, 6.10 and 6.12 (drafted 2026-12-25, awaiting Julian's
+approval; plan 10.2.1.5.5 and 10.2.1.5.6).**
+
+- **6.6a** When a chain binds one value for the run, it is a host float32 or a one-element
+  device buffer. The cross-entropy VJP's cotangent is the second: reading it back to pass it
+  as a number would stop the stream.
+- **6.9a** When a chain declares row outputs, a row stage of its own gives them, once a row. It
+  sees the reduce stages' results and the bound row values, and it may read the operands at one
+  place in the row that it names, as the cross-entropy loss reads its target's logit.
+- **6.10a** When a chain has no reduce stage, an entry stage takes its place: once a row, or
+  once an element where that is the faster form, it turns the bound row values and the run's
+  value into at most four results, and the finish receives them with each cell.
+- **6.12a** When an entry stage reads row values, each of its two row buffers may hold up to
+  four values a row. The cosine VJP reads a cotangent and three saved values. The other limits
+  of 6.12 stand.
+
 A stage is written against the cell, not against buffers. The layer norm input VJP, with the
 cell (g, x), the column value w and the row values (mean, 1/std):
 
