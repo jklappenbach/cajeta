@@ -220,6 +220,55 @@ A chain is several patterns compiled into one kernel that makes one pass over th
 - **6.4** When the library cannot fuse a chain on a device, the build says so and names the
   stage; it does not fall back silently to separate launches.
 
+**Chains over cells (draft 2026-12-25, awaiting approval; plan 10.2.1.5).** A row chain today
+reads one operand. ml's row kernels read up to three operands at an element, values bound a
+column (a weight, a bias), values bound a row (a saved mean, a target), keep up to three sums in
+one pass, and some write a value a row. A cell is what a stage sees at one element: the
+operands' values there and the bound column and row values.
+
+- **6.5** When a chain declares several operands of one shape, each stage's lift and the finish
+  receive all their values at the element.
+- **6.6** When a chain binds a value a column, a value a row or one value for the run, each
+  stage and the finish receive it with the cell.
+- **6.7** A stage says how many operands, column values and row values it reads, as an epilogue
+  does (17.9.5). What no stage reads is not loaded and is not passed to the run.
+- **6.8** When a reduce stage keeps several partials, they are reduced in the same pass under
+  one order contract, and the stages after it see all of them.
+- **6.9** When a chain declares row outputs, the finish writes one or more values a row to each,
+  with or without the output an element.
+- **6.10** When a chain has no reduce stage, the finish runs once an element with the cell: a
+  map with bound column and row values.
+- **6.11** A chain over cells reads through `Rows`, and through `Axis` with a run as the row.
+- **6.12** A cell holds at most three operands, two column values and two row values, and a
+  stage keeps at most four partials. Past that the build refuses the chain naming the limit.
+- **6.13** Each of ml's row kernels is one chain over cells and passes 6.3: the L2 row VJP,
+  layer norm with its saved statistics and its input VJP, the softmax VJP, cross-entropy rows
+  and their VJP, the cosine rows and their VJP, the mean of rows, the max VJP along an axis.
+- **6.14** `RowChain` and `RowChain2` keep compiling with their one-value pieces: a chain over
+  one operand is a chain over cells of one operand and gives the same bits.
+
+A stage is written against the cell, not against buffers. The layer norm input VJP, with the
+cell (g, x), the column value w and the row values (mean, 1/std):
+
+```cajeta
+public final class LayerBackSums {                     // reduce stage: sum dxh, sum dxh xhat
+    @Device public static uint32 operands() { return 2; }
+    @Device public static uint32 columns() { return 1; }
+    @Device public static uint32 rowValues() { return 2; }
+    @Device public static uint32 partials() { return 2; }
+    @Device public static Vector<float32,4> identity() { return Cells.zero(); }
+    @Device public static Vector<float32,4> lift(Vector<float32,4> cell, Vector<float32,4> bound, int64 i) {
+        float32 dxh = cell.x * bound.x;
+        return Cells.of(dxh, dxh * ((cell.y - bound.z) * bound.w));
+    }
+    @Device public static Vector<float32,4> combine(Vector<float32,4> a, Vector<float32,4> b) { return a + b; }
+}
+CellChain<reduce: LayerBackSums, map: LayerBackOut> back;
+```
+
+`cell` holds the operands in the order the run takes them, `bound` holds the column values in
+x and y and the row values in z and w, and `i` is the element's place in its row.
+
 ## 7. Operations, plans and counted lists
 
 An operation is a named chain. It is called in two steps.
