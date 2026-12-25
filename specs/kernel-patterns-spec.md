@@ -220,7 +220,7 @@ A chain is several patterns compiled into one kernel that makes one pass over th
 - **6.4** When the library cannot fuse a chain on a device, the build says so and names the
   stage; it does not fall back silently to separate launches.
 
-**Chains over cells (draft 2026-12-25, awaiting approval; plan 10.2.1.5).** A row chain today
+**Chains over cells (approved 2026-12-25, Julian; plan 10.2.1.5).** A row chain today
 reads one operand. ml's row kernels read up to three operands at an element, values bound a
 column (a weight, a bias), values bound a row (a saved mean, a target), keep up to three sums in
 one pass, and some write a value a row. A cell is what a stage sees at one element: the
@@ -841,7 +841,10 @@ Unit 18).
 - **17.2.3** When an operand sits inside a larger tensor (attention heads in batch x heads x
   rows x cols), its view is bound with the strides and the product reads and writes in place.
 - **17.2.4** Orientation, batch form and strides are resolved when the kernel is built (3.1).
-  The tile has no layout switch at run time.
+  The tile has no layout switch at run time. A member built for one backend may pick its walk
+  at run time where a measured behaviour of that backend's driver needs it; the member's
+  comment names the measurement, and the other backends keep the member without the switch.
+  (Amended by Julian 2026-12-25 for the vulkan 64 x 64 tile.)
 
 **17.3 Elements.**
 
