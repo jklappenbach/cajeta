@@ -122,7 +122,12 @@ namespace cajeta {
                                 // getActiveModule(), honoring outer substitutions.
                                 CajetaTypePtr argType = CajetaType::fromContext(targ->typeType(), nullptr);
                                 if (!argType) {
-                                    throw "unresolved template argument in `new`";
+                                    throw Exception(
+                                        "unresolved type '" + targ->typeType()->getText()
+                                            + "' as a type argument of a creator",
+                                        "CAJETA_ERROR_UNRESOLVED_TYPE", std::string(),
+                                        (int) targ->getStart()->getLine(),
+                                        (int) targ->getStart()->getCharPositionInLine() + 1);
                                 }
                                 typeArguments.push_back(argType);
                                 if (targ->REFERENCE() != nullptr) {

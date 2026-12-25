@@ -303,6 +303,11 @@ namespace cajeta {
                 throw Exception(
                     "@Instantiate on " + owner + ": '" + entry + "': " + why,
                     "CAJETA_ERROR_INSTANTIATE_LIST");
+            } catch (Exception& e) {
+                if (e.getErrorId() != "CAJETA_ERROR_UNRESOLVED_TYPE") throw;
+                throw Exception(
+                    "@Instantiate on " + owner + ": '" + entry + "': " + e.getMessage(),
+                    "CAJETA_ERROR_INSTANTIATE_LIST");
             }
             if (!type) {
                 throw Exception(
