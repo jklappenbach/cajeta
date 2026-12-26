@@ -73,3 +73,42 @@ TEST(XpuManifestLds, theFigureIsNotScannedFromTheJsonOnEveryLookup) {
     EXPECT_EQ(sum, 20000u * 512u);
     EXPECT_LT(s, 1.0) << "20000 lookups took " << s << " s";
 }
+
+// A site's record is kept by its name's address; the bytes there are the identity.
+TEST(XpuManifestLds, anAddressHoldingAnotherNameReadsThatKernelsFigure) {
+    static const std::string a = manifest(256);
+    static const std::string b = manifest(768);
+    __cajeta_xpu_register_kernel_manifest("ldsProbeSiteA", kBackend, "probe", a.data(), a.size());
+    __cajeta_xpu_register_kernel_manifest("ldsProbeSiteB", kBackend, "probe", b.data(), b.size());
+    char name[32];
+    std::strcpy(name, "ldsProbeSiteA");
+    ASSERT_EQ(__cajeta_xpu_kernel_manifest_lds(name, kBackend), 256u);
+    ASSERT_EQ(__cajeta_xpu_kernel_manifest_lds(name, kBackend), 256u);
+    std::strcpy(name, "ldsProbeSiteB");
+    EXPECT_EQ(__cajeta_xpu_kernel_manifest_lds(name, kBackend), 768u);
+    EXPECT_EQ(__cajeta_xpu_kernel_manifest_lds(name, kBackend + 1), 0u);
+    EXPECT_EQ(__cajeta_xpu_kernel_manifest_lds(name, kBackend), 768u);
+}
+
+// A templated kernel's name runs to 218 characters, and every GPU launch looks its figure up.
+TEST(XpuManifestLds, aLongNameIsNotHashedOnEveryLookup) {
+    static const std::string json = manifest(512);
+    static const std::string longName = "ldsProbeLong" + std::string(200, 'n');
+    __cajeta_xpu_register_kernel_manifest("ldsProbeS", kBackend, "probe", json.data(), json.size());
+    __cajeta_xpu_register_kernel_manifest(longName.c_str(), kBackend, "probe", json.data(), json.size());
+    auto cost = [](const char* name) {
+        double best = 1e9;
+        for (int pass = 0; pass < 7; pass++) {
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t sum = 0;
+            for (int i = 0; i < 100000; i++) sum += __cajeta_xpu_kernel_manifest_lds(name, kBackend);
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            EXPECT_EQ(sum, 100000u * 512u);
+            if (s < best) best = s;
+        }
+        return best;
+    };
+    const double shortCost = cost("ldsProbeS");
+    const double longCost = cost(longName.c_str());
+    EXPECT_LT(longCost, 2.5 * shortCost) << "short " << shortCost * 1e4 << " ns, long " << longCost * 1e4 << " ns";
+}

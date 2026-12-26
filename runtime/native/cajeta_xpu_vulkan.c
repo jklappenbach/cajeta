@@ -165,6 +165,36 @@ uint32_t __cajeta_xpu_vk_spv_missing_capability(const uint32_t* w, size_t nwords
     return 6022;
 }
 
+// The bindings a module's instructions reference: names, decorations, the entry point's interface and a
+// variable's own declaration are not uses. A module the scan cannot read uses every binding.
+uint64_t __cajeta_xpu_vk_spv_used_mask(const uint32_t* w, size_t nwords) {
+    if (!w || nwords < 6 || w[0] != 0x07230203u) return ~0ull;
+    const uint32_t bound = w[3];
+    if (bound == 0 || bound > (1u << 22)) return ~0ull;
+    uint32_t* bind = (uint32_t*) calloc(bound, sizeof(uint32_t));   // binding + 1
+    if (!bind) return ~0ull;
+    uint64_t mask = 0;
+    int bad = 0;
+    for (size_t i = 5; i < nwords;) {
+        const uint32_t op = w[i] & 0xFFFFu, wc = w[i] >> 16;
+        if (wc == 0 || i + wc > nwords) { bad = 1; break; }
+        const uint32_t* a = &w[i];
+        if (op == 71) {                                             // OpDecorate
+            if (wc >= 4 && a[2] == 33 && a[1] < bound) {
+                if (a[3] >= 64) bad = 1;
+                bind[a[1]] = a[3] + 1;
+            }
+        } else if (op != 3 && op != 5 && op != 6 && op != 7 && op != 15 && op != 72) {
+            // OpSource, OpName, OpMemberName, OpString, OpEntryPoint and OpMemberDecorate name an id without using it.
+            for (uint32_t k = op == 59 ? 4 : 1; k < wc; ++k)
+                if (a[k] < bound && bind[a[k]]) mask |= 1ull << ((bind[a[k]] - 1) & 63u);
+        }
+        i += wc;
+    }
+    free(bind);
+    return bad ? ~0ull : mask;
+}
+
 #if defined(CAJETA_RT_HAS_VULKAN)
 #include <vulkan/vulkan.h>
 
@@ -3589,6 +3619,7 @@ struct caj_vk_pipe {
     int n;
     uint8_t kinds[64];
     uint64_t writesMask;   // bindings the kernel can store through (bit i)
+    uint64_t usedMask;     // bindings the kernel references at all (bit i)
     VkShaderModule module;
     VkDescriptorSetLayout setLayout;
     VkPipelineLayout pipeLayout;
@@ -3707,6 +3738,7 @@ static struct caj_vk_pipe* caj_vk_pipe_get(
     memcpy(P->kinds, kinds, (size_t) n);
     P->writesMask = caj_vk_spv_written_mask((const uint32_t*) spirv,
                                             (size_t) (len / 4));
+    P->usedMask = __cajeta_xpu_vk_spv_used_mask((const uint32_t*) spirv, (size_t) (len / 4));
 
     capMissing = __cajeta_xpu_vk_spv_missing_capability(
         (const uint32_t*) spirv, (size_t) (len / 4), g_xpu_vk.caps, &capName);
@@ -3866,15 +3898,18 @@ static struct {
 
 static int caj_vk_marshal_writes(VkDescriptorSet descSet,
                                  const int64_t* bindings,
-                                 const uint8_t* kinds, int n, int noteBound) {
+                                 const uint8_t* kinds, int n, uint64_t used, int noteBound) {
     memset(g_vk_ws.writes, 0, sizeof(g_vk_ws.writes[0]) * n);
     memset(g_vk_ws.imgInfos, 0, sizeof(g_vk_ws.imgInfos[0]) * n);
     memset(g_vk_ws.accelInfos, 0, sizeof(g_vk_ws.accelInfos[0]) * n);
     memset(g_vk_ws.rngIsBuf, 0, sizeof(g_vk_ws.rngIsBuf[0]) * n);
     g_vk_ws.sawImage = 0;
     g_vk_ws.sawArray = 0;
+    uint32_t nw = 0;
     for (int i = 0; i < n; ++i) {
-        VkWriteDescriptorSet* w = &g_vk_ws.writes[i];
+        // The layout keeps an unreferenced buffer's binding; its descriptor may stay unwritten.
+        if (kinds[i] == CAJ_VKB_BUFFER && !((used >> i) & 1u)) continue;
+        VkWriteDescriptorSet* w = &g_vk_ws.writes[nw++];
         w->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w->dstSet = descSet;
         w->dstBinding = (uint32_t) i;
@@ -3943,8 +3978,7 @@ static int caj_vk_marshal_writes(VkDescriptorSet descSet,
             if (noteBound) caj_vk_bound_note((void*) r->buffer);
         }
     }
-    g_xpu_vk.vkUpdateDescriptorSets(g_xpu_vk.device, (uint32_t) n,
-                                    g_vk_ws.writes, 0, NULL);
+    if (nw) g_xpu_vk.vkUpdateDescriptorSets(g_xpu_vk.device, nw, g_vk_ws.writes, 0, NULL);
     return 1;
 }
 
@@ -4269,7 +4303,7 @@ static int caj_vk_launch_batched(struct caj_vk_pipe* P,
         if (!caj_vk_batch_begin()) return 0;
         if (!caj_vk_batch_alloc_set(P->setLayout, &ds)) return 0;
     }
-    if (!caj_vk_marshal_writes(ds, bindings, kinds, n, /*noteBound=*/1))
+    if (!caj_vk_marshal_writes(ds, bindings, kinds, n, P->usedMask, /*noteBound=*/1))
         return 0;
     if (g_vk_elide < 0) g_vk_elide = getenv("CAJETA_XPU_VK_NOELIDE") ? 0 : 1;
     int needSync;
@@ -4441,7 +4475,7 @@ static int caj_vk_launch_eager(struct caj_vk_pipe* P,
         if (g_xpu_vk.vkAllocateDescriptorSets(g_xpu_vk.device, &dsai, &descSet)
                 != VK_SUCCESS) goto done;
     }
-    if (!caj_vk_marshal_writes(descSet, bindings, kinds, n, /*noteBound=*/0))
+    if (!caj_vk_marshal_writes(descSet, bindings, kinds, n, P->usedMask, /*noteBound=*/0))
         goto done;
 
     {

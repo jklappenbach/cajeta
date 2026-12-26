@@ -27,7 +27,7 @@
 
 struct caj_kres {
     const char* key;                  // the launch site's name pointer
-    char name[128];                   // ... and what it pointed at, verified per hit
+    char name[232];                   // ... and what it pointed at, verified per hit
     unsigned gen;                     // g_xpu_registry_gen this was resolved at
     struct cajeta_xpu_module* mod;    // the CUDA module entry, or NULL
     struct cajeta_kparams* kp;

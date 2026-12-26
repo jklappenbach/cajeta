@@ -1242,7 +1242,7 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
             break;
         }
     }
-    char variantName[128];
+    char variantName[300];
     const char* launchName = kernelName;
     if (asSoftware) {
         snprintf(variantName, sizeof(variantName), "%s$sw", kernelName);
@@ -1265,7 +1265,7 @@ static void cajeta_xpu_launch_vulkan(const char* kernelName,
     int declaredWave = found.wave;
     const int virtualWave = declaredWave >= 2 ? declaredWave
                                               : caj_vk_pt_needs_wave(launchName, rung, blockX, blockY, blockZ);
-    char virtualName[160];
+    char virtualName[300];
     __atomic_store_n(&caj_vk_last_virtual, 0, __ATOMIC_RELEASE);
     if (virtualWave >= 2) {
         const char* force = getenv("CAJETA_XPU_VK_FORCE_SUBGROUP");
@@ -2025,13 +2025,49 @@ struct caj_xpu_lds_slot {
 };
 static struct caj_xpu_lds_slot g_xpu_lds_slots[CAJ_XPU_LDS_SLOTS];
 
+// The figure a launch site's name read last, verified by its bytes: a hit hashes no name.
+struct caj_xpu_lds_site {
+    const char* key;
+    char name[232];
+    int32_t backend;
+    uint32_t gen;                    // g_xpu_manifest_gen when filled
+    uint64_t lds;
+    uint64_t laneLds[3];
+};
+#define CAJ_XPU_LDS_SITES 1024   // a power of two
+static struct caj_xpu_lds_site g_xpu_lds_sites[CAJ_XPU_LDS_SITES];
+
+// The site record `name` hashes to by its address.
+static struct caj_xpu_lds_site* caj_xpu_lds_site_of(const char* name) {
+    uintptr_t h = (uintptr_t) name;
+    h ^= h >> 17; h *= (uintptr_t) 0x9E3779B97F4A7C15ull; h ^= h >> 29;
+    return &g_xpu_lds_sites[(unsigned) h & (CAJ_XPU_LDS_SITES - 1)];
+}
+
+// `lds` less the lane arrays `laneMap` says a device keeps out of shared memory.
+static uint64_t caj_xpu_lds_less_lanes(uint64_t lds, const uint64_t lane[3], uint32_t laneMap) {
+    for (int i = 0; i < 3; i++)
+        if ((laneMap & (1u << i)) && lane[i] <= lds) lds -= lane[i];
+    return lds;
+}
+
 // The static shared-memory bytes `name`'s manifest records on `backend`, or 0; a virtual
-// variant ("k$v64") reads its kernel's record. Cached by name until the next registration.
+// variant ("k$v64") reads its kernel's record. Kept by site, then by name, until the next registration.
 static uint64_t caj_xpu_manifest_lds(const char* name, int backend) {
-    size_t n = strcspn(name, "$");
-    if (n >= sizeof(CAJ_MANIFEST(0)->name)) return 0;
     const uint32_t laneMap = backend == CAJ_XPU_VULKAN ? (uint32_t) __cajeta_xpu_vk_lane_map() : 0u;
     uint64_t lane[3] = {0, 0, 0};
+    struct caj_xpu_lds_site* site = caj_xpu_lds_site_of(name);
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    if (site->key == name && site->backend == backend && site->gen == g_xpu_manifest_gen
+            && strcmp(site->name, name) == 0) {
+        const uint64_t kept = site->lds;
+        memcpy(lane, site->laneLds, sizeof(lane));
+        pthread_mutex_unlock(&g_xpu_cuda_lock);
+        return caj_xpu_lds_less_lanes(kept, lane, laneMap);
+    }
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
+    size_t n = strcspn(name, "$");
+    if (n >= sizeof(CAJ_MANIFEST(0)->name)) return 0;
     uint64_t h = 1469598103934665603ULL ^ (uint64_t) (uint32_t) backend;
     for (size_t i = 0; i < n; i++) h = (h ^ (unsigned char) name[i]) * 1099511628211ULL;
     struct caj_xpu_lds_slot* slot = &g_xpu_lds_slots[h % CAJ_XPU_LDS_SLOTS];
@@ -2055,10 +2091,17 @@ static uint64_t caj_xpu_manifest_lds(const char* name, int backend) {
         slot->lds = v;
         memcpy(slot->laneLds, lane, sizeof(lane));
     }
+    const size_t full = strlen(name);
+    if (full < sizeof(site->name)) {
+        site->key = name;
+        memcpy(site->name, name, full + 1);
+        site->backend = backend;
+        site->gen = g_xpu_manifest_gen;
+        site->lds = v;
+        memcpy(site->laneLds, lane, sizeof(lane));
+    }
     pthread_mutex_unlock(&g_xpu_cuda_lock);
-    for (int i = 0; i < 3; i++)
-        if ((laneMap & (1u << i)) && lane[i] <= v) v -= lane[i];
-    return v;
+    return caj_xpu_lds_less_lanes(v, lane, laneMap);
 }
 
 // The static shared-memory bytes `kernelName`'s manifest records on `backend`, or 0.
