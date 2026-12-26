@@ -263,6 +263,21 @@ operands' values there and the bound column and row values.
   four values a row. The cosine VJP reads a cotangent and three saved values. The other limits
   of 6.12 stand.
 
+**Proposed 2026-12-26, awaiting Julian's approval (plan 10.2.1.5.7 and 10.2.1.6).** Two
+kernels of ml do not fit the chain above. The max VJP writes the cotangent at the first element
+equal to the run's largest: as a chain it reads the run twice, once to find the place and once to
+write, and trails the hand kernel's one pass by up to 1.27 on a GPU and 4 on the cpu. Batch
+norm's row is a channel of an n x c x hw block, which no view reaches.
+
+- **6.15** When a chain has no reduce stage, its finish may carry up to four partials along the
+  row. It receives them with each cell, in element order, and gives them back with the value.
+  Such a row runs in one lane and is not split.
+- **6.16** When a chain reads through `Channels` over a block of n x c x hw elements, row j is
+  the n x hw elements of channel j in storage order, under the same order contract as `Rows`.
+- **6.17** When a chain of two reduce stages splits a long row, each slice runs both stages on
+  its own elements, and the second stage's `join` merges two slices' results given how many
+  elements each covers. A second stage without a `join` is not split.
+
 A stage is written against the cell, not against buffers. The layer norm input VJP, with the
 cell (g, x), the column value w and the row values (mean, 1/std):
 
