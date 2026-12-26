@@ -247,8 +247,8 @@ operands' values there and the bound column and row values.
 - **6.14** `RowChain` and `RowChain2` keep compiling with their one-value pieces: a chain over
   one operand is a chain over cells of one operand and gives the same bits.
 
-**Proposed amendments to 6.6, 6.9, 6.10 and 6.12 (drafted 2026-12-25, awaiting Julian's
-approval; plan 10.2.1.5.5 and 10.2.1.5.6).**
+**Amendments to 6.6, 6.9, 6.10 and 6.12 (approved 2026-12-25, Julian; plan 10.2.1.5.5 and
+10.2.1.5.6).**
 
 - **6.6a** When a chain binds one value for the run, it is a host float32 or a one-element
   device buffer. The cross-entropy VJP's cotangent is the second: reading it back to pass it
