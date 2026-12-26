@@ -167,7 +167,7 @@ layout.
   `levelScan` (3), multi-segment mat-vecs (about 8), exact float sums (2). When one fails its
   gate, it stays a raw kernel behind the same operation interface.
 
-**Proposed 2026-12-26, awaiting Julian's approval (plan 10.2.1.7 and 10.2.1.9).** An optimizer
+**Approved 2026-12-26, Julian (plan 10.2.1.7 and 10.2.1.9).** An optimizer
 step updates a parameter and its state in one pass, and dropout writes its output and its mask.
 `Map` writes one output, so neither fits. `Update` is the pattern for them, and a user's own
 optimizer is one piece.
@@ -278,7 +278,7 @@ operands' values there and the bound column and row values.
   four values a row. The cosine VJP reads a cotangent and three saved values. The other limits
   of 6.12 stand.
 
-**Proposed 2026-12-26, awaiting Julian's approval (plan 10.2.1.5.7 and 10.2.1.6).** Two
+**Approved 2026-12-26, Julian (plan 10.2.1.5.7.1 and 10.2.1.6).** Two
 kernels of ml do not fit the chain above. The max VJP writes the cotangent at the first element
 equal to the run's largest: as a chain it reads the run twice, once to find the place and once to
 write, and trails the hand kernel's one pass by up to 1.27 on a GPU and 4 on the cpu. Batch
@@ -293,7 +293,7 @@ norm's row is a channel of an n x c x hw block, which no view reaches.
   its own elements, and the second stage's `join` merges two slices' results given how many
   elements each covers. A second stage without a `join` is not split.
 
-**Amendments to 6.7 and 6.14 (proposed 2026-12-26; plan 10.2.1.5.9).** `RowChain` and
+**Amendments to 6.7 and 6.14 (approved 2026-12-26, Julian; plan 10.2.1.5.9).** `RowChain` and
 `RowChain2` as fronts over chains over cells keep every bit but one form's: on a cpu the
 two-stage row chain (softmax) joins 16 lane partials where it joined in element order. Its
 last bits change on a cpu, inside `Stable`, which has always allowed a device its own shape.
