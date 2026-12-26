@@ -354,14 +354,32 @@ bool holdsVectorValue(llvm::Function& f) {
     return false;
 }
 
+// Is `in` a compare of a lane read out of a vector?
+bool comparesALane(llvm::Instruction& in) {
+    return llvm::isa<llvm::FCmpInst>(in) && !in.getType()->isVectorTy()
+           && llvm::any_of(in.operands(), [](llvm::Value* op) { return llvm::isa<llvm::ExtractElementInst>(op); });
+}
+
+// Does `in` put a chosen value beside another chosen value? A splat repeats one.
+bool putsChosenLanes(llvm::Instruction& in) {
+    auto chosen = [](llvm::Value* v) { return llvm::isa<llvm::PHINode>(v) || llvm::isa<llvm::SelectInst>(v); };
+    auto* put = llvm::dyn_cast<llvm::InsertElementInst>(&in);
+    auto* beside = put ? llvm::dyn_cast<llvm::InsertElementInst>(put->getOperand(0)) : nullptr;
+    return beside && chosen(put->getOperand(1)) && chosen(beside->getOperand(1))
+           && put->getOperand(1) != beside->getOperand(1);
+}
+
 // Does `f` compute on lanes read out of a vector and put a result back into one lane of
-// another? Reading lanes out to store or to broadcast does not count.
+// another, or compare them and put what they chose side by side? Reading lanes out to
+// store, to broadcast or to choose one number does not count.
 bool computesLaneByLane(llvm::Function& f) {
     auto arithmetic = [](llvm::Value* v) {
         auto* in = llvm::dyn_cast<llvm::Instruction>(v);
         return in && !in->getType()->isVectorTy()
                && (llvm::isa<llvm::BinaryOperator>(in) || llvm::isa<llvm::IntrinsicInst>(in));
     };
+    if (llvm::any_of(llvm::instructions(f), comparesALane) && llvm::any_of(llvm::instructions(f), putsChosenLanes))
+        return true;
     for (auto& in : llvm::instructions(f)) {
         if (!arithmetic(&in)) continue;
         if (llvm::none_of(in.operands(), [](llvm::Value* op) { return llvm::isa<llvm::ExtractElementInst>(op); }))

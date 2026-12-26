@@ -133,6 +133,87 @@ public class M {
 )CJ" + dots + "            i = i + 1;\n        }\n" + tail + "    }\n}\n";
 }
 
+/** Sixteen neighbouring columns, each keeping its first element equal to a target: lanes that are compared and chosen between, never added. */
+std::string carryingSource() {
+    std::string made, next, zero;
+    for (int l = 0; l < 16; ++l) {
+        const std::string n = std::to_string(l), sep = l ? ", " : "";
+        made += sep + "M.out(x[at + " + n + "L], t, M.cell(px[" + n + "]))";
+        next += sep + "M.next(x[at + " + n + "L], t, M.cell(px[" + n + "]))";
+        zero += sep + "0.0f";
+    }
+    return R"CJ(
+package test;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+public class M {
+    @Device
+    static Vector<float32,4> cell(float32 a) { return heap Vector<float32,4>(a, 0.0f, 0.0f, 0.0f); }
+    @Device
+    static float32 out(float32 v, float32 t, Vector<float32,4> c) {
+        if (c.x == 0.0f && v == t) { return t; }
+        return 0.0f;
+    }
+    @Device
+    static Vector<float32,4> carry(float32 v, float32 t, Vector<float32,4> c) {
+        if (v == t) { return M.cell(1.0f); }
+        return c;
+    }
+    @Device
+    static float32 next(float32 v, float32 t, Vector<float32,4> c) {
+        Vector<float32,4> j = M.carry(v, t, c);
+        return j.x;
+    }
+    @Kernel(targets = {"cpu"})
+    public static void sum(KernelBuffer<float32> y, KernelBuffer<float32> x, uint32 n, float32 t) {
+        Vector<float32,16> px = heap Vector<float32,16>()CJ" + zero + R"CJ();
+        uint32 i = 0;
+        while (i < n) {
+            int64 at = (int64) i * 16L;
+            Vector<float32,16> made = heap Vector<float32,16>()CJ" + made + ");\n"
+           "            px = heap Vector<float32,16>(" + next + ");\n" + R"CJ(
+            y.vstore(at, made);
+            i = i + 1;
+        }
+    }
+}
+)CJ";
+}
+
+/** Whole-vector squares, then a scan of the lanes for the largest: lanes are compared, and one number is chosen. */
+std::string scanSource() {
+    std::string scan;
+    for (int l = 0; l < 16; ++l) scan += "        if (acc[" + std::to_string(l) + "] > best) { best = acc[" + std::to_string(l) + "]; }\n";
+    std::string zero, all;
+    for (int l = 0; l < 16; ++l) { zero += l ? ", 0.0f" : "0.0f"; all += l ? ", best" : "best"; }
+    return R"CJ(
+package test;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+public class M {
+    @Kernel(targets = {"cpu"})
+    public static void sum(KernelBuffer<float32> y, KernelBuffer<float32> x, uint32 n) {
+        Vector<float32,16> acc = heap Vector<float32,16>()CJ" + zero + R"CJ();
+        uint32 i = 0;
+        while (i < n) {
+            Vector<float32,16> v = x.vload<16>((int64) i * 16L);
+            acc = acc + v * v;
+            i = i + 1;
+        }
+        float32 best = 0.0f;
+)CJ" + scan + "        Vector<float32,16> scale = heap Vector<float32,16>(" + all + R"CJ();
+        i = 0;
+        while (i < n) {
+            y.vstore((int64) i * 16L, x.vload<16>((int64) i * 16L) * scale);
+            i = i + 1;
+        }
+    }
+}
+)CJ";
+}
+
 /** Registers `sum` of `text` for the cpu in `host`; false when it did not register. */
 bool registerSum(const std::string& text, llvm::Module& host) {
     cajeta::Compiler compiler;
@@ -173,6 +254,22 @@ unsigned widestAdd() {
     return widest;
 }
 
+/** The widest float compare in the cpu wrapper of `carryingSource`; 0 when it did not register. */
+unsigned widestCompare() {
+    llvm::LLVMContext ctx;
+    llvm::Module host("xpu_lane_piece", ctx);
+    if (!registerSum(carryingSource(), host)) return 0;
+    unsigned widest = 0;
+    for (auto& f : host)
+        for (auto& in : llvm::instructions(f))
+            if (auto* c = llvm::dyn_cast<llvm::FCmpInst>(&in)) {
+                unsigned w = 1;
+                if (auto* v = llvm::dyn_cast<llvm::FixedVectorType>(c->getOperand(0)->getType())) w = v->getNumElements();
+                widest = std::max(widest, w);
+            }
+    return widest;
+}
+
 /** Float lanes in this host's widest vector register. */
 unsigned hostLanes() {
     const auto feats = llvm::sys::getHostCPUFeatures();
@@ -197,11 +294,27 @@ TEST(XpuCpuLanePieceWidth, withoutTheFoldTheAddsStayNarrow) {
     EXPECT_LT(widest, 8u);
 }
 
+/** Lanes compared and chosen between pack as lanes that are added do. */
+TEST(XpuCpuLanePieceWidth, lanesComparedByAPieceCompareAsWideAsTheHost) {
+    if (hostLanes() < 8) GTEST_SKIP() << "a cell of four is as wide as this host's vectors";
+    EXPECT_GE(widestCompare(), 8u) << "sixteen lanes compared one at a time";
+}
+
 /** Folding a kernel with no lane arithmetic only reorders it, which cost an int8 matmul 3.5%. */
 TEST(XpuCpuLanePieceWidth, aKernelOverWholeVectorsKeepsItsCode) {
     const std::string now = codeOf(wholeVectorSource());
     setenv("CAJETA_XPU_FAULT", "pack-before-folding", 1);
     const std::string before = codeOf(wholeVectorSource());
+    unsetenv("CAJETA_XPU_FAULT");
+    ASSERT_FALSE(now.empty());
+    EXPECT_TRUE(now == before) << "the fold changed a kernel it has nothing to give";
+}
+
+/** A scan over a vector's lanes chooses one number, so its kernel keeps its code. */
+TEST(XpuCpuLanePieceWidth, aScanForTheLargestLaneKeepsItsCode) {
+    const std::string now = codeOf(scanSource());
+    setenv("CAJETA_XPU_FAULT", "pack-before-folding", 1);
+    const std::string before = codeOf(scanSource());
     unsetenv("CAJETA_XPU_FAULT");
     ASSERT_FALSE(now.empty());
     EXPECT_TRUE(now == before) << "the fold changed a kernel it has nothing to give";
