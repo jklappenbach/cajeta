@@ -293,6 +293,20 @@ norm's row is a channel of an n x c x hw block, which no view reaches.
   its own elements, and the second stage's `join` merges two slices' results given how many
   elements each covers. A second stage without a `join` is not split.
 
+**Amendments to 6.7 and 6.14 (proposed 2026-12-26; plan 10.2.1.5.9).** `RowChain` and
+`RowChain2` as fronts over chains over cells keep every bit but one form's: on a cpu the
+two-stage row chain (softmax) joins 16 lane partials where it joined in element order. Its
+last bits change on a cpu, inside `Stable`, which has always allowed a device its own shape.
+Measured on proton against today's chain: 0.46 to 0.63 of the time at seven of eight shapes,
+1.09 at 4096x10.
+
+- **6.7a** A two-stage chain's finish says whether it `rests`: 1 when the second stage's lifts
+  may wait in the output for it, so an expensive lift runs once an element. Such a chain's
+  output is not one of its operands, unless the finish ignores the cell. A finish that answers
+  0 gets each lift computed again and may write over an operand.
+- **6.14a** When `RowChain2` runs on a cpu, its bits are those of a chain over cells, not those
+  of the in-order join it had. On a GPU, and for `RowChain` everywhere, the bits do not change.
+
 A stage is written against the cell, not against buffers. The layer norm input VJP, with the
 cell (g, x), the column value w and the row values (mean, 1/std):
 
