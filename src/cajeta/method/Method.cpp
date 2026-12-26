@@ -7,6 +7,7 @@
 #include "Method.h"
 #include "DefaultConstructorMethod.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/MDBuilder.h"
 #include <atomic>
 #include <functional>
 #include <unordered_set>
@@ -902,6 +903,12 @@ namespace cajeta {
         unsigned entryBytes = debug ? 40 : 32;
         auto scope = module->getScopeStack().peek();
         if (!scope) return;
+        // A formal the body never rebinds can only lose a title, so it joins the chain
+        // only when the word is nonzero; the rest stay armed on every call.
+        struct Arm { FieldPtr field; llvm::Value* entry; llvm::Value* obj; llvm::Function* dropFn; int bit; bool guarded; };
+        std::vector<Arm> arms;
+        uint64_t guardedBits = 0;
+        BlockPtr body = getBlock();
         int bit = -1;
         for (auto& formalParameter : parameterList) {
             if (!formalParameter || formalParameter->getName() == "this") {
@@ -947,13 +954,47 @@ namespace cajeta {
             llvm::Function* parentFn = builder->GetInsertBlock()->getParent();
             llvm::IRBuilder<> entryBuilder(&parentFn->getEntryBlock(),
                 parentFn->getEntryBlock().begin());
-            llvm::Value* entryPtr = entryBuilder.CreateAlloca(
+            llvm::AllocaInst* entryPtr = entryBuilder.CreateAlloca(
                 llvm::ArrayType::get(i8Ty, entryBytes));
+            entryPtr->setAlignment(llvm::Align(8));
             llvm::Value* obj = builder->CreateLoad(
                 ptrTy, pf->getOrCreateAllocation());
+            bool guarded = body && !nameReboundIn(body, formalParameter->getName());
+            if (guarded) guardedBits |= uint64_t(1) << bit;
+            arms.push_back({pf, entryPtr, obj, dropFn, bit, guarded});
+        }
+        if (arms.empty()) return;
+        llvm::Value* owned = nullptr;
+        if (guardedBits) {
+            owned = builder->CreateICmpNE(
+                builder->CreateAnd(word, llvm::ConstantInt::get(i64Ty, guardedBits)),
+                llvm::ConstantInt::get(i64Ty, 0), "formal_owned");
+        }
+        llvm::MDNode* rare = llvm::MDBuilder(ctx).createUnlikelyBranchWeights();
+        llvm::BasicBlock* done = nullptr;
+        for (auto& arm : arms) {
+            if (arm.guarded) {
+                // The readers of a lent formal's entry see its object and no title.
+                builder->CreateStore(arm.obj, arm.entry);
+                builder->CreateStore(llvm::ConstantInt::get(i8Ty, 0),
+                    builder->CreateConstInBoundsGEP1_64(i8Ty, arm.entry, 24));
+            }
+        }
+        for (auto& arm : arms) {
+            if (arm.guarded && !done) {
+                llvm::Function* fn = builder->GetInsertBlock()->getParent();
+                auto* push = llvm::BasicBlock::Create(ctx, "formal_owned_push", fn);
+                done = llvm::BasicBlock::Create(ctx, "formal_armed", fn);
+                builder->CreateCondBr(owned, push, done, rare);
+                builder->SetInsertPoint(push);
+            } else if (!arm.guarded && done) {
+                builder->CreateBr(done);
+                builder->SetInsertPoint(done);
+                done = nullptr;
+            }
             llvm::Value* flag = builder->CreateAnd(
                 builder->CreateLShr(word,
-                    llvm::ConstantInt::get(i64Ty, bit)),
+                    llvm::ConstantInt::get(i64Ty, arm.bit)),
                 llvm::ConstantInt::get(i64Ty, 1), "formal_title");
             if (debug) {
                 llvm::Constant* fileConst =
@@ -961,13 +1002,18 @@ namespace cajeta {
                         module->getSourcePath());
                 llvm::Constant* lineConst = llvm::ConstantInt::get(i32Ty, 0);
                 builder->CreateCall(pushFn,
-                    {entryPtr, obj, dropFn, fileConst, lineConst, flag});
+                    {arm.entry, arm.obj, arm.dropFn, fileConst, lineConst, flag});
             } else {
-                builder->CreateCall(pushFn, {entryPtr, obj, dropFn, flag});
+                builder->CreateCall(pushFn, {arm.entry, arm.obj, arm.dropFn, flag});
             }
-            pf->setDropEntry(entryPtr);
-            pf->setRuntimeConditionalOwner(true);
-            registerDropEntry(entryPtr);
+            arm.field->setDropEntry(arm.entry);
+            arm.field->setDropEntryGuarded(arm.guarded);
+            arm.field->setRuntimeConditionalOwner(true);
+            registerDropEntry(arm.entry, arm.guarded ? owned : nullptr);
+        }
+        if (done) {
+            builder->CreateBr(done);
+            builder->SetInsertPoint(done);
         }
     }
 
@@ -1250,30 +1296,41 @@ namespace cajeta {
         }
     }
 
+    void DropFrames::emitPops(CajetaModulePtr module, llvm::Function* popRun, const vector<Armed>& frame) {
+        auto* b = module->getBuilder();
+        auto& ctx = b->getContext();
+        for (auto it = frame.rbegin(); it != frame.rend();) {
+            llvm::Value* guard = it->guard;
+            if (!guard) {
+                b->CreateCall(popRun, {it->entry});
+                ++it;
+                continue;
+            }
+            llvm::Function* fn = b->GetInsertBlock()->getParent();
+            auto* pop = llvm::BasicBlock::Create(ctx, "formal_drop", fn);
+            auto* done = llvm::BasicBlock::Create(ctx, "formal_dropped", fn);
+            b->CreateCondBr(guard, pop, done, llvm::MDBuilder(ctx).createUnlikelyBranchWeights());
+            b->SetInsertPoint(pop);
+            for (; it != frame.rend() && it->guard == guard; ++it) b->CreateCall(popRun, {it->entry});
+            b->CreateBr(done);
+            b->SetInsertPoint(done);
+        }
+    }
+
     void DropFrames::emitTop(CajetaModulePtr module) {
         if (frames.empty() || frames.back().empty()) return;
         llvm::Function* popRun = module->getRuntimeFunction("__cajeta_drop_pop_run");
         if (!popRun) return;
-        auto* b = module->getBuilder();
-        auto& frame = frames.back();
-        for (auto it = frame.rbegin(); it != frame.rend(); ++it) {
-            b->CreateCall(popRun, {*it});
-        }
+        emitPops(module, popRun, frames.back());
     }
 
     void DropFrames::emitToDepth(CajetaModulePtr module, size_t keep) {
         if (frames.size() <= keep) return;
         llvm::Function* popRun = module->getRuntimeFunction("__cajeta_drop_pop_run");
         if (!popRun) return;
-        auto* b = module->getBuilder();
-        // Every entry in these frames has provably executed its runtime push on any
-        // path reaching here: codegen is linear and enclosing blocks ran in order.
-        for (size_t fi = frames.size(); fi > keep; --fi) {
-            auto& frame = frames[fi - 1];
-            for (auto it = frame.rbegin(); it != frame.rend(); ++it) {
-                b->CreateCall(popRun, {*it});
-            }
-        }
+        // Every entry in these frames has provably executed its push, or skipped it on
+        // its guard, on any path reaching here: codegen is linear and enclosing blocks ran in order.
+        for (size_t fi = frames.size(); fi > keep; --fi) emitPops(module, popRun, frames[fi - 1]);
     }
 
     void DropFrames::emitAll(CajetaModulePtr module) {

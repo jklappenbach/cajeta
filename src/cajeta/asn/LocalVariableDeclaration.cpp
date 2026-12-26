@@ -594,6 +594,22 @@ namespace cajeta {
         }
         return false;
     }
+    bool nameReboundIn(const AbstractSyntaxNodePtr& node, const std::string& name) {
+        if (!node) return false;
+        if (auto bop = dynamic_pointer_cast<BinaryOpExpression>(node)) {
+            auto& kids = bop->getChildren();
+            if (bop->isAssignment() && !kids.empty()) {
+                auto id = dynamic_pointer_cast<IdentifierExpression>(kids[0]);
+                if (id && id->getTextValue() == name) return true;
+            }
+        }
+        std::vector<AbstractSyntaxNodePtr> subs;
+        collectSubNodes(node, subs);
+        for (auto& child : subs) {
+            if (nameReboundIn(child, name)) return true;
+        }
+        return false;
+    }
     static bool nameReassignedOwned(const AbstractSyntaxNodePtr& node,
                                     const std::string& name) {
         return nameAssignedIn(node, name, true);

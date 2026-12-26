@@ -56,5 +56,7 @@ namespace cajeta {
     // Whether `name` is assigned under `node`; with `ownedShapedOnly`, by an RHS that may carry a title.
     bool nameAssignedIn(const AbstractSyntaxNodePtr& node, const std::string& name,
                         bool ownedShapedOnly);
+    /** True when `node` holds an assignment of any kind, compound ones included, whose target is `name`. */
+    bool nameReboundIn(const AbstractSyntaxNodePtr& node, const std::string& name);
 
 } // code

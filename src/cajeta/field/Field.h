@@ -48,6 +48,8 @@ namespace cajeta {
         bool runtimeConditionalOwner = false;
         // The drop entry may describe a DISPLACED value: compare before trusting.
         bool entryMayBeStale = false;
+        // The entry joins the chain only when the caller gave a title, so nothing may re-arm it.
+        bool dropEntryGuarded = false;
         llvm::Value* ifaceHome = nullptr;
         bool stackInstance = false;
         // The borrow-returning call this local came from, if any: `#local` is
@@ -228,6 +230,8 @@ namespace cajeta {
         // flag, forwarded slot bit), so a plain retaining store of it is loud.
         bool isRuntimeConditionalOwner() const { return runtimeConditionalOwner; }
         void setRuntimeConditionalOwner(bool v) { runtimeConditionalOwner = v; }
+        bool isDropEntryGuarded() const { return dropEntryGuarded; }
+        void setDropEntryGuarded(bool v) { dropEntryGuarded = v; }
         bool isEntryMayBeStale() const { return entryMayBeStale; }
         void setEntryMayBeStale(bool v) { entryMayBeStale = v; }
         // The entry-block body an interface local owns; its slot always points here.

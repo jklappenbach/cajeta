@@ -1937,6 +1937,10 @@ namespace cajeta {
                             llvm::Type* bodyTy = lhsCls->getLlvmType();
                             llvm::Value* activePtr = nullptr;
                             if (llvm::Value* entry = hf->getDropEntry()) {
+                                if (hf->isDropEntryGuarded()) {
+                                    throw Exception("interface formal `" + hf->getName()
+                                        + "` is rebound, but its drop entry was guarded", "CAJETA_ERROR_INTERNAL");
+                                }
                                 activePtr = builder->CreateInBoundsGEP(i8, entry,
                                     llvm::ConstantInt::get(i64, 24), "iface.active.ptr");
                                 llvm::Value* kindSlot = builder->CreateStructGEP(
@@ -2923,6 +2927,10 @@ namespace cajeta {
                                 FieldPtr dstField = sc->getField(lhsId->getTextValue());
                                 if (dstField && dstField->getDropEntry()
                                         && rhsVal && rhsVal->getType()->isPointerTy()) {
+                                    if (dstField->isDropEntryGuarded()) {
+                                        throw Exception("formal `" + dstField->getName()
+                                            + "` is rebound, but its drop entry was guarded", "CAJETA_ERROR_INTERNAL");
+                                    }
                                     // The re-arm, inline (release is cold). Drop entry layout:
                                     // obj @0, drop_fn @8, prev @16, active (i8) @24.
                                     auto& rc = *module->getLlvmContext();

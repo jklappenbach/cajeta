@@ -89,16 +89,19 @@ namespace cajeta {
     // Method owns one; a lambda body, lowered with no current method, owns its
     // own, and CajetaModule::getDropFrames answers whichever is being lowered.
     class DropFrames {
-        vector<vector<llvm::Value*>> frames;
+        // A guarded entry was pushed only when its i1 `guard` is set.
+        struct Armed { llvm::Value* entry; llvm::Value* guard; };
+        vector<vector<Armed>> frames;
+        void emitPops(CajetaModulePtr module, llvm::Function* popRun, const vector<Armed>& frame);
     public:
         void push() { frames.emplace_back(); }
         // Pop the top frame without emitting IR, after its drops or a terminator.
         void pop() { if (!frames.empty()) frames.pop_back(); }
         size_t count() const { return frames.size(); }
         // Register an owned local's DropEntry alloca into the current top frame.
-        void registerEntry(llvm::Value* entry) {
+        void registerEntry(llvm::Value* entry, llvm::Value* guard = nullptr) {
             if (frames.empty()) frames.emplace_back();
-            frames.back().push_back(entry);
+            frames.back().push_back({entry, guard});
         }
         // pop_run for the top frame, LIFO, at a block's normal closing `}`.
         void emitTop(CajetaModulePtr module);
@@ -551,7 +554,7 @@ namespace cajeta {
         void popDropFrame() { dropFrames.pop(); }
 
         // Register an owned local's DropEntry alloca into the current top frame.
-        void registerDropEntry(llvm::Value* entry) { dropFrames.registerEntry(entry); }
+        void registerDropEntry(llvm::Value* entry, llvm::Value* guard = nullptr) { dropFrames.registerEntry(entry, guard); }
 
         // Emit the top frame's drops in reverse order, at a block's normal
         // closing `}`. The frame is NOT popped — call popDropFrame() afterwards.
