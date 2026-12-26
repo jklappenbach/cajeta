@@ -198,7 +198,8 @@ namespace cajeta {
         size_t diWorstMethods = 0;
         std::string diWorst;
         for (size_t i = 0; i < pending.size(); ++i) {
-            auto& d = pending[i];
+            // A copy: completing it can append to `pending` and move the entry.
+            const DeferredInstantiation d = pending[i];
             ++diSeen;
             if (!d.templateClass || !d.target) continue;
             if (d.templateClass->isPlaceholder()) continue;
