@@ -307,7 +307,7 @@ Measured on proton against today's chain: 0.46 to 0.63 of the time at seven of e
 - **6.14a** When `RowChain2` runs on a cpu, its bits are those of a chain over cells, not those
   of the in-order join it had. On a GPU, and for `RowChain` everywhere, the bits do not change.
 
-**Proposed 2026-12-26, awaiting Julian's approval (plan 10.2.1.6).** 6.16 and 6.17 cover batch
+**Approved 2026-12-26, Julian (plan 10.2.1.6).** 6.16 and 6.17 cover batch
 norm's statistics and parameter gradients. Its other two kernels do not fit: the normalise reads
 gamma, beta, the mean and the variance of a channel from four buffers and writes both the output
 and the normalised input the gradient needs; the input gradient reads gamma, 1/std and the two
