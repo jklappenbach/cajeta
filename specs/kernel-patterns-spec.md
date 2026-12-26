@@ -167,6 +167,21 @@ layout.
   `levelScan` (3), multi-segment mat-vecs (about 8), exact float sums (2). When one fails its
   gate, it stays a raw kernel behind the same operation interface.
 
+**Proposed 2026-12-26, awaiting Julian's approval (plan 10.2.1.7 and 10.2.1.9).** An optimizer
+step updates a parameter and its state in one pass, and dropout writes its output and its mask.
+`Map` writes one output, so neither fits. `Update` is the pattern for them, and a user's own
+optimizer is one piece.
+
+- **4.17** `Update`: when the piece declares up to three states, element i of the target and of
+  each state is read, passed to the piece with the matching input, and written back in place.
+  The piece gives all the new values at once, as a chain's stage does (6.5).
+- **4.18** `Update`: when a run is given up to four tensors, one launch updates them all, each
+  with its own per-tensor numbers. The bits are those of one launch a tensor.
+- **4.19** `Update`: when a run binds a scale held on the device, every input is multiplied by
+  it, and a scale of 0 leaves the target and the states unchanged.
+- **4.20** Copy, fill and dtype conversion stay plain operations of the library. Each is one
+  kernel already, with no hand twins for a pattern to replace.
+
 ## 5. Contracts
 
 **5.1 Order.** Declared on every combine.
