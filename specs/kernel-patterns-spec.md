@@ -314,9 +314,11 @@ and the normalised input the gradient needs; the input gradient reads gamma, 1/s
 parameter gradients, again four buffers. An entry stage reads two and a map writes one output.
 
 - **6.10b** When a map over cells gives a second value an element, both are written in the one
-  launch, the second to a buffer of the first's shape.
-- **6.12b** An entry stage reads at most four row buffers. Its results are still at most four,
-  and the other limits of 6.12 and 6.12a stand.
+  launch, the second to a buffer of the first's shape. Such a map may also save one value a row
+  (6.9), as batch norm saves 1/std a channel.
+- **6.12b** An entry stage reads at most four row buffers. With three or four, each holds one
+  value a row, since the stage sees a row's values as two groups of four. Its results are still
+  at most four, and the other limits of 6.12 and 6.12a stand.
 - **6.16a** A map over cells reads through `Channels` as a chain does.
 
 A stage is written against the cell, not against buffers. The layer norm input VJP, with the
