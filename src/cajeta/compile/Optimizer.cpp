@@ -3,7 +3,9 @@
 
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
@@ -349,6 +351,32 @@ bool holdsVectorValue(llvm::Function& f) {
             for (llvm::Value* op : in.operands())
                 if (op->getType()->isVectorTy()) return true;
         }
+    return false;
+}
+
+// Does `f` compute on lanes read out of a vector and put a result back into one lane of
+// another? Reading lanes out to store or to broadcast does not count.
+bool computesLaneByLane(llvm::Function& f) {
+    auto arithmetic = [](llvm::Value* v) {
+        auto* in = llvm::dyn_cast<llvm::Instruction>(v);
+        return in && !in->getType()->isVectorTy()
+               && (llvm::isa<llvm::BinaryOperator>(in) || llvm::isa<llvm::IntrinsicInst>(in));
+    };
+    for (auto& in : llvm::instructions(f)) {
+        if (!arithmetic(&in)) continue;
+        if (llvm::none_of(in.operands(), [](llvm::Value* op) { return llvm::isa<llvm::ExtractElementInst>(op); }))
+            continue;
+        llvm::InsertElementInst* put = nullptr;
+        unsigned puts = 0;
+        for (llvm::User* u : in.users())
+            if (auto* i = llvm::dyn_cast<llvm::InsertElementInst>(u)) { put = i; ++puts; }
+        if (puts != 1) continue;
+        const bool broadcast = llvm::any_of(put->users(), [](llvm::User* u) {
+            auto* sh = llvm::dyn_cast<llvm::ShuffleVectorInst>(u);
+            return sh && sh->isZeroEltSplat();
+        });
+        if (!broadcast) return true;
+    }
     return false;
 }
 
@@ -806,6 +834,12 @@ void vectorizeFunction(llvm::Function& f, llvm::TargetMachine* tm,
     if (waveKernel)
         post.addPass(RetireScalarTwinsPass(kernelName.empty() ? f.getName() : kernelName,
                                            blockX));
+    // The packer must see lane arithmetic folded out of its vectors, one block a step.
+    // CAJETA_XPU_FAULT=pack-before-folding shows the defect: it packs each value instead.
+    if (!waveKernel && !xpu::xpuFault("pack-before-folding") && computesLaneByLane(f)) {
+        post.addPass(llvm::InstCombinePass());
+        post.addPass(llvm::SimplifyCFGPass());
+    }
     post.addPass(llvm::SLPVectorizerPass());
     post.addPass(llvm::InstCombinePass());
     post.addPass(llvm::SimplifyCFGPass());
