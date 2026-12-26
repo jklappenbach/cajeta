@@ -307,6 +307,18 @@ Measured on proton against today's chain: 0.46 to 0.63 of the time at seven of e
 - **6.14a** When `RowChain2` runs on a cpu, its bits are those of a chain over cells, not those
   of the in-order join it had. On a GPU, and for `RowChain` everywhere, the bits do not change.
 
+**Proposed 2026-12-26, awaiting Julian's approval (plan 10.2.1.6).** 6.16 and 6.17 cover batch
+norm's statistics and parameter gradients. Its other two kernels do not fit: the normalise reads
+gamma, beta, the mean and the variance of a channel from four buffers and writes both the output
+and the normalised input the gradient needs; the input gradient reads gamma, 1/std and the two
+parameter gradients, again four buffers. An entry stage reads two and a map writes one output.
+
+- **6.10b** When a map over cells gives a second value an element, both are written in the one
+  launch, the second to a buffer of the first's shape.
+- **6.12b** An entry stage reads at most four row buffers. Its results are still at most four,
+  and the other limits of 6.12 and 6.12a stand.
+- **6.16a** A map over cells reads through `Channels` as a chain does.
+
 A stage is written against the cell, not against buffers. The layer norm input VJP, with the
 cell (g, x), the column value w and the row values (mean, 1/std):
 
