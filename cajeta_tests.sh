@@ -1128,6 +1128,8 @@ elapsed=$((SECONDS - start_time))
 #   failed   = per-test `[  FAILED  ] Suite.test (N ms)` lines (the identifier
 #              form, not the `[  FAILED  ] N test,` count-summary which begins
 #              with a digit).
+#   suites   = `[  FAILED  ] Suite: SetUpTestSuite or TearDownTestSuite`, which
+#              gtest prints beside a SKIPPED line for each of the suite's tests.
 #   timeouts = synthetic `>>> TIMEOUT Suite.test ...` markers the worker wrote
 #              when `timeout` killed a test (exit 124/137).
 #   crashes  = synthetic `>>> CRASH Suite.test ...` markers for any other
@@ -1138,6 +1140,7 @@ total_failed=0
 failure_lines=()
 timeout_lines=()
 crash_lines=()
+broken_suites=()
 
 for ((s=0; s<shards; s++)); do
     out_file="$tmpdir/shard_${s}.out"
@@ -1200,6 +1203,10 @@ if [ "$WEIGHTED" != "0" ]; then
     fi
 fi
 
+while IFS= read -r line; do
+    [ -n "$line" ] && broken_suites+=("$line")
+done < <(sed -nE 's/^\[  FAILED  \] ([^ ]+): SetUpTestSuite or TearDownTestSuite$/\1/p' "$tmpdir"/shard_*.out 2>/dev/null | sort -u || true)
+
 num_timeouts=${#timeout_lines[@]}
 num_crashes=${#crash_lines[@]}
 # Anything discovered that neither passed, failed, timed out, nor crashed was
@@ -1218,6 +1225,14 @@ if [ ${#failure_lines[@]} -gt 0 ]; then
     echo
     echo "Failed tests:"
     for line in "${failure_lines[@]}"; do
+        echo "  $line"
+    done
+fi
+
+if [ ${#broken_suites[@]} -gt 0 ]; then
+    echo
+    echo "Suites that failed to set up or tear down (their tests count as skipped above):"
+    for line in "${broken_suites[@]}"; do
         echo "  $line"
     done
 fi
@@ -1264,7 +1279,7 @@ if [ -n "${KEEP_LOGS:-}" ]; then
     fi
 fi
 
-if [ "$total_failed" -gt 0 ] || [ "$num_timeouts" -gt 0 ] || [ "$num_crashes" -gt 0 ]; then
+if [ "$total_failed" -gt 0 ] || [ ${#broken_suites[@]} -gt 0 ] || [ "$num_timeouts" -gt 0 ] || [ "$num_crashes" -gt 0 ]; then
     exit 1
 fi
 

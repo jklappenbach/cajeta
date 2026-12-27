@@ -97,25 +97,28 @@ check "1.1.6 BATCH=0 units all count=1" "$allone" "1"
 # so the real executor path (run_suite_batch, fallback, aggregation) is exercised
 # without building or running the real 1.2GB cajeta_test. Test-name conventions
 # the stub honors: *CRASHME* -> segfault (exit 139, no completion line);
-# *FAILME* -> a gtest [ FAILED ] line; everything else passes.
+# *FAILME* -> a gtest [ FAILED ] line; NoSetUp.* -> skipped, as gtest does when a
+# suite's SetUpTestSuite throws; everything else passes.
 STUB="$TMP/cajeta_test_stub"
 cat > "$STUB" <<'STUBEOF'
 #!/bin/bash
 filter=""
 for a in "$@"; do case "$a" in --gtest_filter=*) filter="${a#--gtest_filter=}";; esac; done
 IFS=':' read -ra tlist <<< "$filter"
-pass=0; fails=()
+pass=0; fails=(); nosetup=0
 for t in "${tlist[@]}"; do
     [ -z "$t" ] && continue
     case "$t" in
         *CRASHME*) echo "[ RUN      ] $t"; exit 139 ;;   # no "ran." line -> batch fallback
         *FAILME*)  fails+=("$t") ;;
+        NoSetUp.*) nosetup=1; echo "[  SKIPPED ] $t (0 ms)" ;;
         *)         pass=$((pass+1)) ;;
     esac
 done
 for f in "${fails[@]}"; do echo "[  FAILED  ] $f (1 ms)"; done
 echo "[==========] ${#tlist[@]} tests from 1 test suite ran. (5 ms total)"
 echo "[  PASSED  ] $pass tests."
+[ "$nosetup" = 1 ] && echo "[  FAILED  ] NoSetUp: SetUpTestSuite or TearDownTestSuite" && exit 1
 [ ${#fails[@]} -gt 0 ] && exit 1
 exit 0
 STUBEOF
@@ -156,6 +159,14 @@ LF="$TMP/fail.txt"
 OUT="$(run_exec "$LF" 2 BATCH_MAX=8 || true)"
 fsum="$(sumline "$OUT")"
 check "2.1.2b 2 pass / 1 fail / 0 crash" "$fsum" "Passed: 2   Failed: 1   Timed out: 0   Crashed: 0   Skipped/disabled: 0"
+
+# --- 2.1.2c a suite that cannot set up fails the run, and is named once -------
+LF="$TMP/nosetup.txt"
+{ for i in 1 2 3 4 5 6; do echo "NoSetUp.t$i"; done; echo "Fine.ok1"; } > "$LF"
+rc=0; OUT="$(run_exec "$LF" 2 BATCH_MAX=3)" || rc=$?
+if [ "$rc" -ne 0 ]; then ok "2.1.2c the run fails"; else bad "2.1.2c the run fails" "exit 0"; fi
+named=$(printf '%s\n' "$OUT" | grep -c '^  NoSetUp$' || true)
+check "2.1.2c the suite is named once, over two chunks" "$named" "1"
 
 # --- 2.3.3 BATCH=0 regression: one process per test; run_one_test still gets
 # the real test id (not a chunk index) after the chunk-dispatch rewrite. --------
