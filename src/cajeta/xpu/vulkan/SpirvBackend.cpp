@@ -1077,7 +1077,8 @@ bool lowerBf16Storage(llvm::Module& m) {
 // On vulkan the driver compiles the SPIR-V, and it fuses a multiply into an add on its
 // own unless the instruction is decorated NoContraction; leaving LLVM's `contract` flag
 // off says nothing to it. So every float multiply, add and subtract a compute kernel
-// keeps unfused (@Unfused, or a helper of an @Unfused class) is decorated. LLVM 23's
+// keeps unfused (@Unfused, or a helper of an @Unfused class) is decorated, and so is every
+// conversion that rounds, which a driver may otherwise drop against a widening one. LLVM 23's
 // SPIR-V pre-legalizer drops a NoContraction decoration from `spirv.Decorations`, so the
 // instruction carries a UserSemantic marker through codegen and the word stream turns
 // it into NoContraction (kNoContractMarker). Measured 2026-11-11 on proton: Mesa 26.0.8
@@ -1100,7 +1101,7 @@ void markUncontractedArithmetic(llvm::Module& m) {
             for (auto& inst : bb) {
                 unsigned op = inst.getOpcode();
                 if (op != llvm::Instruction::FMul && op != llvm::Instruction::FAdd
-                    && op != llvm::Instruction::FSub)
+                    && op != llvm::Instruction::FSub && op != llvm::Instruction::FPTrunc)
                     continue;
                 if (inst.hasAllowContract()) continue;
                 ops.push_back(&inst);
@@ -1118,16 +1119,19 @@ void markUncontractedArithmetic(llvm::Module& m) {
         unsigned n = vt->getNumElements();
         llvm::IRBuilder<> b(inst);
         llvm::Value* lhs = inst->getOperand(0);
-        llvm::Value* rhs = inst->getOperand(1);
+        auto* cast = llvm::dyn_cast<llvm::CastInst>(inst);
+        llvm::Value* rhs = cast ? nullptr : inst->getOperand(1);
         llvm::SmallVector<llvm::Value*, 4> parts;
         for (unsigned at = 0; at < n; at += 4) {
             unsigned w = std::min(4u, n - at);
             llvm::SmallVector<int, 4> mask;
             for (unsigned l = 0; l < w; ++l) mask.push_back((int) (at + l));
             llvm::Value* x = b.CreateShuffleVector(lhs, mask);
-            llvm::Value* y = b.CreateShuffleVector(rhs, mask);
-            llvm::Value* p = b.CreateBinOp(
-                (llvm::Instruction::BinaryOps) inst->getOpcode(), x, y);
+            llvm::Value* p = cast
+                ? b.CreateCast(cast->getOpcode(), x,
+                               llvm::FixedVectorType::get(vt->getElementType(), w))
+                : b.CreateBinOp((llvm::Instruction::BinaryOps) inst->getOpcode(), x,
+                                b.CreateShuffleVector(rhs, mask));
             if (auto* pi = llvm::dyn_cast<llvm::Instruction>(p)) {
                 pi->copyIRFlags(inst);
                 pi->setMetadata("spirv.Decorations", decos);

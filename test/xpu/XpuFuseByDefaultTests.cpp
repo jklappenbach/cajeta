@@ -261,6 +261,50 @@ TEST(XpuFuseByDefaultTests, anUnfusedEightLaneVectorStillLowersToSpirv) {
     EXPECT_GT(countNoContraction(bytes), 0);
 }
 
+// A driver may read a value rounded to float32 and widened again as the float64 it came from, which
+// loses a rounding the program asked for; the rounding conversion is decorated as the arithmetic is.
+TEST(XpuFuseByDefaultTests, anUnfusedKernelKeepsItsRoundingConversions) {
+    auto roundsBetween = [](const std::string& mark) {
+        return "package test;\n"
+            "import cajeta.xpu.KernelBuffer;\n"
+            "import cajeta.xpu.KernelThread;\n"
+            "public class M {\n    @Kernel\n" + mark +
+            "    public static void mad(KernelBuffer<float32> out, KernelBuffer<float32> a,\n"
+            "                           KernelBuffer<float32> b, KernelBuffer<float32> c, uint32 n) {\n"
+            "        uint32 i = KernelThread.globalIdX();\n"
+            "        if (i < n) {\n"
+            "            float32 r = (float32) ((float64) a[i] + (float64) b[i]);\n"
+            "            out[i] = (float32) ((float64) r + (float64) c[i]);\n"
+            "        }\n    }\n}\n";
+    };
+    std::string failure;
+    std::vector<uint8_t> strict = spirvBinaryOf(roundsBetween("    @Unfused\n"), &failure);
+    ASSERT_FALSE(strict.empty()) << failure;
+    EXPECT_EQ(countNoContraction(strict), 4);   // two adds and two conversions to float32
+    std::vector<uint8_t> plain = spirvBinaryOf(roundsBetween(""), &failure);
+    ASSERT_FALSE(plain.empty()) << failure;
+    EXPECT_EQ(countNoContraction(plain), 0);
+}
+
+// A rounding conversion wider than four lanes has one operand where the arithmetic has two.
+TEST(XpuFuseByDefaultTests, anUnfusedEightLaneConversionStillLowersToSpirv) {
+    std::string failure;
+    std::vector<uint8_t> bytes = spirvBinaryOf(
+        "package test;\n"
+        "import cajeta.xpu.KernelBuffer;\n"
+        "import cajeta.xpu.KernelThread;\n"
+        "import cajeta.xpu.Vector;\n"
+        "public class M {\n    @Kernel\n    @Unfused\n"
+        "    public static void mad(KernelBuffer<float16> out, KernelBuffer<float32> a, uint32 n) {\n"
+        "        uint32 i = KernelThread.globalIdX();\n"
+        "        if (i >= n) { return; }\n"
+        "        Vector<float32,8> v = a.vload<8>((int64) i * 8L);\n"
+        "        out.vstore((int64) i * 8L, (v + v).toF16());\n"
+        "    }\n}\n", &failure);
+    ASSERT_FALSE(bytes.empty()) << failure;
+    EXPECT_GT(countNoContraction(bytes), 0);
+}
+
 TEST(XpuFuseByDefaultTests, aFusedKernelLeavesItsSpirvToTheDriver) {
     const std::string text = spirvText(false);
     ASSERT_FALSE(text.empty());

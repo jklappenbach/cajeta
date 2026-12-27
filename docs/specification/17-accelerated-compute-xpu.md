@@ -23,8 +23,10 @@ static helper callable from kernel code as well as the host. `@Wave(width = N)`
 declares the lane count a body assumes. `@Occupancy` declares the launch
 ceiling and register pins. `@FastMath` relaxes IEEE arithmetic over the
 body. On a GPU backend a kernel's `a * b + c` may fuse into one multiply-add
-by default, and `@Unfused` keeps every multiply and add rounding on its own,
-as the cpu backend always does. On a class, `@Unfused` covers every kernel and
+by default, and `@Unfused` keeps every multiply, add and rounding conversion
+on its own, as the cpu backend always does. On Vulkan a driver may also
+reorder the sums of a kernel that is not `@Unfused`, so code that measures a
+rounding error needs it there. On a class, `@Unfused` covers every kernel and
 `@Device` helper the class declares. A helper of another class keeps its own
 class's rule unless the kernel or its class says `@Unfused(deep = true)`, which
 covers every helper built into the kernel. `@Unlowered` and `@Unbounded` declare, against a tracked plan
