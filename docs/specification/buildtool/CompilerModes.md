@@ -139,23 +139,28 @@ toggle flag, and the runtime cost paid when enabled.
 ### `--bounds=on|off|trap`
 
 Array bounds-check generation. `on` emits a comparison + branch
-before every array index access, and out-of-bounds raises
-`IndexOutOfBoundsException`. `trap` skips the exception, with no
-unwind and no message, and emits an LLVM `@llvm.trap` for the
-fastest possible bail-out. That is still SIGILL and never silent
-UB. `off` elides the check.
+before every array index access. An index out of bounds is reported
+with the array's size and ends the program. It is not an exception
+a program can catch. `trap` ends the program with no message, through
+an LLVM `@llvm.trap`, for the fastest possible bail-out. That is
+still SIGILL and never silent UB. `off` elides the check.
+
+`Cajeta.loadU64`, `Cajeta.storeU64` and `Cajeta.hashBytes` follow the
+same setting. Their whole byte range has to lie in the array.
 
 - Debug default: `on`. It is the most user-visible source of "why
   did my program crash?", so keep it loud.
 - Release default: `on`. Bounds violations are real bugs even in
   production, and the cost (a compare + predictable branch) is
   amortized below the cache-line cost of the read anyway.
-- Cost: one CMP + conditional branch per index access. The branch
-  predictor handles in-bounds, the overwhelming common case,
-  near-free.
-- Per `docs/specification/lang/MemoryModel.md` § Bounds, the static analyzer
-  can elide the check when the index is provably in-range
-  (constant, prior compare). Both modes use this.
+- Cost: one CMP + conditional branch per index access. At `-O2` and
+  above an innermost loop whose indexes follow its counter tests its
+  first and last index once, before it starts, and then runs without
+  those checks. When the range does not fit, the loop runs as written
+  and stops at the bad index. An index read from data is checked at
+  every access.
+- `CAJETA_BOUNDS_NOTE=1` in the compiler's environment prints a line
+  per loop: whether its checks were proven before it, or why not.
 
 ### `--null-checks=on|off|trap`
 

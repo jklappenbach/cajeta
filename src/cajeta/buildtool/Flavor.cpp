@@ -128,7 +128,7 @@ namespace cajeta::buildtool {
                 {"lto",           "thin"},
                 {"strip-symbols", true},
                 {"debug-info",    "line"},
-                {"bounds-check",  "off"},
+                {"bounds-check",  "on"},
             };
         }
         if (name == "debug") {

@@ -2270,8 +2270,13 @@ an inline composition or a project-defined custom flavor.
 
 | Flavor    | Property bundle |
 |-----------|---------------------------------------------------------------------------------------|
-| `release` | `opt=O2 lto=thin strip-symbols=on debug-info=line bounds-check=off`                   |
+| `release` | `opt=O2 lto=thin strip-symbols=on debug-info=line bounds-check=on`                    |
 | `debug`   | `opt=O0 lto=off  strip-symbols=off debug-info=full bounds-check=on`                   |
+
+Both keep array bounds checks. A bad index in a published package
+stops the program and names the index. A project whose measured
+cost is too high turns them off for itself, with
+`"flavor": { "base": "release", "bounds-check": "off" }`.
 
 Those are the only built-ins. The rest of what older toolchains
 call flavors (`fast`, `minimal`, `instrumented`, `debug-release`, …)

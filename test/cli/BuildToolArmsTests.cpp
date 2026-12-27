@@ -263,6 +263,54 @@ TEST(BuildToolArmsTests, aSiblingNotYetBuiltIsNamedAsTried) {
     EXPECT_NE(w.output().find("tried: workspace, olla"), std::string::npos) << w.output();
 }
 
+// ─── flavors ───────────────────────────────────────────────────────
+
+namespace {
+
+// Builds a program that reads one element past an array with `flavor`, runs it, and answers what it printed.
+std::string readPastTheEnd(ArmWorld& w, const std::string& name, const std::string& flavor, int& exit) {
+    fs::path dir = w.root / name;
+    fs::create_directories(dir / "src/main/cajeta/past");
+    std::ofstream(dir / "cajeta.json", std::ios::binary)
+        << "{ \"details\": { \"name\": \"past.end\", \"version\": \"0.1.0\" },\n"
+           "  \"settings\": { \"build\": { \"entry-method\": \"past.Main.run\" } },\n"
+           "  \"tasks\": { \"build\": { \"actions\": [ { \"action\": \"build\", \"flavor\": "
+        << flavor << ", \"id\": \"art\" } ] } } }\n";
+    std::ofstream(dir / "src/main/cajeta/past/Main.cajeta", std::ios::binary)
+        << "package past;\npublic class Main {\n"
+           "    @NoInline static int32 at(int32[] a, int64 i) { return a[i]; }\n"
+           "    public static int32 run() {\n"
+           "        int32[] a = heap int32[4];\n"
+           "        int32 got = Main.at(a, a.count());\n"
+           "        System.stdout.println(\"read past the end\");\n"
+           "        return got - got;\n    }\n}\n";
+    EXPECT_EQ(w.runIn(dir, "build"), 0) << w.output();
+    fs::path exe = dir / "build/exe/past.end";
+    if (!fs::exists(exe)) exe += ".exe";
+    exit = std::system(cajeta_shell(exe.string() + " > " + w.outLog().string() + " 2>&1").c_str());
+    return w.output();
+}
+
+} // namespace
+
+// open-defects D-22: a release build used to drop the checks, so a bad index went on silently.
+TEST(BuildToolArmsTests, aReleaseBuildStopsAtAnIndexPastTheEnd) {
+    ArmWorld w;
+    int exit = 0;
+    std::string said = readPastTheEnd(w, "kept", "\"release\"", exit);
+    EXPECT_NE(exit, 0);
+    EXPECT_NE(said.find("array index 4 out of bounds for dimension size 4"), std::string::npos) << said;
+    EXPECT_EQ(said.find("read past the end"), std::string::npos) << said;
+}
+
+TEST(BuildToolArmsTests, aProjectCanTurnItsReleaseChecksOff) {
+    ArmWorld w;
+    int exit = 0;
+    std::string said = readPastTheEnd(w, "dropped", "{ \"base\": \"release\", \"bounds-check\": \"off\" }", exit);
+    EXPECT_EQ(exit, 0);
+    EXPECT_NE(said.find("read past the end"), std::string::npos) << said;
+}
+
 // ─── toolchain ─────────────────────────────────────────────────────
 
 TEST(BuildToolArmsTests, toolchainUsageHelpAndUnknownSubcommand) {
