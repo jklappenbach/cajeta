@@ -56,7 +56,7 @@ TEST(CompilerOptionTests, ubTrapsDivideByZeroTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: 32-bit integer division by zero");
 }
 
 // --ub-traps=on: modulo-by-zero traps the same way (SRem on rhs=0
@@ -74,7 +74,7 @@ TEST(CompilerOptionTests, ubTrapsModByZeroTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: 32-bit integer remainder by zero");
 }
 
 // --ub-traps=on: shift count >= operand bit-width traps. On int32,
@@ -92,7 +92,7 @@ TEST(CompilerOptionTests, ubTrapsOversizedShiftTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: shift of a 32-bit integer by 32 or more");
 }
 
 // --ub-traps=on: in-range division still works. Sanity that the
@@ -126,7 +126,7 @@ TEST(CompilerOptionTests, overflowChecksSignedAddTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: int32 addition overflowed");
 }
 
 // --overflow-checks=on: signed sub at int32 min - 1 traps.
@@ -143,7 +143,7 @@ TEST(CompilerOptionTests, overflowChecksSignedSubTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: int32 subtraction overflowed");
 }
 
 // --overflow-checks=on: signed mul int32 max * 2 traps.
@@ -160,7 +160,7 @@ TEST(CompilerOptionTests, overflowChecksSignedMulTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: int32 multiplication overflowed");
 }
 
 // --overflow-checks=on: in-range arithmetic still produces correct results.
@@ -274,7 +274,7 @@ TEST(CompilerOptionTests, overflowChecksCompoundAddTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: int32 addition overflowed");
 }
 
 // --overflow-checks=on: compound -= traps.
@@ -291,7 +291,7 @@ TEST(CompilerOptionTests, overflowChecksCompoundSubTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: int32 subtraction overflowed");
 }
 
 // --overflow-checks=on: compound *= traps.
@@ -308,7 +308,7 @@ TEST(CompilerOptionTests, overflowChecksCompoundMulTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: int32 multiplication overflowed");
 }
 
 // --overflow-checks=on: compound assignment on uint32 wraps silently.
@@ -342,7 +342,7 @@ TEST(CompilerOptionTests, overflowChecksUnaryNegIntMinTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: int32 negation overflowed");
 }
 
 // --overflow-checks=on: normal negation works.
@@ -391,7 +391,7 @@ TEST(CompilerOptionTests, overflowChecksPrefixIncTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: int32 addition overflowed");
 }
 
 // --overflow-checks=on: prefix -- traps at INT_MIN.
@@ -408,7 +408,7 @@ TEST(CompilerOptionTests, overflowChecksPrefixDecTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: int32 subtraction overflowed");
 }
 
 // --overflow-checks=on: postfix ++ traps at INT_MAX.
@@ -425,7 +425,7 @@ TEST(CompilerOptionTests, overflowChecksPostfixIncTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: int32 addition overflowed");
 }
 
 // --overflow-checks=on: postfix -- traps at INT_MIN.
@@ -442,7 +442,7 @@ TEST(CompilerOptionTests, overflowChecksPostfixDecTraps) {
     auto jit = CajetaJit::compile(src, "test.O");
     auto fn = jit->lookup<int32_t (*)()>("run");
     ASSERT_NE(fn, nullptr);
-    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "");
+    EXPECT_EXIT(fn(), CAJETA_DIED_BY_TRAP, "cajeta: int32 subtraction overflowed");
 }
 
 // --overflow-checks=on: ++ / -- on uint*, modular wrap, no trap.

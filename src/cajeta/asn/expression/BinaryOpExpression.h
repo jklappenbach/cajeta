@@ -11,12 +11,15 @@
 
 namespace cajeta {
 
-    // Emit a signed-overflow-trapping arithmetic op (defined in the .cpp): the trap
-    // is `ud2` behind a `jo`, so every in-language `+`/`*` faults instead of wrapping.
+    // Trap when `condTrap` holds, after a line on stderr that names the operation `label` and
+    // the operands' width.
     void emitUbTrap(CajetaModulePtr module,
                     llvm::IRBuilder<>& b,
                     llvm::Value* condTrap,
-                    const std::string& label);
+                    const std::string& label,
+                    unsigned bits);
+    // Emit a signed-overflow-trapping arithmetic op (defined in the .cpp): the trap
+    // is `ud2` behind a `jo`, so every in-language `+`/`*` faults instead of wrapping.
     llvm::Value* emitSignedOverflowOp(CajetaModulePtr module,
                                        llvm::IRBuilder<>& b,
                                        llvm::Intrinsic::ID intrinId,

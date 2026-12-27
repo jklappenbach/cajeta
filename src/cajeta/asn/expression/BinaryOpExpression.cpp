@@ -73,13 +73,24 @@ namespace cajeta {
         return "<target>";
     }
 
+    // What `__cajeta_trap_note` calls the trap that `label` names.
+    static unsigned trapReason(const std::string& label) {
+        static const std::pair<const char*, unsigned> reasons[] = {
+            {"add", 0}, {"inc", 0}, {"sub", 1}, {"dec", 1}, {"mul", 2}, {"neg", 3},
+            {"div", 4}, {"mod", 5}, {"sh", 6}};
+        for (const auto& [name, reason] : reasons)
+            if (label.find(name) != std::string::npos) return reason;
+        return 7;
+    }
+
     // Emits `if (condTrap) { llvm.trap; unreachable; }` and leaves the builder in
     // the following ok block; `label` names both blocks. The caller computes the
     // trap predicate; only reached when CompilerFlags::ubTraps is on.
     void emitUbTrap(CajetaModulePtr module,
                            llvm::IRBuilder<>& b,
                            llvm::Value* condTrap,
-                           const std::string& label) {
+                           const std::string& label,
+                    unsigned bits) {
         if (!condTrap) return;
         auto& ctx = *module->getLlvmContext();
         auto* lmod = module->getLlvmModule();
@@ -109,6 +120,9 @@ namespace cajeta {
                                 : "arithmetic overflow in " + label;
             b.CreateCall(unwind, {b.CreateGlobalString(what, ".trapwhat")});
         }
+        if (llvm::Function* note = module->getRuntimeFunction("__cajeta_trap_note")) {
+            b.CreateCall(note, {b.getInt32(trapReason(label)), b.getInt32(bits)});
+        }
         llvm::Function* trapFn = llvm::Intrinsic::getOrInsertDeclaration(
             lmod, llvm::Intrinsic::trap);
         b.CreateCall(trapFn);
@@ -130,7 +144,7 @@ namespace cajeta {
             lmod, intrinId, {l->getType()});
         llvm::Value* pair = b.CreateCall(fn, {l, r}, label + ".pair");
         llvm::Value* ofBit = b.CreateExtractValue(pair, {1}, label + ".of");
-        emitUbTrap(module, b, ofBit, label);
+        emitUbTrap(module, b, ofBit, label, l->getType()->getScalarSizeInBits());
         return b.CreateExtractValue(pair, {0}, label + ".val");
     }
 
@@ -3388,7 +3402,7 @@ namespace cajeta {
                     if (module->getFlags().ubTraps) {
                         llvm::Value* zero = llvm::Constant::getNullValue(r->getType());
                         llvm::Value* isZero = builder->CreateICmpEQ(r, zero, "ubt.div.z");
-                        emitUbTrap(module, *builder, isZero, "div");
+                        emitUbTrap(module, *builder, isZero, "div", l->getType()->getScalarSizeInBits());
                     }
                     result = intOpIsSigned ? builder->CreateSDiv(l, r)
                                            : builder->CreateUDiv(l, r);
@@ -3425,7 +3439,7 @@ namespace cajeta {
                     llvm::Value* widthC = llvm::ConstantInt::get(r->getType(), width);
                     // An unsigned compare catches both r >= width and a negative count.
                     llvm::Value* bad = builder->CreateICmpUGE(r, widthC, "ubt.shr.over");
-                    emitUbTrap(module, *builder, bad, "shr");
+                    emitUbTrap(module, *builder, bad, "shr", l->getType()->getScalarSizeInBits());
                 }
                 // `>>` follows the SHIFTED operand's signedness alone: the right operand is a
                 // COUNT, and folding its flags in the way `/` does makes `someUint64 >> 33`
@@ -3443,7 +3457,7 @@ namespace cajeta {
                     unsigned width = l->getType()->getScalarSizeInBits();
                     llvm::Value* widthC = llvm::ConstantInt::get(r->getType(), width);
                     llvm::Value* bad = builder->CreateICmpUGE(r, widthC, "ubt.ushr.over");
-                    emitUbTrap(module, *builder, bad, "ushr");
+                    emitUbTrap(module, *builder, bad, "ushr", l->getType()->getScalarSizeInBits());
                 }
                 result = builder->CreateLShr(l, r);
                 break;
@@ -3456,7 +3470,7 @@ namespace cajeta {
                     unsigned width = l->getType()->getScalarSizeInBits();
                     llvm::Value* widthC = llvm::ConstantInt::get(r->getType(), width);
                     llvm::Value* bad = builder->CreateICmpUGE(r, widthC, "ubt.shl.over");
-                    emitUbTrap(module, *builder, bad, "shl");
+                    emitUbTrap(module, *builder, bad, "shl", l->getType()->getScalarSizeInBits());
                 }
                 result = builder->CreateShl(l, r);
                 break;
@@ -3471,7 +3485,7 @@ namespace cajeta {
                     if (module->getFlags().ubTraps) {
                         llvm::Value* zero = llvm::Constant::getNullValue(r->getType());
                         llvm::Value* isZero = builder->CreateICmpEQ(r, zero, "ubt.mod.z");
-                        emitUbTrap(module, *builder, isZero, "mod");
+                        emitUbTrap(module, *builder, isZero, "mod", l->getType()->getScalarSizeInBits());
                     }
                     result = intOpIsSigned ? builder->CreateSRem(l, r)
                                            : builder->CreateURem(l, r);

@@ -680,6 +680,23 @@ void __cajeta_array_bounds_fail(int64_t index, int64_t dim) {
     abort();
 }
 
+// Names the arithmetic that is about to trap, for the line above a bare SIGILL. `reason`
+// is compile-side `trapReason`'s, and the caller traps when this returns.
+__attribute__((noinline, cold))
+void __cajeta_trap_note(int32_t reason, int32_t bits) {
+    static const char* const forms[] = {
+        "cajeta: int%d addition overflowed\n", "cajeta: int%d subtraction overflowed\n",
+        "cajeta: int%d multiplication overflowed\n", "cajeta: int%d negation overflowed\n",
+        "cajeta: %d-bit integer division by zero\n", "cajeta: %d-bit integer remainder by zero\n",
+        "cajeta: shift of a %d-bit integer by %d or more\n", "cajeta: arithmetic trap (%d-bit)\n"};
+    char buf[80];
+    int n = snprintf(buf, sizeof(buf), forms[reason < 0 || reason > 7 ? 7 : reason], (int) bits, (int) bits);
+    if (n > 0) {
+        if (n > (int) sizeof(buf)) n = (int) sizeof(buf);
+        (void) write(2, buf, (size_t) n);
+    }
+}
+
 // --- exception handling (setjmp/longjmp-based) -------------------------------
 // A try-block registers a stack frame; `throw` writes into the topmost and
 // longjmps to its setjmp point. Each OS thread and each fiber owns its own top.
