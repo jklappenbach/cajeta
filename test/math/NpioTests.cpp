@@ -25,9 +25,8 @@ void u16(Bytes& b, uint32_t v) { b += (char) (v & 255); b += (char) ((v >> 8) & 
 void u32(Bytes& b, uint64_t v) { u16(b, (uint32_t) v & 0xFFFF); u16(b, (uint32_t) (v >> 16) & 0xFFFF); }
 void u64(Bytes& b, uint64_t v) { u32(b, v & 0xFFFFFFFFu); u32(b, v >> 32); }
 
-// A version 1 .npy image of three float64, whose header claims `shape`.
-Bytes npy(const std::string& shape) {
-    std::string dict = "{'descr': '<f8', 'fortran_order': False, 'shape': " + shape + ", }";
+// A version 1 .npy image of three float64, with the header `dict`, or with one that claims `shape`.
+Bytes npyOf(std::string dict) {
     while ((10 + dict.size() + 1) % 64) dict += ' ';
     dict += '\n';
     Bytes b = std::string("\x93NUMPY\x01\x00", 8);
@@ -35,6 +34,9 @@ Bytes npy(const std::string& shape) {
     b += dict;
     for (double v : {1.5, 2.5, 3.5}) b.append(reinterpret_cast<const char*>(&v), 8);
     return b;
+}
+Bytes npy(const std::string& shape) {
+    return npyOf("{'descr': '<f8', 'fortran_order': False, 'shape': " + shape + ", }");
 }
 
 struct Zip {
@@ -85,6 +87,10 @@ protected:
             "    }\n"
             "    public static int32 npy() {\n"
             "        try { Tensor<float64> t #= Npy.loadF64(\"" + path + "\"); return N.verdict(t); }\n"
+            "        catch (IoException e) { return 1; }\n"
+            "    }\n"
+            "    public static int32 square() {\n"
+            "        try { Tensor<float64> t #= Npy.loadF64(\"" + path + "\"); return (int32) t.size(); }\n"
             "        catch (IoException e) { return 1; }\n"
             "    }\n"
             "    public static int32 npz() {\n"
@@ -144,6 +150,35 @@ TEST_F(NpioTests, aDamagedImageIsAnError) {
         EXPECT_EQ(run("npy", good.substr(0, keep)), 1) << keep << " bytes";
     EXPECT_EQ(run("npy", npy("3")), 1);
     EXPECT_EQ(run("npy", "PK" + good.substr(2)), 1);
+}
+
+// open-defects D-24: neither was read, so these loaded as wrong numbers.
+TEST_F(NpioTests, anotherTypeOrOrderIsAnError) {
+    for (const char* descr : {"'<i8'", "'>f8'", "'<u8'", "'<f4'", "'<c8'", "'f8'", "'<f8x'", "[('a', '<f8')]", "''"})
+        EXPECT_EQ(run("npy", npyOf(std::string("{'descr': ") + descr + ", 'fortran_order': False, 'shape': (3,), }")), 1)
+            << descr;
+    EXPECT_EQ(run("npy", npyOf("{'descr': '<f8', 'fortran_order': True, 'shape': (3, 1, 1), }")), 7);
+    EXPECT_EQ(run("npy", npyOf("{'descr': '<f8', 'fortran_order': True, 'shape': (0, 4, 2), }")), 5);
+    EXPECT_EQ(run("npy", npyOf("{'descr': '<f8', 'fortran_order': True, 'shape': (3,), }")), 7);
+    EXPECT_EQ(run("npz", npz(npyOf("{'descr': '<i8', 'fortran_order': False, 'shape': (3,), }"))), 1);
+}
+
+TEST_F(NpioTests, aColumnOrderedMatrixIsAnError) {
+    EXPECT_EQ(run("square", npyOf("{'descr': '<f8', 'fortran_order': True, 'shape': (1, 3), }")), 3);
+    std::string dict = "{'descr': '<f8', 'fortran_order': True, 'shape': (2, 2), }";
+    Bytes four = npyOf(dict);
+    double v = 4.5;
+    four.append(reinterpret_cast<const char*>(&v), 8);
+    EXPECT_EQ(run("square", four), 1);
+    four.replace(four.find("True"), 4, "'no'");
+    EXPECT_EQ(run("square", four), 1);
+}
+
+TEST_F(NpioTests, theHeadersKeysComeInAnyOrderAndEitherQuote) {
+    EXPECT_EQ(run("npy", npyOf("{\"shape\": (3,), \"fortran_order\":False, \"descr\":\"<f8\"}")), 7);
+    EXPECT_EQ(run("npy", npyOf("{'fortran_order': False, 'shape': (3,), }")), 1);
+    EXPECT_EQ(run("npy", npyOf("{'descr': '<f8', 'shape': (3,), }")), 1);
+    EXPECT_EQ(run("npy", npyOf("{'shape': (3,), 'fortran_order': False, 'descr'")), 1);
 }
 
 TEST_F(NpioTests, aMemberOutsideTheArchiveIsAnError) {

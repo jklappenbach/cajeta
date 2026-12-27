@@ -486,11 +486,12 @@ TEST(NumpyOpsTests, npyEveryDtypeRoundTripsAtEachSize) {
     EXPECT_EQ(runI32(src), 1);
 }
 
-// tensor-element-access 2.1.2 — the decoders do not read descr or fortran_order: a
-// header rewritten to '>i4' and fortran_order True decodes the same bytes as before.
-TEST(NumpyOpsTests, npyDecodeIgnoresDescrAndOrderAsBefore) {
+// open-defects D-24 — a header rewritten to '>i4', big-endian, is refused: its bytes would decode as
+// other numbers. Until 2026-12-27 the decoders read neither dtype nor order (tensor-element-access 2.1.2).
+TEST(NumpyOpsTests, npyDecodeRefusesAnotherByteOrder) {
     std::string src = std::string(PRE) +
         "import cajeta.math.npio.Npy;\n"
+        "import cajeta.io.file.IoException;\n"
         "public final class D {\n"
         "    public static int32 run() {\n"
         "        int32[] da = [ 11, -22, 33, 1000000, -5 ];\n"
@@ -500,14 +501,8 @@ TEST(NumpyOpsTests, npyDecodeIgnoresDescrAndOrderAsBefore) {
         "        int64 p = 10;\n"
         "        while (img[p] != (int8) 60) { p = p + 1; }\n"
         "        img[p] = (int8) 62;\n"
-        "        p = 10;\n"
-        "        while (!(img[p] == (int8) 70 && img[p + 1] == (int8) 97)) { p = p + 1; }\n"
-        "        img[p] = (int8) 84; img[p + 1] = (int8) 114; img[p + 2] = (int8) 117; img[p + 3] = (int8) 101; img[p + 4] = (int8) 32;\n"
-        "        Tensor<int32> r #= Npy.decodeI32(img);\n"
-        "        if (r.size() != 5) { return -1; }\n"
-        "        int64 i = 0;\n"
-        "        while (i < 5) { if (r.flatGet(i) != da[i]) { return -2; } i = i + 1; }\n"
-        "        return 1;\n"
+        "        try { Tensor<int32> r #= Npy.decodeI32(img); return -1; }\n"
+        "        catch (IoException e) { return 1; }\n"
         "    }\n"
         "}\n";
     EXPECT_EQ(runI32(src), 1);

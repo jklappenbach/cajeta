@@ -13,7 +13,8 @@ import cajeta.lang.String;
  * terminated by `\n`, followed by the raw little-endian element bytes in C-order.
  *
  * Four dtypes are supported, each a typed save/load pair (cajeta is statically typed,
- * so the caller picks the loader matching the file's dtype):
+ * so the caller picks the loader matching the file's dtype, and another dtype or a
+ * Fortran-ordered matrix is an `IoException`):
  *   float32 `'<f4'` · float64 `'<f8'` · int32 `'<i4'` · int64 `'<i8'`.
  * Float element bytes use the `Cajeta.f32ToBits`/`bitsToF32` / `f64ToBits`/`bitsToF64`
  * reinterpret intrinsics (no value conversion); the 8-byte little-endian path reuses
@@ -97,14 +98,14 @@ public final class Npy {
     }
 
     /**
-     * Check the header of `.npy` image `buf` against its own bytes, for elements of `width` bytes:
-     * `dims[0..8)` gets the shape, `dims[8]` the rank, and the data's offset is returned. The header's
-     * dtype and order are not read; the caller names the dtype, and the data is taken in C order.
-     * Everything a decoder reads after this lies inside `buf`.
+     * Check the header of `.npy` image `buf` against its own bytes, for C-ordered elements of dtype
+     * `descr` and `width` bytes: `dims[0..8)` gets the shape, `dims[8]` the rank, and the data's offset
+     * is returned. Everything a decoder reads after this lies inside `buf`.
      *
-     * @throws IoException when `buf` is no `.npy` image or is shorter than its header or shape says
+     * @throws IoException when `buf` is no `.npy` image, is shorter than its header or shape says, or
+     *         holds another dtype or a matrix in Fortran order
      */
-    static int64 checkedHeader(int8[] buf, int64 width, int64[] dims) {
+    static int64 checkedHeader(int8[] buf, String descr, int64 width, int64[] dims) {
         int64 len = buf.count();
         if (len < 12 || ((int32) buf[0] & 255) != 147 || buf[1] != (int8) 78 || buf[2] != (int8) 85
                 || buf[3] != (int8) 77 || buf[4] != (int8) 80 || buf[5] != (int8) 89) {
@@ -118,9 +119,11 @@ public final class Npy {
         }
         int64 end = at + hlen;
         if (end > len) { throw heap IoException("npy: the header runs past the end of the file"); }
+        Npy.checkDescr(buf, at, end, descr);
         int64 p = Npy.find(buf, at, end, "(") + 1;
         if (p <= 0) { throw heap IoException("npy: the header names no shape"); }
         int32 nd = 0;
+        int32 wide = 0;                                              // dimensions above 1: with two, the order matters
         boolean none = false;
         while (p < end && buf[p] != (int8) 41) {
             if (buf[p] < (int8) 48 || buf[p] > (int8) 57) { p = p + 1; continue; }
@@ -134,6 +137,7 @@ public final class Npy {
             dims[nd] = v;
             nd = nd + 1;
             if (v == 0) { none = true; }
+            if (v > 1) { wide = wide + 1; }
         }
         if (p >= end) { throw heap IoException("npy: the shape has no end"); }
         int64 room = (len - end) / width;
@@ -148,8 +152,41 @@ public final class Npy {
             d = d + 1;
         }
         if (!none && n > room) { throw heap IoException("npy: the shape asks for more elements than the file holds"); }
+        int64 order = Npy.valueOf(buf, at, end, "fortran_order");
+        boolean fortran = Npy.find(buf, order, end, "True") == order;
+        if (!fortran && Npy.find(buf, order, end, "False") != order) { throw heap IoException("npy: the header names no order"); }
+        if (fortran && wide > 1 && !none) {
+            throw heap IoException("npy: the array is in Fortran order; save it with numpy.ascontiguousarray");
+        }
         dims[8] = (int64) nd;
         return end;
+    }
+
+    /** Offset of the value of key `name` in the header `buf[from..end)`; an IoException when it has none. */
+    static int64 valueOf(int8[] buf, int64 from, int64 end, String name) {
+        int64 p = Npy.find(buf, from, end, name);
+        if (p >= 0) {
+            p = p + name.count() + 1;                                // past the closing quote
+            while (p < end && buf[p] == (int8) 32) { p = p + 1; }
+            if (p < end && buf[p] == (int8) 58) {
+                p = p + 1;
+                while (p < end && buf[p] == (int8) 32) { p = p + 1; }
+                if (p < end) { return p; }
+            }
+        }
+        throw heap IoException("npy: the header names no " + name);
+    }
+
+    /** Throws an IoException unless the header `buf[from..end)` names the dtype `want`. */
+    static void checkDescr(int8[] buf, int64 from, int64 end, String want) {
+        int64 p = Npy.valueOf(buf, from, end, "descr");
+        int8 quote = buf[p];
+        if (quote == (int8) 39 || quote == (int8) 34) {
+            int64 stop = p + 1;
+            while (stop < end && buf[stop] != quote) { stop = stop + 1; }
+            if (stop - p - 1 == want.count() && Npy.find(buf, p + 1, stop, want) == p + 1) { return; }
+        }
+        throw heap IoException("npy: the array is not of dtype '" + want + "'; load it by its own type or convert it with numpy.astype");
     }
 
     /** Offset of `what` in `buf[from..end)`, or -1. */
@@ -211,7 +248,7 @@ public final class Npy {
     /** Decode a `float32` `.npy` byte image (starting at offset 0). */
     public static #Tensor<float32> decodeF32(int8[] buf) {
         int64[] dims = heap int64[9];
-        int64 dataOff = Npy.checkedHeader(buf, 4, dims);
+        int64 dataOff = Npy.checkedHeader(buf, "<f4", 4, dims);
         int32 nd = (int32) dims[8];
         int64[] shape = heap int64[nd];
         int32 a = 0;
@@ -283,7 +320,7 @@ public final class Npy {
     /** Decode a `float64` `.npy` byte image (starting at offset 0). */
     public static #Tensor<float64> decodeF64(int8[] buf) {
         int64[] dims = heap int64[9];
-        int64 dataOff = Npy.checkedHeader(buf, 8, dims);
+        int64 dataOff = Npy.checkedHeader(buf, "<f8", 8, dims);
         int32 nd = (int32) dims[8];
         int64[] shape = heap int64[nd];
         int32 a = 0;
@@ -345,7 +382,7 @@ public final class Npy {
     /** Decode an `int32` `.npy` byte image (starting at offset 0). */
     public static #Tensor<int32> decodeI32(int8[] buf) {
         int64[] dims = heap int64[9];
-        int64 dataOff = Npy.checkedHeader(buf, 4, dims);
+        int64 dataOff = Npy.checkedHeader(buf, "<i4", 4, dims);
         int32 nd = (int32) dims[8];
         int64[] shape = heap int64[nd];
         int32 a = 0;
@@ -413,7 +450,7 @@ public final class Npy {
     /** Decode an `int64` `.npy` byte image (starting at offset 0). */
     public static #Tensor<int64> decodeI64(int8[] buf) {
         int64[] dims = heap int64[9];
-        int64 dataOff = Npy.checkedHeader(buf, 8, dims);
+        int64 dataOff = Npy.checkedHeader(buf, "<i8", 8, dims);
         int32 nd = (int32) dims[8];
         int64[] shape = heap int64[nd];
         int32 a = 0;

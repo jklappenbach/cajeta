@@ -5,7 +5,8 @@ NumPy v1.0 format: magic + version + header, then the raw little-endian
 element bytes in C-order. Four dtypes are supported, each a typed
 encode/decode pair over in-memory byte images plus a save/load pair over
 files (cajeta is statically typed, so the caller picks the variant matching
-the dtype): `float32` `'<f4'`, `float64` `'<f8'`, `int32` `'<i4'`,
+the dtype; a file of another dtype or byte order, and a matrix in Fortran
+order, are an `IoException`): `float32` `'<f4'`, `float64` `'<f8'`, `int32` `'<i4'`,
 `int64` `'<i8'`. `save*` is `encode*` + `File.writeAllBytes`; `load*` is
 `File.readAllBytes` + `decode*` — use the encode/decode forms to keep the
 `.npy` image in memory (sockets, archives) instead of touching disk.
