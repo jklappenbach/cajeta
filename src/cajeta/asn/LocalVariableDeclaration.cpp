@@ -963,6 +963,13 @@ namespace cajeta {
                 if (!implicitZeroInit && !isInterface) {
                     module->getScopeStack().peek()->markNotYetAssigned(
                         declarator->getIdentifier());
+                    // It owns nothing yet: its drop entry reads the slot, and the first
+                    // assignment releases what the entry holds.
+                    auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(field->getOrCreateAllocation());
+                    if (slot && slot->getAllocatedType()->isPointerTy()) {
+                        module->getBuilder()->CreateStore(
+                            llvm::Constant::getNullValue(slot->getAllocatedType()), slot);
+                    }
                 }
             }
 
