@@ -321,6 +321,10 @@ class CajetaType : public Modifiable, public Annotatable,
 
         static CajetaTypePtr fromContext(CajetaParser::TypeTypeContext* ctx, CajetaModulePtr module);
 
+        // The type `ctx` names inside a method body, through the active module. An unknown one is
+        // reported as unresolved in `where` and gives the error type; null only for a null ctx.
+        static CajetaTypePtr namedIn(CajetaParser::TypeTypeContext* ctx, const char* where);
+
         // The resolution itself; `fromContext` wraps it to record an xref edge. Recursive
         // calls go back through the WRAPPER, so each nested name records its own token.
         static CajetaTypePtr fromContextImpl(CajetaParser::TypeTypeContext* ctx, CajetaModulePtr module);

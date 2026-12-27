@@ -3,6 +3,7 @@
 //
 
 #include "NewExpression.h"
+#include "cajeta/error/Diagnostics.h"
 #include "CreatorRest.h"
 #include "cajeta/compile/CajetaModule.h"
 #include "cajeta/type/CajetaClass.h"
@@ -387,6 +388,11 @@ namespace cajeta {
         // Bare `heap Box(args)` of a default-bearing template, as resolveTypes did.
         else {
             type = defaultedInstantiation(type, typeName);
+        }
+        if (!type) {
+            throw locatedException(getSourceLine(), getSourceColumn() + 1,
+                "unresolved type '" + (package.empty() ? typeName : package + "." + typeName)
+                    + "' in an allocation", "CAJETA_ERROR_UNRESOLVED_TYPE");
         }
         // An abstract class has an EMPTY VTABLE SLOT, and allocating it has
         // compiled cleanly until now: the first call through that slot takes

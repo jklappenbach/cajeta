@@ -3,6 +3,7 @@
 //
 
 #include "CajetaType.h"
+#include "cajeta/error/Diagnostics.h"
 #include "../field/Field.h"
 #include <cstdlib>
 #include <optional>
@@ -709,6 +710,16 @@ namespace cajeta {
             } else {
                 type = fromContext(ctx->typeType(), module);
             }
+        }
+        return type;
+    }
+
+    CajetaTypePtr CajetaType::namedIn(CajetaParser::TypeTypeContext* ctx, const char* where) {
+        CajetaTypePtr type = fromContext(ctx, nullptr);
+        if (ctx != nullptr && !type) {
+            reportOrThrow(ctx->getStart(), "CAJETA_ERROR_UNRESOLVED_TYPE",
+                "unresolved type '" + ctx->getText() + "' in " + where);
+            type = error();
         }
         return type;
     }

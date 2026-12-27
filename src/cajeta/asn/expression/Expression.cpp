@@ -247,7 +247,7 @@ void cajetaSharpStoreArms(const ExpressionPtr& rhs) {
             // `foo(...)` lives inside a MethodCallContext and never surfaces here.
             if (!ctx->typeType().empty()) {
                 // Intersection casts (multiple typeTypes) aren't supported yet; take the first.
-                CajetaTypePtr destType = CajetaType::fromContext(ctx->typeType(0), nullptr);
+                CajetaTypePtr destType = CajetaType::namedIn(ctx->typeType(0), "a cast");
                 result = make_shared<CastExpression>(destType, token);
             } else if (CajetaTypePtr namedDest = castDestOfParenCallee(ctx)) {
                 // `(Name)(expr)` — the postfix-call alternative wins this in the grammar, so the
@@ -452,11 +452,11 @@ void cajetaSharpStoreArms(const ExpressionPtr& rhs) {
             CajetaTypePtr targetType;
             string patternName;
             if (!ctx->typeType().empty()) {
-                targetType = CajetaType::fromContext(ctx->typeType(0), nullptr);
+                targetType = CajetaType::namedIn(ctx->typeType(0), "an instanceof test");
             } else if (ctx->pattern()) {
                 auto* pat = ctx->pattern();
                 if (pat->typeType()) {
-                    targetType = CajetaType::fromContext(pat->typeType(), nullptr);
+                    targetType = CajetaType::namedIn(pat->typeType(), "an instanceof test");
                 }
                 if (pat->identifier()) {
                     patternName = pat->identifier()->getText();

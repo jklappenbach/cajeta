@@ -78,7 +78,7 @@ namespace cajeta {
         for (auto* mod : lvdCtx->variableModifier()) {
             modifiers.insert(Modifiable::toModifier(mod->getText()));
         }
-        CajetaTypePtr type = CajetaType::fromContext(lvdCtx->typeType(), nullptr);
+        CajetaTypePtr type = CajetaType::namedIn(lvdCtx->typeType(), "local variable declaration");
         list<VariableDeclaratorPtr> declarators;
         if (auto* vdsCtx = lvdCtx->variableDeclarators()) {
             for (auto* vdCtx : vdsCtx->variableDeclarator()) {
@@ -195,7 +195,7 @@ namespace cajeta {
                 string iterName;
                 if (auto it = ec->loopIterator()) {
                     if (it->typeType()) {
-                        iterType = CajetaType::fromContext(it->typeType(), nullptr);
+                        iterType = CajetaType::namedIn(it->typeType(), "for-each index");
                     }
                     if (it->variableDeclaratorId()) {
                         iterName = it->variableDeclaratorId()->identifier()->getText();
@@ -206,7 +206,7 @@ namespace cajeta {
                 ExpressionPtr iterableExpr;
                 if (auto lv = ec->loopVariable()) {
                     if (lv->typeType()) {
-                        elemType = CajetaType::fromContext(lv->typeType(), nullptr);
+                        elemType = CajetaType::namedIn(lv->typeType(), "for-each variable");
                     }
                     if (lv->variableDeclaratorId()) {
                         elemName = lv->variableDeclaratorId()->identifier()->getText();
