@@ -30,15 +30,26 @@ namespace cajeta {
 
 namespace {
 
-// A loop larger than this is not worth a second copy.
-constexpr unsigned kLargestLoop = 400;
-
 // `index < length` on every iteration: an index that moves by a fixed step, or stays at `fixed`, and a
 // length the loop does not change.
 struct Range {
     const SCEVAddRecExpr* index;
     Value* fixed;
     Value* length;
+    // Or `whole`: an index made of the narrow counter `index`, widened (`isSigned`: with its sign), scaled
+    // by constants and offset by values the loop does not change, so that it rises and falls with it.
+    const SCEV* whole = nullptr;
+    bool isSigned = false;
+    // Or steps applied to the counter `index`, innermost first, none of which turns a larger value into a
+    // smaller one: a division, a shift or a product by a constant, a constant added, low bits cleared.
+    SmallVector<std::pair<unsigned, uint64_t>, 4> through;
+};
+
+// Puts `to` where an expression has the counter `from`.
+struct InPlaceOf : SCEVRewriteVisitor<InPlaceOf> {
+    const SCEV *from, *to;
+    InPlaceOf(ScalarEvolution& se, const SCEV* from, const SCEV* to) : SCEVRewriteVisitor(se), from(from), to(to) {}
+    const SCEV* visitAddRecExpr(const SCEVAddRecExpr* e) { return e == from ? to : e; }
 };
 
 // A branch of the loop to a block that ends the program, and the condition value that stays in.
@@ -48,9 +59,16 @@ struct Check {
     SmallVector<Range, 2> ranges;
 };
 
-// True when `bb` ends the program: it falls to `unreachable` without rejoining.
+// True when `bb` is where a failed check goes: it falls to `unreachable` without rejoining, or, in a cpu
+// kernel's block, reports the access and returns.
 bool endsProgram(BasicBlock* bb) {
     for (unsigned hops = 0; hops < 3; ++hops) {
+        if (isa<ReturnInst>(bb->getTerminator()))
+            return any_of(*bb, [](Instruction& in) {
+                auto* call = dyn_cast<CallInst>(&in);
+                return call && call->getCalledFunction()
+                    && call->getCalledFunction()->getName() == "__cajeta_xpu_cpu_bounds_fault";
+            });
         if (isa<UnreachableInst>(bb->getTerminator())) return true;
         BasicBlock* next = bb->getSingleSuccessor();
         if (!next) return false;
@@ -61,8 +79,8 @@ bool endsProgram(BasicBlock* bb) {
 
 class LoopProof {
 public:
-    LoopProof(Loop& l, LoopInfo& li, DominatorTree& dt, ScalarEvolution& se, AAResults& aa)
-        : loop(l), li(li), dt(dt), se(se), aa(aa),
+    LoopProof(Loop& l, LoopInfo& li, DominatorTree& dt, ScalarEvolution& se, AAResults& aa, unsigned largest)
+        : largest(largest), loop(l), li(li), dt(dt), se(se), aa(aa),
           entry(l.getLoopPreheader()) {}
 
     // True when the loop was split; `outcome` says what became of it either way.
@@ -72,7 +90,7 @@ public:
             return leave("not a simple innermost loop");
         unsigned size = 0;
         for (BasicBlock* bb : loop.blocks()) size += bb->size();
-        if (size > kLargestLoop) return leave("too large to copy");
+        if (size > largest) return leave("too large to copy");
         bool counted = countTurns();
         for (BasicBlock* bb : loop.blocks()) collect(bb);
         if (checks.empty()) return leave(anyCheck ? "no check follows the counter" : "no checks");
@@ -164,8 +182,25 @@ private:
         if (inFirst == inSecond || !endsProgram(br->getSuccessor(inFirst ? 1 : 0))) return;
         anyCheck = true;
         Check c{br, inFirst, {}};
-        if (affine(br->getCondition(), inFirst, c.ranges, 0) && !c.ranges.empty())
+        if (affine(br->getCondition(), inFirst, c.ranges, 0) && !c.ranges.empty()) {
             checks.push_back(std::move(c));
+            return;
+        }
+        // CAJETA_BOUNDS_WHY=<part of a function's name>: each check left in its loops, and what it compares.
+        static const char* why = std::getenv("CAJETA_BOUNDS_WHY");
+        if (!why || !bb->getParent()->getName().contains(why)) return;
+        errs() << "[bounds-left] " << *br->getCondition() << "\n";
+        if (auto* cmp = dyn_cast<ICmpInst>(br->getCondition()))
+            for (Value* op : cmp->operands()) {
+                errs() << "    " << *se.getSCEV(op) << "\n";
+                Value* v = op;
+                for (unsigned hop = 0; hop < 6; ++hop) {
+                    auto* in = dyn_cast<Instruction>(v);
+                    if (!in || loop.isLoopInvariant(in) || isa<PHINode>(in)) break;
+                    errs() << "      " << *in << "\n";
+                    v = in->getOperand(0);
+                }
+            }
     }
 
     // Collects the ranges that make `cond` equal `want` on every iteration; false when it is not such a condition.
@@ -194,12 +229,100 @@ private:
         // `index != length` is the same promise as `index < length`, which is what is proven.
         if (p != CmpInst::ICMP_ULT && p != CmpInst::ICMP_SLT && p != CmpInst::ICMP_NE) return false;
         auto* index = dyn_cast<SCEVAddRecExpr>(se.getSCEV(a));
+        if (!index && p == CmpInst::ICMP_ULT && movable(b, 0)) {
+            bool isSigned = false;
+            APInt scale(64, 1);
+            if (auto* narrow = widened(se.getSCEV(a), isSigned, scale, 0)) {
+                Range r{narrow, nullptr, b};
+                r.whole = se.getSCEV(a);
+                r.isSigned = isSigned;
+                out.push_back(r);
+                return true;
+            }
+        }
+        if (!index && p == CmpInst::ICMP_ULT && movable(b, 0)) {
+            Range r{nullptr, nullptr, b};
+            if ((r.index = through(a, r.through))) {
+                out.push_back(r);
+                return true;
+            }
+        }
         if (!index || index->getLoop() != &loop || !index->isAffine()
             || (p == CmpInst::ICMP_NE && !isa<SCEVConstant>(index->getStepRecurrence(se)))
             || !se.isLoopInvariant(index->getStepRecurrence(se), &loop)) return false;
         if (!movable(b, 0)) return false;
         out.push_back({index, nullptr, b});
         return true;
+    }
+
+    // The 64-bit counter under `v` and, in `steps`, what is done to it; null when `v` is not such a value.
+    // The steps add at most 16 bits and 8 constants below 2^40, so a counter below 2^40 cannot wrap in them.
+    const SCEVAddRecExpr* through(Value* v, SmallVectorImpl<std::pair<unsigned, uint64_t>>& steps) {
+        unsigned grown = 0;
+        for (unsigned depth = 0; depth < 8; ++depth) {
+            if (auto* n = dyn_cast<SCEVAddRecExpr>(se.getSCEV(v))) {
+                if (steps.empty() || n->getLoop() != &loop || !n->isAffine()
+                    || !isa<SCEVConstant>(n->getStepRecurrence(se)) || !n->getType()->isIntegerTy(64)) return nullptr;
+                std::reverse(steps.begin(), steps.end());
+                return n;
+            }
+            auto* bin = dyn_cast<BinaryOperator>(v);
+            auto* c = bin ? dyn_cast<ConstantInt>(bin->getOperand(1)) : nullptr;
+            if (!c || c->getBitWidth() != 64) return nullptr;
+            const APInt& k = c->getValue();
+            // Bits set where the other operand has none are added.
+            if (auto* apart = dyn_cast<PossiblyDisjointInst>(bin); apart && apart->isDisjoint()) {
+                if (k.isNegative() || k.getActiveBits() > 40) return nullptr;
+                steps.push_back({Instruction::Add, k.getZExtValue()});
+                v = bin->getOperand(0);
+                continue;
+            }
+            switch (bin->getOpcode()) {
+                case Instruction::Add: if (k.isNegative() || k.getActiveBits() > 40) return nullptr; break;
+                case Instruction::Mul:
+                    if (!k.isStrictlyPositive() || k.getActiveBits() > 16) return nullptr;
+                    grown += k.getActiveBits();
+                    break;
+                case Instruction::Shl: if (k.uge(16)) return nullptr; grown += (unsigned) k.getZExtValue(); break;
+                case Instruction::SDiv: case Instruction::UDiv: if (!k.isStrictlyPositive()) return nullptr; break;
+                case Instruction::LShr: case Instruction::AShr: if (k.uge(63)) return nullptr; break;
+                case Instruction::And: if (!k.isNegatedPowerOf2()) return nullptr; break;
+                default: return nullptr;
+            }
+            if (grown > 16) return nullptr;
+            steps.push_back({bin->getOpcode(), k.getZExtValue()});
+            v = bin->getOperand(0);
+        }
+        return nullptr;
+    }
+
+    // The counter inside `e`, when `e` is that counter of 32 bits or fewer, widened once, times constants
+    // below 2^28 in all, plus values the loop does not change. Null otherwise.
+    const SCEVAddRecExpr* widened(const SCEV* e, bool& isSigned, APInt& scale, unsigned depth) {
+        if (depth > 8) return nullptr;
+        if (auto* wide = dyn_cast<SCEVIntegralCastExpr>(e)) {
+            if (isa<SCEVTruncateExpr>(e)) return nullptr;
+            isSigned = isa<SCEVSignExtendExpr>(e);
+            auto* n = dyn_cast<SCEVAddRecExpr>(wide->getOperand());
+            if (!n || n->getLoop() != &loop || !n->isAffine() || n->getType()->getIntegerBitWidth() > 32) return nullptr;
+            auto* step = dyn_cast<SCEVConstant>(n->getStepRecurrence(se));
+            return step && !step->isZero() ? n : nullptr;
+        }
+        if (!isa<SCEVAddExpr>(e) && !isa<SCEVMulExpr>(e)) return nullptr;
+        const SCEV* moving = nullptr;
+        for (const SCEV* op : cast<SCEVNAryExpr>(e)->operands()) {
+            if (se.isLoopInvariant(op, &loop)) {
+                if (isa<SCEVAddExpr>(e)) continue;
+                auto* c = dyn_cast<SCEVConstant>(op);
+                if (!c || !c->getAPInt().isStrictlyPositive() || c->getAPInt().getActiveBits() > 28) return nullptr;
+                scale *= c->getAPInt().zextOrTrunc(64);
+                if (scale.getActiveBits() > 28) return nullptr;
+                continue;
+            }
+            if (moving) return nullptr;
+            moving = op;
+        }
+        return moving ? widened(moving, isSigned, scale, depth + 1) : nullptr;
     }
 
     // Whether `v` can be worked out before the loop. An array's count can: a load, from a fixed array,
@@ -275,6 +398,39 @@ private:
         return made[v] = out;
     }
 
+    // Whether a widened counter's index is in range at the counter's first and last value, the counter not
+    // having wrapped between them. The index then moves less than 2^60 from its first value without passing
+    // the top, so every value between is in range too. Null when it cannot be worked out here.
+    Value* widenedFits(const Range& r, Value* turns, SCEVExpander& expand, IRBuilder<>& b) {
+        Instruction* at = entry->getTerminator();
+        Type *i64 = b.getInt64Ty(), *narrow = r.index->getType();
+        const unsigned w = narrow->getIntegerBitWidth();
+        if (!expand.isSafeToExpandAt(r.index->getStart(), at)) return nullptr;
+        const SCEV* atStart = InPlaceOf(se, r.index, r.index->getStart()).visit(r.whole);
+        if (!expand.isSafeToExpandAt(atStart, at)) return nullptr;
+        Value* start = expand.expandCodeFor(r.index->getStart(), narrow, at);
+        b.SetInsertPoint(at);
+        Value* from = r.isSigned ? b.CreateSExt(start, i64) : b.CreateZExt(start, i64);
+        const APInt& step = cast<SCEVConstant>(r.index->getStepRecurrence(se))->getAPInt();
+        Value* way = b.CreateBinaryIntrinsic(Intrinsic::umul_with_overflow, turns, b.getInt64(step.abs().getZExtValue()));
+        Value* ok = b.CreateNot(b.CreateExtractValue(way, 1));
+        Value* far = b.CreateExtractValue(way, 0);
+        ok = b.CreateAnd(ok, b.CreateICmpULE(far, b.getInt64(uint64_t(1) << 33)));
+        Value* last = step.isNegative() ? b.CreateSub(from, far) : b.CreateAdd(from, far);
+        const int64_t low = r.isSigned ? -(int64_t(1) << (w - 1)) : 0;
+        const int64_t high = r.isSigned ? (int64_t(1) << (w - 1)) - 1 : (int64_t) ((uint64_t(1) << w) - 1);
+        ok = b.CreateAnd(ok, b.CreateAnd(b.CreateICmpSGE(last, b.getInt64(low)), b.CreateICmpSLE(last, b.getInt64(high))));
+        Value* lastNarrow = b.CreateTrunc(last, narrow, "counter.last");
+        const SCEV* atLast = InPlaceOf(se, r.index, se.getUnknown(lastNarrow)).visit(r.whole);
+        Value* first = expand.expandCodeFor(atStart, i64, at);
+        Value* end = expand.expandCodeFor(atLast, i64, at);
+        b.SetInsertPoint(at);
+        Value* length = moved(r.length, b);
+        ok = b.CreateAnd(ok, b.CreateICmpSGE(length, b.getInt64(0)));
+        ok = b.CreateAnd(ok, b.CreateICmpULT(first, length));
+        return b.CreateAnd(ok, b.CreateICmpULT(end, length));
+    }
+
     // One condition, before the loop, that every check's first and last index is in range.
     Value* allFit() {
         IRBuilder<> b(entry->getTerminator());
@@ -301,8 +457,16 @@ private:
         SmallVector<Range, 8> seen;
         for (const Check& c : checks)
             for (const Range& r : c.ranges) {
-                if (any_of(seen, [&](const Range& s) { return s.index == r.index && s.fixed == r.fixed && s.length == r.length; })) continue;
+                if (any_of(seen, [&](const Range& s) {
+                        return s.index == r.index && s.fixed == r.fixed && s.length == r.length && s.whole == r.whole
+                            && s.through == r.through; })) continue;
                 seen.push_back(r);
+                if (r.whole) {
+                    Value* ok = widenedFits(r, turns, expand, b);
+                    if (!ok) return nullptr;
+                    fits = b.CreateAnd(fits, ok, "in.range");
+                    continue;
+                }
                 if (r.fixed) {
                     Value* length = moved(r.length, b);
                     Value* ok = b.CreateAnd(b.CreateICmpULT(moved(r.fixed, b), length),
@@ -324,8 +488,17 @@ private:
                     step < 0 ? Intrinsic::usub_with_overflow : Intrinsic::uadd_with_overflow,
                     first, b.CreateExtractValue(way, 0));
                 // Unsigned, so a negative first index is out of range; a count never has its top bit set.
-                Value* ok = b.CreateICmpULT(first, length);
-                ok = b.CreateAnd(ok, b.CreateICmpULT(b.CreateExtractValue(end, 0), length));
+                Value *low = first, *high = b.CreateExtractValue(end, 0), *ok = b.getTrue();
+                if (!r.through.empty()) {
+                    Value* small = b.getInt64(uint64_t(1) << 40);
+                    ok = b.CreateAnd(b.CreateICmpULT(low, small), b.CreateICmpULT(high, small));
+                    for (auto& [op, k] : r.through) {
+                        low = b.CreateBinOp((Instruction::BinaryOps) op, low, b.getInt64(k));
+                        high = b.CreateBinOp((Instruction::BinaryOps) op, high, b.getInt64(k));
+                    }
+                }
+                ok = b.CreateAnd(ok, b.CreateICmpULT(low, length));
+                ok = b.CreateAnd(ok, b.CreateICmpULT(high, length));
                 ok = b.CreateAnd(ok, b.CreateNot(b.CreateOr(b.CreateExtractValue(way, 1), b.CreateExtractValue(end, 1))));
                 ok = b.CreateAnd(ok, b.CreateICmpSGE(length, b.getInt64(0)));
                 fits = b.CreateAnd(fits, ok, "in.range");
@@ -361,6 +534,7 @@ private:
         addStringMetadataToLoop(checked, "llvm.loop.vectorize.enable", 0);
     }
 
+    unsigned largest;
     Loop& loop;
     LoopInfo& li;
     DominatorTree& dt;
@@ -395,7 +569,7 @@ PreservedAnalyses LoopBoundsProofPass::run(Function& f, FunctionAnalysisManager&
             if (!l->isLCSSAForm(dt)) continue;
             SmallPtrSet<BasicBlock*, 32> before;
             for (BasicBlock& bb : f) before.insert(&bb);
-            LoopProof proof(*l, li, dt, se, aa);
+            LoopProof proof(*l, li, dt, se, aa, largest);
             bool splitIt = proof.run();
             if (note) errs() << "[bounds] " << f.getName() << ": " << proof.outcome << "\n";
             if (!splitIt) continue;

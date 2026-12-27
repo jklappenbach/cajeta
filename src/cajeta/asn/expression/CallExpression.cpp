@@ -409,6 +409,9 @@ namespace cajeta {
         size_t n = args.size();
         llvm::ArrayType* argvTy = llvm::ArrayType::get(ptrTy, n ? n : 1);
         llvm::Value* argv = module->createEntryAlloca(argvTy, "launch.argv");
+        // Beside it, each buffer argument's bytes, for the cpu launch's bounds check.
+        llvm::ArrayType* lengthsTy = llvm::ArrayType::get(i64Ty, n ? n : 1);
+        llvm::Value* lengths = module->createEntryAlloca(lengthsTy, "launch.lengths");
 
         size_t slotIndex = 0;
         for (size_t i = 0; i < n; ++i) {
@@ -593,6 +596,20 @@ namespace cajeta {
                 builder->CreateStore(v, slot);
             }
 
+            llvm::Value* bytes = llvm::ConstantInt::get(i64Ty, INT64_MAX);
+            if (isBuffer && !klass->getTypeArguments().empty()) {
+                auto& props = klass->getProperties();
+                auto it = props.find("elementCount");
+                llvm::Type* elem = klass->getTypeArguments()[0]->getLlvmType();
+                if (it != props.end() && elem && elem->isSized()) {
+                    llvm::Value* count = builder->CreateLoad(i64Ty, builder->CreateStructGEP(
+                        klass->getLlvmType(), v, (unsigned) klass->getFieldLlvmIndex(it->second), "buf.count.ptr"), "buf.count");
+                    bytes = builder->CreateMul(count, llvm::ConstantInt::get(i64Ty,
+                        module->getLlvmModule()->getDataLayout().getTypeAllocSize(elem)), "buf.bytes");
+                }
+            }
+            builder->CreateStore(bytes, builder->CreateInBoundsGEP(lengthsTy, lengths,
+                {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, slotIndex)}, "length.slot"));
             llvm::Value* gep = builder->CreateInBoundsGEP(
                 argvTy, argv,
                 {llvm::ConstantInt::get(i64Ty, 0),
@@ -684,6 +701,8 @@ namespace cajeta {
                     ->getOrInsertFunction("__cajeta_xpu_submit_v1", ft)
                     .getCallee());
         }
+        if (llvm::Function* note = module->getRuntimeFunction("__cajeta_xpu_note_lengths"))
+            builder->CreateCall(note, {argvBase, lengths});
         builder->CreateCall(
             submitFn,
             {nameStr, grid[0], grid[1], grid[2], block[0], block[1],

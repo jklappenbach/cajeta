@@ -39,7 +39,7 @@ x.download(hx);
 | `void hostStore(T[] host)` | Zero-copy host → buffer write for a host-accessible buffer (`MemoryKind.Unified` / `.Pinned`); no device transfer |
 | `void hostLoad(T[] host)` | Zero-copy buffer → host read, the twin of `hostStore` |
 | `void free()` | Explicit early release — idempotent escape hatch; the destructor then no-ops |
-| `#KernelBuffer<T> slice(uint64 offset, uint64 count)` | Non-owning sub-buffer view over `count` elements starting at `offset`; shares this buffer's storage, which must outlive the view |
+| `#KernelBuffer<T> slice(uint64 offset, uint64 count)` | Non-owning sub-buffer view over `count` elements starting at `offset`; shares this buffer's storage, which must outlive the view. Throws `RecoverableException` when `offset + count` is past this buffer's end |
 
 ⚑ = `@EntryPoint`
 

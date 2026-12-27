@@ -148,6 +148,14 @@ still SIGILL and never silent UB. `off` elides the check.
 `Cajeta.loadU64`, `Cajeta.storeU64` and `Cajeta.hashBytes` follow the
 same setting. Their whole byte range has to lie in the array.
 
+A `@Kernel` on the cpu backend follows it too, for every access to a
+`KernelBuffer` argument. An access that would pass the buffer's end is
+not made. The launch raises `XpuLaunchException`, which names the
+kernel, the argument, the buffer's bytes and where the access starts,
+and the next launch runs as usual. Under `trap` the program stops at
+the access. A slice is checked against its own end. The GPU backends
+do not check, and neither does a kernel's workgroup-shared memory.
+
 - Debug default: `on`. It is the most user-visible source of "why
   did my program crash?", so keep it loud.
 - Release default: `on`. Bounds violations are real bugs even in

@@ -271,10 +271,12 @@ struct BlockFacts {
     std::string callees;
 };
 
-// The cpu block functions of every `run` kernel in classes whose name starts with `prefix`.
+// The cpu block functions of every `run` kernel in classes whose name starts with `prefix`, without bounds
+// checks, which are calls and blocks of their own.
 BlockFacts cpuBlockFacts(const char* source, const std::string& prefix) {
     BlockFacts facts;
     cajeta::Compiler compiler;
+    compiler.getMutableFlags().bounds = cajeta::BoundsCheck::Off;
     auto module = cajeta::xpu::probe::compileForInspection(compiler, source);
     if (!module) return facts;
     std::vector<cajeta::MethodPtr> kernels;

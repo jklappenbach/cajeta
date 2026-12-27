@@ -1574,6 +1574,45 @@ static void cajeta_xpu_cpu_raise_align_fault(const char* name) {
 typedef void (*cajeta_cpu_launch_fn)(void** argv, const int32_t* coord);
 
 // One worker's slice: linear block indices [bStart, bEnd) of the block grid.
+// --- A cpu kernel's bounds checks (open-defects D-22) ---------------------------
+// A launch site leaves each buffer argument's bytes beside its argv, and the launch carries them to every
+// worker that runs its blocks. A launch from anywhere else has none: its arguments count as endless.
+#define CAJ_CPU_BOUNDS_ARGS 64
+static const int64_t g_cpu_no_lengths[CAJ_CPU_BOUNDS_ARGS] = {
+#define CAJ_L8 INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX
+    CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8};
+// hit: 1 + the argument, or CAJ_CPU_BOUNDS_ARGS + 1 for the kernel's own shared or local memory
+struct caj_cpu_bounds_fault { int32_t hit; int64_t at, length; };
+static __thread const int64_t* g_cpu_block_lengths = g_cpu_no_lengths;
+static __thread struct caj_cpu_bounds_fault* g_cpu_block_fault;
+static __thread void* g_cpu_lengths_argv;           // the argv that g_cpu_lengths_mine belongs to
+static __thread const int64_t* g_cpu_lengths_mine;
+static int64_t g_cpu_launches_checked, g_cpu_launches_unchecked;
+
+/** A launch site's buffer lengths, for the launch of `argv` that follows on this thread. */
+void __cajeta_xpu_note_lengths(void* argv, const int64_t* lengths) {
+    g_cpu_lengths_argv = argv;
+    g_cpu_lengths_mine = lengths;
+}
+/** The bytes of each argument of the launch this thread is running a block of. */
+const int64_t* __cajeta_xpu_cpu_block_lengths(void) { return g_cpu_block_lengths; }
+/** Called by a block in place of an access past the end of argument `arg`, `at` bytes into it. */
+__attribute__((noinline, cold))
+void __cajeta_xpu_cpu_bounds_fault(int32_t arg, int64_t at) {
+    struct caj_cpu_bounds_fault* f = g_cpu_block_fault;
+    int32_t none = 0;
+    if (!f || arg >= CAJ_CPU_BOUNDS_ARGS) return;
+    const int32_t hit = arg < 0 ? CAJ_CPU_BOUNDS_ARGS + 1 : arg + 1;
+    if (__atomic_compare_exchange_n(&f->hit, &none, hit, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        f->at = at;
+        f->length = arg < 0 ? -1 : g_cpu_block_lengths[arg];
+    }
+}
+/** cpu launches that ran with their buffers' lengths (`which` 0) and without (1). */
+int64_t __cajeta_xpu_cpu_launches_checked(int32_t which) {
+    return __atomic_load_n(which ? &g_cpu_launches_unchecked : &g_cpu_launches_checked, __ATOMIC_RELAXED);
+}
+
 struct cajeta_cpu_grid_slice {
     cajeta_cpu_launch_fn fn;
     void** argv;
@@ -1586,6 +1625,8 @@ struct cajeta_cpu_grid_slice {
     const int32_t* specValues;  // slot-indexed raw words; lives for the launch
     int32_t trace;            // stamp tBeg/tEnd for the launch trace
     int64_t tBeg, tEnd;
+    const int64_t* lengths;               // each argument's bytes, or NULL
+    struct caj_cpu_bounds_fault* fault;   // the launch's record of an access past a buffer
 };
 
 // Host spec-constant overrides are READ at runtime, never recompiled. Thread-
@@ -1622,6 +1663,8 @@ static void cajeta_xpu_cpu_run_slice(const struct cajeta_cpu_grid_slice* s) {
     // Set every call, so a launch with no override still reads defaults.
     g_cpu_spec_count = s->specCount;
     g_cpu_spec_values = s->specValues;
+    g_cpu_block_lengths = s->lengths ? s->lengths : g_cpu_no_lengths;
+    g_cpu_block_fault = s->fault;
     int32_t coord[13] = {0, 0, 0, 0, 0, 0, s->bx, s->by, s->bz,
                          s->gx, s->gy, s->gz, s->dynShared};
     int64_t gxy = (int64_t) s->gx * s->gy;   // M9: 64-bit — gx*gy can exceed i32,
@@ -2336,6 +2379,16 @@ static void* caj_cpu_found(const char* name, struct cajeta_kparams** kp) {
     return fn;
 }
 
+// Raises a launch's access past a buffer as refusal 13: the argument, its bytes and the place.
+static void caj_cpu_bounds_raise(const char* name, const struct caj_cpu_bounds_fault* f) {
+    if (!f->hit) return;
+    cajeta_xpu_note_launch_refusal(name, CAJ_XPU_CPU);
+    g_xpu_refusal_reason = 13;
+    g_xpu_refusal_detail[0] = f->hit > CAJ_CPU_BOUNDS_ARGS ? -1 : f->hit - 1;
+    g_xpu_refusal_detail[1] = f->length;
+    g_xpu_refusal_detail[2] = f->at;
+}
+
 // CPU launch: resolve the registered thunk and run the grid, chunked across
 // min(blocks, cores) workers — blocks fan out, never one block's work-items.
 static void cajeta_xpu_launch_cpu(const char* name,
@@ -2378,6 +2431,10 @@ static void cajeta_xpu_launch_cpu(const char* name,
     }
 
 
+    struct caj_cpu_bounds_fault past = {0, 0, 0};
+    const int64_t* lengths = argv && g_cpu_lengths_argv == argv ? g_cpu_lengths_mine : NULL;
+    g_cpu_lengths_argv = NULL;
+    __atomic_fetch_add(lengths ? &g_cpu_launches_checked : &g_cpu_launches_unchecked, (int64_t) 1, __ATOMIC_RELAXED);
     const int32_t twinsBefore = __cajeta_xpu_cpu_scalar_twin_hits();
     __atomic_store_n(&g_cpu_align_fault[0], (int64_t) 0, __ATOMIC_RELAXED);
     const int trace = caj_cpu_trace_enabled();
@@ -2413,12 +2470,15 @@ static void cajeta_xpu_launch_cpu(const char* name,
                                             gridX, gridY, gridZ,
                                             0, nblocks, sharedBytes,
                                             specCount, specValues, 0, 0, 0};
+        all.lengths = lengths;
+        all.fault = &past;
         const int64_t tInline = underFloor ? caj_cpu_trace_now_ns() : 0;
         cajeta_xpu_cpu_run_slice(&all);
         if (underFloor) caj_cpu_promote_strike(p, caj_cpu_trace_now_ns() - tInline);
         if (trace) caj_cpu_trace_serial(name, t0);
         cajeta_xpu_cpu_refuse_if_twin_ran(name, twinsBefore, blockX);
         cajeta_xpu_cpu_raise_align_fault(name);
+        caj_cpu_bounds_raise(name, &past);
         return;
     }
 
@@ -2438,12 +2498,15 @@ static void cajeta_xpu_launch_cpu(const char* name,
         {fn, (void**) argv, blockX, blockY, blockZ, gridX, gridY, gridZ,
          0, 0, sharedBytes, specCount, specValues, trace, 0, 0},
         nblocks, (int32_t) nchunks, perWorker > 0 ? 0 : nworkers, recs};
+    L.proto.lengths = lengths;
+    L.proto.fault = &past;
     uint64_t g = caj_kpool_dispatch(&L, njobs);
     caj_kpool_work(-1, g);
     caj_kpool_join(L.nchunks);
     if (trace) caj_cpu_trace_parallel(name, recs, njobs + 1, t0);
     cajeta_xpu_cpu_refuse_if_twin_ran(name, twinsBefore, blockX);
     cajeta_xpu_cpu_raise_align_fault(name);
+    caj_cpu_bounds_raise(name, &past);
 }
 
 // --- Buffer<T> device memory (backend-dispatched) ---------------------------

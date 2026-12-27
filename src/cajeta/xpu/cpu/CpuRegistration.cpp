@@ -3,6 +3,7 @@
 
 #include "CpuRegistration.h"
 #include "cajeta/xpu/cpu/CpuItemHeadZero.h"
+#include "cajeta/xpu/cpu/CpuAccessBounds.h"
 #include "llvm/IR/InlineAsm.h"
 #include <llvm/IR/DiagnosticInfo.h>
 #include "CpuKernelLowering.h"
@@ -16,6 +17,7 @@
 #include "cajeta/compile/Optimizer.h"
 
 #include "cajeta/method/Method.h"
+#include "cajeta/compile/CajetaModule.h"
 #include "cajeta/type/CajetaClass.h"
 #include "cajeta/xpu/core/XpuAttributes.h"
 #include "cajeta/error/Exception.h"
@@ -2808,6 +2810,21 @@ void foldWaveVariants(llvm::Function& f) {
             }
             }   // end of the barrier-free single-loop wrapper build
 
+            // Every buffer access is checked where array indexes are (open-defects D-22), after the block is
+            // vectorized. CAJETA_XPU_CPU_NO_CHECKS leaves them out, to measure against. The kernel's own shared
+            // and local arrays are checked only under CAJETA_XPU_CPU_OWN_CHECKS, until that costs nothing (D-22 (8)).
+            {
+                BoundsCheck mode = BoundsCheck::On;
+                if (auto owner = method->getModule()) mode = owner->getFlags().bounds;
+                if (mode != BoundsCheck::Off && !std::getenv("CAJETA_XPU_CPU_NO_CHECKS")) {
+                    settleFunction(*wrapper, hostTm.get());
+                    unsigned loose = checkBufferAccesses(*wrapper, nReal, mode == BoundsCheck::Trap,
+                                                         std::getenv("CAJETA_XPU_CPU_OWN_CHECKS") != nullptr);
+                    proveBlockBounds(*wrapper, hostTm.get());
+                    if (loose && std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE"))
+                        fprintf(stderr, "[access-bounds] %s: %u accesses unchecked\n", entryName.c_str(), loose);
+                }
+            }
             // --- Uniform launcher thunk → the per-block wrapper -------------
             // void __cajeta_xpu_cpu_launch.<name>(ptr argv, ptr coord), called ONCE PER
             // BLOCK: of coord's 12 i32s it takes ctaid[3..5], ntid[6..8], nctaid[9..11].

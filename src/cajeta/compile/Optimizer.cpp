@@ -895,4 +895,43 @@ void vectorizeFunction(llvm::Function& f, llvm::TargetMachine* tm,
     post.run(f, env.fam);
 }
 
+void settleFunction(llvm::Function& f, llvm::TargetMachine* tm) {
+    if (f.isDeclaration()) return;
+    PassEnv env(tm, &f.getContext());
+    llvm::FunctionPassManager fpm = env.pb.buildFunctionSimplificationPipeline(
+        llvm::OptimizationLevel::O3, llvm::ThinOrFullLTOPhase::None);
+    fpm.addPass(llvm::InstCombinePass());
+    fpm.addPass(llvm::SimplifyCFGPass());
+    fpm.addPass(llvm::createFunctionToLoopPassAdaptor(
+        llvm::LICMPass(llvm::LICMOptions()), /*UseMemorySSA=*/true));
+    fpm.run(f, env.fam);
+}
+
+void proveBlockBounds(llvm::Function& f, llvm::TargetMachine* tm) {
+    PassEnv env(tm, &f.getContext());
+    // A quotient is one value from here on: as an expression it could not be worked out before a loop, in case
+    // its divisor is zero there, though the block has worked it out already.
+    llvm::SmallVector<llvm::BinaryOperator*, 16> quotients;
+    for (llvm::Instruction& in : llvm::instructions(f))
+        if (auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(&in))
+            if (bin->isIntDivRem() && bin->getType()->isIntegerTy() && !llvm::isa<llvm::Constant>(bin->getOperand(1)))
+                quotients.push_back(bin);
+    for (llvm::BinaryOperator* bin : quotients) {
+        auto* held = new llvm::FreezeInst(bin, "quotient", std::next(bin->getIterator()));
+        bin->replaceUsesWithIf(held, [&](llvm::Use& u) { return u.getUser() != held; });
+    }
+    llvm::FunctionPassManager fpm;
+    fpm.addPass(llvm::EarlyCSEPass(/*UseMemorySSA=*/true));
+    for (int round = 0; round < 2; ++round) {
+        fpm.addPass(llvm::createFunctionToLoopPassAdaptor(
+            llvm::LICMPass(llvm::LICMOptions()), /*UseMemorySSA=*/true));
+        fpm.addPass(llvm::LoopSimplifyPass());
+        fpm.addPass(llvm::LCSSAPass());
+        fpm.addPass(LoopBoundsProofPass(6000));
+        fpm.addPass(llvm::SimplifyCFGPass());
+        fpm.addPass(llvm::InstCombinePass());
+    }
+    fpm.run(f, env.fam);
+}
+
 } // namespace cajeta

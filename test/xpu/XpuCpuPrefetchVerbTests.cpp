@@ -47,7 +47,8 @@ public class P {
 }
 )CJ";
 
-// The device IR of `source` compiled for the cpu backend, stdlib modules left out.
+// The device IR of `source` compiled for the cpu backend, stdlib modules left out, without bounds checks
+// (a loop they copy holds its prefetch twice).
 std::string cpuIrOf(const char* source, const char* tag) {
     auto base = fs::temp_directory_path() / ("cajeta-prefetch-" + std::string(tag) + "-"
         + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -57,6 +58,7 @@ std::string cpuIrOf(const char* source, const char* tag) {
     cajeta::Compiler compiler;
     compiler.setEmitMode(cajeta::EmitMode::IR);
     compiler.setXpuBackend(cajeta::XpuBackend::Cpu);
+    compiler.getMutableFlags().bounds = cajeta::BoundsCheck::Off;
     compiler.compile("pf.P.run", (base / "src").string(), (base / "build").string());
     std::string ir;
     for (auto& e : fs::recursive_directory_iterator(base / "build"))

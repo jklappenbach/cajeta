@@ -99,6 +99,26 @@ public class L {
         while (i < n) { s = s * 31L + (int64) a[shape[0] + i * shape[1]]; i = i + 1L; }
         return s;
     }
+    @NoInline static int64 scaled(int32[] a, int32 n, int32 start, int64 step, int64 off) {
+        int64 s = 0L; int32 i = start;
+        while (i < n) { s = s * 31L + (int64) a[(int64) i * step + off]; i = i + 1; }
+        return s;
+    }
+    @NoInline static int64 wide(int32[] a, uint32 n, uint32 start, int64 off) {
+        int64 s = 0L; uint32 i = start;
+        while (i < n) { s = s * 31L + (int64) a[(int64) i * 2L + off]; i = i + (uint32) 1; }
+        return s;
+    }
+    @NoInline static int64 falling(int32[] a, int32 n, int64 off) {
+        int64 s = 0L; int32 i = n - 1;
+        while (i >= 0) { s = s * 31L + (int64) a[(int64) i * 4L + off]; i = i - 1; }
+        return s;
+    }
+    @NoInline static int64 halved(int32[] a, int64 n, int64 start, int64 off) {
+        int64 s = 0L; int64 i = start;
+        while (i < n) { s = s * 31L + (int64) a[(i * 6L + off) / 4L]; i = i + 1L; }
+        return s;
+    }
     static int64 all(int32[] a) { int64 s = 0L; for (int32 v : a) { s = s * 31L + (int64) v; } return s; }
     static #int32[] ints(int64 n) {
         if (n < 0L) { return null; }
@@ -144,6 +164,10 @@ public class L {
                 int64[] shape = heap int64[sb]; if (sb > 0L) { shape[0] = off; } if (sb > 1L) { shape[1] = step; }
                 r = L.strided(a, shape, n, start);
             }
+            if (kind == 14L) { r = L.halved(a, n, start, off); }
+            if (kind == 11L) { r = L.scaled(a, (int32) n, (int32) start, step, off); }
+            if (kind == 12L) { r = L.wide(a, (uint32) n, (uint32) start, off); }
+            if (kind == 13L) { r = L.falling(a, (int32) n, off); }
             if (kind == 9L) { r = L.maybe(a, b, n, start, off); }
             if (kind == 7L) { r = L.guarded(a, b, n, start, off); }
         }
@@ -204,7 +228,7 @@ std::string LoopBoundsProofTests::notes;
 } // namespace
 
 TEST_F(LoopBoundsProofTests, theLoopsWithAKnownRangeAreSplit) {
-    for (const char* f : {"::read(", "::two(", "::by3(", "::down(", "::words(", "::leaves(", "::guarded(", "::strided("}) {
+    for (const char* f : {"::read(", "::two(", "::by3(", "::down(", "::words(", "::leaves(", "::guarded(", "::strided(", "::narrow(", "::scaled(", "::wide(", "::falling(", "::halved("}) {
         bool split = false;
         std::istringstream in(notes);
         for (std::string line; std::getline(in, line);)
@@ -231,7 +255,16 @@ TEST_F(LoopBoundsProofTests, theCornersAgree) {
         "5,8,11,8,0,1,0", "5,8,5,8,0,1,0", "6,50,5,0,0,1,0", "6,50,20,0,0,1,0", "7,8,2,8,0,1,0", "7,3,1,8,0,1,0",
         "8,9223372036854775807,32,32,0,8,0", "8,9223372036854775800,32,32,0,8,0", "8,32,32,32,0,8,1", "8,7,4,4,0,8,0",
         "8,32,32,32,-8,8,0", "10,8,64,2,0,8,0", "10,9,64,2,0,8,0", "10,8,64,1,0,8,0", "10,8,64,0,0,8,0", "10,0,64,0,0,8,0", "10,8,64,2,0,-8,56",
-        "10,8,64,2,0,0,63", "10,4,64,2,0,4611686018427387904,0", "10,9,64,2,0,-8,56", "9,8,-1,8,0,1,0", "9,8,-1,8,1,1,0", "9,8,3,8,1,1,0", "8,32,32,32,3,8,-3"};
+        "10,8,64,2,0,0,63", "10,4,64,2,0,4611686018427387904,0", "10,9,64,2,0,-8,56", "11,8,24,0,0,3,0", "11,8,22,0,0,3,0", "11,8,24,0,0,3,1", "11,8,24,0,-1,3,3", "11,8,24,0,-1,3,0", "11,8,24,0,0,-3,21",
+        "11,8,24,0,0,-3,20", "11,2147483647,24,0,2147483640,3,-6442450920", "11,2147483647,24,0,2147483640,3,-6442450910",
+        "11,8,24,0,0,0,23", "11,8,24,0,0,0,24", "11,8,24,0,0,4611686018427387904,0", "11,0,-1,0,0,3,0", "11,3,-1,0,0,3,0",
+        "12,8,16,0,0,1,0", "12,8,15,0,0,1,0", "12,8,16,0,0,1,1", "12,4294967295,16,0,4294967290,1,-8589934580",
+        "12,4294967295,16,0,4294967290,1,-8589934570", "12,8,16,0,0,1,-1", "12,0,16,0,5,1,0",
+        "14,8,12,0,0,1,0", "14,8,10,0,0,1,0", "14,8,12,0,0,1,7", "14,8,12,0,-1,1,6", "14,8,12,0,-1,1,0", "14,8,12,0,-1,1,3",
+        "14,9223372036854775807,12,0,9223372036854775800,1,0", "14,2000000000000,12,0,1099511627776,1,0",
+        "14,183251937970,12,0,183251937962,1,0", "14,0,-1,0,0,1,0", "14,3,-1,0,0,1,0", "14,8,11,0,0,1,0",
+        "13,6,24,0,0,1,0", "13,6,21,0,0,1,0", "13,6,20,0,0,1,0", "13,6,24,0,0,1,-1", "13,0,24,0,0,1,0", "13,6,24,0,0,1,4",
+        "9,8,-1,8,0,1,0", "9,8,-1,8,1,1,0", "9,8,3,8,1,1,0", "8,32,32,32,3,8,-3"};
     for (const char* c : cases) agree(c);
 }
 
@@ -240,7 +273,7 @@ TEST_F(LoopBoundsProofTests, randomShapesAgree) {
     auto pick = [&](int64_t lo, int64_t hi) { return lo + (int64_t) (rng() % (uint64_t) (hi - lo + 1)); };
     int stopped = 0, finished = 0;
     for (int i = 0; i < 400; ++i) {
-        std::string c = std::to_string(pick(0, 10)) + "," + std::to_string(pick(0, 40)) + ","
+        std::string c = std::to_string(pick(0, 14)) + "," + std::to_string(pick(0, 40)) + ","
             + std::to_string(pick(0, 44)) + "," + std::to_string(pick(0, 44)) + "," + std::to_string(pick(-2, 12))
             + "," + std::to_string(pick(-3, 9)) + "," + std::to_string(pick(-4, 6));
         std::string a = said("proven", c), b = said("plain", c);

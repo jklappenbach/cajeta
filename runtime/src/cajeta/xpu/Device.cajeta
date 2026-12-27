@@ -624,6 +624,17 @@ public final class Device {
             why = "the kernel's shared memory for one block exceeds what this device "
                 + "allows; it was not submitted";
         }
+        if (reason == 13) {
+            if (Device.nativeLastLaunchDetail(0) < 0) {
+                why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2)
+                    + " of one of the kernel's own shared or local arrays would pass its end; it was not made, "
+                    + "and the launch's results are incomplete";
+            } else {
+                why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2) + " of argument "
+                    + Device.nativeLastLaunchDetail(0) + " would pass the end of that buffer, "
+                    + Device.nativeLastLaunchDetail(1) + " bytes; it was not made, and the launch's results are incomplete";
+            }
+        }
         if (reason == 8) {
             int64 line = Device.nativeLastLaunchDetail(0);
             int64 bits = Device.nativeLastLaunchDetail(1);

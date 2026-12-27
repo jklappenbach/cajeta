@@ -51,6 +51,8 @@ std::string compileToIr(const char* source, const std::string& entry) {
     cajeta::Compiler compiler;
     compiler.setEmitMode(cajeta::EmitMode::IR);
     compiler.setXpuBackend(cajeta::XpuBackend::Cpu);
+    // The fission's own shape: bounds checks add blocks and copy loops.
+    compiler.getMutableFlags().bounds = cajeta::BoundsCheck::Off;
     compiler.compile(entry, (base / "src").string(), (base / "build").string());
     std::string ir;
     for (auto& e : fs::recursive_directory_iterator(base / "build"))

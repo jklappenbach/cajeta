@@ -435,11 +435,15 @@ public final class KernelBuffer<T> {
      * runtime territory (the same borrow-soundness deferral as field-stored /
      * captured borrows), not a hard compile error yet.
      *
-     * v1: contiguous sub-range only (no stride / gather), no bounds check
-     * (matches in-kernel `buf[i]`), and `offset + count <= length()` is the
-     * caller's responsibility.
+     * v1: contiguous sub-range only (no stride / gather).
+     *
+     * @throws RecoverableException when `offset + count` is past this buffer's end
      */
     public #KernelBuffer<T> slice(uint64 offset, uint64 count) {
+        if (offset > this.elementCount || count > this.elementCount - offset) {
+            throw heap RecoverableException("KernelBuffer.slice: " + count + " elements from " + offset
+                + " leave a buffer of " + this.elementCount);
+        }
         int64 base = this.deviceSlice(this.deviceHandle, offset * elementBytes());
         KernelBuffer<T> sub = heap KernelBuffer<T>(base, count);
         sub.owned = false;           // non-owning: shares the parent's storage

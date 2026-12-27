@@ -11,7 +11,10 @@ namespace cajeta {
     // loop as written runs, and stops at the index it always stopped at. A check on an index that comes
     // from data stays in both copies.
     class LoopBoundsProofPass : public llvm::PassInfoMixin<LoopBoundsProofPass> {
+        unsigned largest;
     public:
+        // `largest`: the instructions of the largest loop that is worth a second copy.
+        explicit LoopBoundsProofPass(unsigned largest = 400) : largest(largest) {}
         llvm::PreservedAnalyses run(llvm::Function& f, llvm::FunctionAnalysisManager& am);
     };
 

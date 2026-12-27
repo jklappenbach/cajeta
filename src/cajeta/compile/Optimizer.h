@@ -60,6 +60,14 @@ namespace cajeta {
     // fuseFunction over each of `fns`, sharing one pass environment.
     void fuseFunctions(const std::vector<llvm::Function*>& fns, llvm::TargetMachine* tm);
 
+// Simplifies a cpu kernel's finished block as a later build of its module would, so that the bounds checks
+// see each address worked out once. No vectorizer: one run after this pipeline breaks a workgroup reduce
+// (open-defects D-30).
+void settleFunction(llvm::Function& f, llvm::TargetMachine* tm);
+
+// After checks went into a cpu kernel's block: takes those that can be proven before a loop out of it.
+void proveBlockBounds(llvm::Function& f, llvm::TargetMachine* tm);
+
     // Vectorize a single function, always and independent of `--opt`: the CPU
     // backend turns its per-block kernel wrapper's work-item loop into SIMD.
     //
