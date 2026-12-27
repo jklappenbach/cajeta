@@ -1998,6 +1998,46 @@ namespace cajeta {
                                                                 names, /*fillTrailing=*/true);
     }
 
+    static llvm::Value* asInt64(llvm::IRBuilder<>& b, llvm::Value* v) {
+        return v->getType()->isIntegerTy(64) ? v : b.CreateIntCast(v, b.getInt64Ty(), /*isSigned=*/true);
+    }
+
+    // Stops the program, as an index out of bounds does and under the same --bounds setting, unless
+    // the `len` bytes from `off` lie in the byte array behind `header`.
+    static void checkByteRange(const CajetaModulePtr& module, llvm::Value* header,
+                               llvm::Value* off, llvm::Value* len) {
+        BoundsCheck mode = module->getFlags().bounds;
+        if (mode == BoundsCheck::Off) return;
+        auto* b = module->getBuilder();
+        llvm::LLVMContext& ctx = *module->getLlvmContext();
+        llvm::Value* size = module->loadArrayCount(header);
+        // Unsigned: a negative offset or length is larger than any size. A constant length checks the
+        // first and the last byte, the form of an index check, which a loop can prove once.
+        llvm::Value* bad;
+        if (auto* n = llvm::dyn_cast<llvm::ConstantInt>(len); n && !n->isZero()) {
+            llvm::Value* last = b->CreateAdd(off, b->getInt64(n->getZExtValue() - 1));
+            bad = b->CreateOr(b->CreateICmpUGE(off, size), b->CreateICmpUGE(last, size), "range_bad");
+        } else {
+            bad = b->CreateOr(b->CreateICmpUGT(len, size),
+                              b->CreateICmpUGT(off, b->CreateSub(size, len)), "range_bad");
+        }
+        llvm::Function* fn = b->GetInsertBlock()->getParent();
+        auto* failBB = llvm::BasicBlock::Create(ctx, "range_fail", fn);
+        auto* okBB = llvm::BasicBlock::Create(ctx, "range_ok", fn);
+        b->CreateCondBr(bad, failBB, okBB);
+        b->SetInsertPoint(failBB);
+        if (mode == BoundsCheck::Trap) {
+            b->CreateCall(llvm::Intrinsic::getOrInsertDeclaration(
+                module->getLlvmModule(), llvm::Intrinsic::trap));
+        } else if (auto* fail = module->getRuntimeFunction("__cajeta_array_bounds_fail")) {
+            // The first index outside: the offset itself, or the array's end.
+            llvm::Value* before = b->CreateICmpUGT(off, size);
+            b->CreateCall(fail, {b->CreateSelect(before, off, size), size});
+        }
+        b->CreateUnreachable();
+        b->SetInsertPoint(okBB);
+    }
+
     llvm::Value* MethodCallExpression::generateCode(CajetaModulePtr module) {
         expandPieceArguments(module);
         placeNamedMethodTypeArgs(module);
@@ -3504,12 +3544,7 @@ namespace cajeta {
                         throw Exception(msg, "CAJETA_ERROR_PRINTF_BAD_ARGS");
                     }
                     llvm::Type* hdrTy = arrType->getLlvmType();
-                    llvm::Value* sizePtr = builder->CreateStructGEP(hdrTy, argsHdr,
-                        CajetaArray::SIZE_FIELD_INDEX);
-                    llvm::Value* count = builder->CreateLoad(i64Ty, sizePtr);
-                    // Mask the shared-state sign bit (slice-spec 3.3).
-                    count = builder->CreateAnd(count,
-                        llvm::ConstantInt::get(i64Ty, 0x7FFFFFFFFFFFFFFFULL));
+                    llvm::Value* count = module->loadArrayCount(argsHdr);
                     llvm::Value* dataPtr = builder->CreateStructGEP(hdrTy, argsHdr,
                         CajetaArray::DATA_FIELD_INDEX);
 
@@ -4444,11 +4479,13 @@ namespace cajeta {
                     auto* i8Ty = builder->getInt8Ty();
                     auto* i64Ty = builder->getInt64Ty();
                     llvm::Value* hdr = loadValue(0);
-                    llvm::Value* off = loadValue(1);
+                    llvm::Value* off = asInt64(*builder, loadValue(1));
+                    checkByteRange(module, hdr, off, builder->getInt64(8));
                     llvm::Value* data = builder->CreateGEP(
                         i8Ty, hdr, builder->getInt64(8), "buf_data");
                     llvm::Value* eltPtr = builder->CreateGEP(
                         i8Ty, data, off, "buf_word_ptr");
+                    module->recordTbaaProvenance(eltPtr, CajetaModule::TbaaKind::Char);
                     llvm::LoadInst* ld = builder->CreateLoad(i64Ty, eltPtr, "buf_word");
                     ld->setAlignment(llvm::Align(1));
                     return ld;
@@ -4456,12 +4493,14 @@ namespace cajeta {
                 if (ns == "Cajeta" && methodCallName == "storeU64" && parameters.size() == 3) {
                     auto* i8Ty = builder->getInt8Ty();
                     llvm::Value* hdr = loadValue(0);
-                    llvm::Value* off = loadValue(1);
+                    llvm::Value* off = asInt64(*builder, loadValue(1));
                     llvm::Value* val = loadValue(2);
+                    checkByteRange(module, hdr, off, builder->getInt64(8));
                     llvm::Value* data = builder->CreateGEP(
                         i8Ty, hdr, builder->getInt64(8), "buf_data");
                     llvm::Value* eltPtr = builder->CreateGEP(
                         i8Ty, data, off, "buf_word_ptr");
+                    module->recordTbaaProvenance(eltPtr, CajetaModule::TbaaKind::Char);
                     llvm::StoreInst* st = builder->CreateStore(val, eltPtr);
                     st->setAlignment(llvm::Align(1));
                     return st;
@@ -4471,11 +4510,13 @@ namespace cajeta {
                     auto* i8Ty = builder->getInt8Ty();
                     llvm::Value* hdr = loadValue(0);
                     const bool hasOff = parameters.size() == 3;
-                    llvm::Value* len = loadValue(hasOff ? 2 : 1);
+                    llvm::Value* off = hasOff ? asInt64(*builder, loadValue(1))
+                                              : builder->getInt64(0);
+                    llvm::Value* len = asInt64(*builder, loadValue(hasOff ? 2 : 1));
+                    checkByteRange(module, hdr, off, len);
                     llvm::Value* data = builder->CreateGEP(
                         i8Ty, hdr, builder->getInt64(8), "hash_data");
                     if (hasOff) {
-                        llvm::Value* off = loadValue(1);
                         data = builder->CreateGEP(i8Ty, data, off, "hash_win");
                     }
                     llvm::Function* fn = module->getRuntimeFunction("__cajeta_hash_bytes");
@@ -6777,14 +6818,7 @@ namespace cajeta {
 
         if (receiver && methodCallName == "count"
                 && dynamic_pointer_cast<CajetaArray>(receiverType)) {
-            auto arrayType = dynamic_pointer_cast<CajetaArray>(receiverType);
-            llvm::Value* sizePtr = builder->CreateStructGEP(
-                arrayType->getLlvmType(), receiver, CajetaArray::SIZE_FIELD_INDEX);
-            llvm::Type* i64Ty = llvm::Type::getInt64Ty(*module->getLlvmContext());
-            llvm::Value* rawCount = builder->CreateLoad(i64Ty, sizePtr);
-            // Mask the shared-state sign bit (slice-spec 3.3).
-            return builder->CreateAnd(rawCount,
-                llvm::ConstantInt::get(i64Ty, 0x7FFFFFFFFFFFFFFFULL));
+            return module->loadArrayCount(receiver);
         }
 
         if (receiver && methodCallName == "stream" && parameters.empty()) {
@@ -6816,16 +6850,7 @@ namespace cajeta {
                                 structTy, instance, /*idx=*/0, "vtable_slot");
                             builder->CreateStore(vtableRef, slot);
                         }
-                        llvm::Value* sizePtr = builder->CreateStructGEP(
-                            arrayType->getLlvmType(), receiver,
-                            CajetaArray::SIZE_FIELD_INDEX);
-                        llvm::Value* sizeI64 = builder->CreateLoad(
-                            llvm::Type::getInt64Ty(llvmCtx), sizePtr);
-                        // Mask the shared-state sign bit (slice-spec 3.3).
-                        sizeI64 = builder->CreateAnd(sizeI64,
-                            llvm::ConstantInt::get(
-                                llvm::Type::getInt64Ty(llvmCtx),
-                                0x7FFFFFFFFFFFFFFFULL));
+                        llvm::Value* sizeI64 = module->loadArrayCount(receiver);
                         llvm::Value* sizeI32 = builder->CreateIntCast(
                             sizeI64, llvm::Type::getInt32Ty(llvmCtx), true);
                         vector<ParameterEntry> entries;

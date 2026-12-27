@@ -663,7 +663,9 @@ void __cajeta_atomic_i64_destroy(int64_t* cell) {
 }
 
 // Abort with a diagnostic when an array index is out of bounds; emitted as a
-// conditional branch from ArrayIndexExpression when bounds checking is on.
+// conditional branch from ArrayIndexExpression when bounds checking is on. Out of
+// line and never returning, so a check stays a compare and a branch where it is used.
+__attribute__((noinline, noreturn, cold))
 void __cajeta_array_bounds_fail(int64_t index, int64_t dim) {
     // write(2), not fprintf: abort() does not flush stdio and a piped Windows
     // stderr is block-buffered, so the message must reach the fd directly.

@@ -810,11 +810,7 @@ namespace cajeta {
             scope->putField(iterField);
         }
 
-        llvm::Value* sizePtr = builder->CreateStructGEP(hdrTy, arrayVal,
-            CajetaArray::SIZE_FIELD_INDEX, "size");
-        llvm::Value* sizeVal = builder->CreateLoad(i64Ty, sizePtr, "size_v");
-        sizeVal = builder->CreateAnd(sizeVal,
-            llvm::ConstantInt::get(i64Ty, 0x7FFFFFFFFFFFFFFFULL), "size_m");
+        llvm::Value* sizeVal = module->loadArrayCount(arrayVal);
 
         llvm::BasicBlock* headBB = llvm::BasicBlock::Create(ctx, "fe_head", parentFn);
         llvm::BasicBlock* bodyBB = llvm::BasicBlock::Create(ctx, "fe_body", parentFn);

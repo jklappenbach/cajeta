@@ -315,6 +315,7 @@ namespace cajeta {
         llvm::MDNode* tbaaFieldTag = nullptr;
         llvm::MDNode* tbaaArrayElemTag = nullptr;
         llvm::MDNode* tbaaCharTag = nullptr;
+        llvm::MDNode* tbaaArrayCountTag = nullptr;
         void ensureTbaaNodes();
 
 
@@ -398,10 +399,17 @@ namespace cajeta {
 
         // ── TBAA (type-based alias analysis) metadata ──────────────────────
         // Two disjoint scalar nodes, "cajeta field" and "cajeta array element",
-        // both under an omnipotent-char node, so a byte access still aliases all.
+        // both under an omnipotent-char node, so a byte access still aliases both. An
+        // array's count word is a third, outside that node: no element, of a byte
+        // array either, reaches the word before the elements.
 
         // Record `ptr`'s access kind so applyTbaaTags can tag its loads/stores.
         void recordTbaaProvenance(llvm::Value* ptr, TbaaKind kind);
+
+        // The element count of the array at `header`, without the shared-state bit
+        // (slice-spec 3.3). Every read of a count goes through here, so a loop that
+        // stores elements is seen not to change it.
+        llvm::Value* loadArrayCount(llvm::Value* header);
 
         // Attach the matching !tbaa tag to every load/store whose pointer has
         // recorded provenance. Idempotent; run once per module after codegen.

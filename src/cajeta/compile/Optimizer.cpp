@@ -1,5 +1,6 @@
 // Optimization pipeline helpers - see header.
 #include "Optimizer.h"
+#include "LoopBoundsProof.h"
 
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -26,13 +27,16 @@
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/LICM.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "llvm/Transforms/Scalar/LoopRotation.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Scalar/SROA.h"
 #include "llvm/Transforms/Scalar/ADCE.h"
 #include "llvm/Transforms/Scalar/Scalarizer.h"
+#include "llvm/Transforms/Utils/LCSSA.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/ADT/DepthFirstIterator.h"
 #include "cajeta/xpu/core/DeclarationCheck.h"
@@ -669,6 +673,31 @@ extern "C" int32_t cajeta_jit_host_vector_bits() { return cajeta::hostVectorBits
 
 namespace cajeta {
 
+// Bounds checks are proven before a loop where they can be, once inlining has shown what it indexes and
+// before the vectorizer, which a check left in the loop would stop.
+static void proveBoundsBeforeLoops(llvm::PassBuilder& pb) {
+    if (std::getenv("CAJETA_NO_BOUNDS_PROOF")) return;
+    pb.registerScalarOptimizerLateEPCallback(
+        [](llvm::FunctionPassManager& fpm, llvm::OptimizationLevel level) {
+            if (level == llvm::OptimizationLevel::O1) return;
+            fpm.addPass(llvm::LoopSimplifyPass());
+            fpm.addPass(llvm::LCSSAPass());
+            // Twice: a check gone from a loop lets the loads behind it move out, and an index made of
+            // those loads can be proven only then.
+            for (int round = 0; round < 2; ++round) {
+                fpm.addPass(LoopBoundsProofPass());
+                fpm.addPass(llvm::SimplifyCFGPass());
+                fpm.addPass(llvm::InstCombinePass());
+                if (round == 0) {
+                    fpm.addPass(llvm::createFunctionToLoopPassAdaptor(
+                        llvm::LICMPass(llvm::LICMOptions()), /*UseMemorySSA=*/true));
+                    fpm.addPass(llvm::LoopSimplifyPass());
+                    fpm.addPass(llvm::LCSSAPass());
+                }
+            }
+        });
+}
+
 void optimizeModule(llvm::Module& m, llvm::TargetMachine* tm, OptLevel level) {
     resolveHostVectorBits(m, tm);
     if (level == OptLevel::O0) {
@@ -688,6 +717,7 @@ void optimizeModule(llvm::Module& m, llvm::TargetMachine* tm, OptLevel level) {
         default:           return;
     }
     PassEnv env(tm, &m.getContext());
+    proveBoundsBeforeLoops(env.pb);
     llvm::ModulePassManager mpm = env.pb.buildPerModuleDefaultPipeline(lv);
     mpm.run(m, env.mam);
 }
@@ -712,6 +742,7 @@ void optimizeModuleThinLTOPreLink(llvm::Module& m, llvm::TargetMachine* tm, OptL
     PassEnv env(tm, &m.getContext());
     // Pre-link half: optimize locally but leave import and cross-module inlining to the
     // linker's ThinLTO backend; optimizing fully here strips symbols the importer needs.
+    proveBoundsBeforeLoops(env.pb);
     llvm::ModulePassManager mpm = env.pb.buildThinLTOPreLinkDefaultPipeline(lv);
     mpm.run(m, env.mam);
 }

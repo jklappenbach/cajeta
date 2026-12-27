@@ -1877,6 +1877,18 @@ namespace cajeta {
         tbaaArrayElemTag =
             mdb.createTBAAStructTagNode(tbaaArrayElemType, tbaaArrayElemType, 0);
         tbaaCharTag = mdb.createTBAAStructTagNode(tbaaCharType, tbaaCharType, 0);
+        llvm::MDNode* count = mdb.createTBAAScalarTypeNode("cajeta array count", root);
+        tbaaArrayCountTag = mdb.createTBAAStructTagNode(count, count, 0);
+    }
+
+    llvm::Value* CajetaModule::loadArrayCount(llvm::Value* header) {
+        auto* b = getBuilder();
+        llvm::LoadInst* word = b->CreateLoad(b->getInt64Ty(), header, "array_count_word");
+        if (!std::getenv("CAJETA_TBAA_DISABLE")) {
+            ensureTbaaNodes();
+            word->setMetadata(llvm::LLVMContext::MD_tbaa, tbaaArrayCountTag);
+        }
+        return b->CreateAnd(word, b->getInt64(0x7FFFFFFFFFFFFFFFULL), "array_count");
     }
 
     void CajetaModule::recordTbaaProvenance(llvm::Value* ptr, TbaaKind kind) {
