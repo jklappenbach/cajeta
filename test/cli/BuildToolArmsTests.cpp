@@ -199,6 +199,70 @@ TEST(BuildToolArmsTests, workspaceTaskArgumentArms) {
         << w.output();
 }
 
+namespace {
+
+// A workspace of a library `geom` and a program `app` that depends on it, both with default layouts.
+fs::path siblingWorkspace(const ArmWorld& w, const std::string& answer = "41") {
+    fs::path ws = w.root / "pair";
+    auto put = [](const fs::path& p, const std::string& text) {
+        fs::create_directories(p.parent_path());
+        std::ofstream(p, std::ios::binary) << text;
+    };
+    put(ws / "cajeta.json",
+        "{ \"details\": { \"name\": \"pair.root\", \"version\": \"1.0.0\" },\n"
+        "  \"workspace\": { \"members\": [\"app\", \"geom\"] } }\n");
+    const std::string tasks = "\"tasks\": { \"build\": { \"actions\": ["
+        "{ \"action\": \"build\", \"flavor\": \"debug\", \"id\": \"art\" }] } }";
+    put(ws / "geom" / "cajeta.json",
+        "{ \"details\": { \"name\": \"pair.geom\", \"version\": \"0.1.0\" },\n  " + tasks + " }\n");
+    put(ws / "geom/src/main/cajeta/pair/geom/Area.cajeta",
+        "package pair.geom;\npublic class Area {\n    public static int32 of() { return " + answer + "; }\n}\n");
+    put(ws / "app" / "cajeta.json",
+        "{ \"details\": { \"name\": \"pair.app\", \"version\": \"0.1.0\" },\n"
+        "  \"settings\": { \"dependencies\": { \"pair.geom\": \"0.1.0\" },\n"
+        "    \"build\": { \"entry-method\": \"pair.app.Main.run\" } },\n  " + tasks + " }\n");
+    put(ws / "app/src/main/cajeta/pair/app/Main.cajeta",
+        "package pair.app;\nimport pair.geom.Area;\npublic class Main {\n"
+        "    public static int32 run() { return Area.of() + 1; }\n}\n");
+    return ws;
+}
+
+int runApp(const fs::path& ws) {
+    fs::path exe = ws / "app/build/exe/pair.app";
+    if (!fs::exists(exe)) exe += ".exe";
+    return exitCodeOf(std::system(exe.string().c_str()));
+}
+
+} // namespace
+
+// Reported 2026-12-26: a member's build ran in the workspace root, and a sibling was looked for in ~/.olla only.
+TEST(BuildToolArmsTests, workspaceBuildRunsEachMemberInItsDirectoryAndFindsSiblings) {
+    ArmWorld w;
+    fs::path ws = siblingWorkspace(w);
+    ASSERT_EQ(w.runIn(ws, "workspace build"), 0) << w.output();
+    EXPECT_TRUE(fs::exists(ws / "geom/build/archive/pair.geom-0.1.0.cja"));
+    EXPECT_FALSE(fs::exists(ws / "build")) << "a member's output landed in the workspace root";
+    EXPECT_EQ(runApp(ws), 42);
+    // An unpublished sibling stays out of the user's store.
+    EXPECT_FALSE(fs::exists(w.ollaHome() / "pair.geom"));
+
+    // The same version rebuilt with other code is what the next build links.
+    siblingWorkspace(w, "6");
+    ASSERT_EQ(w.runIn(ws / "app", "workspace build"), 0) << w.output();
+    EXPECT_EQ(runApp(ws), 7);
+
+    // One member by name, and a plain build inside it, find the built sibling too.
+    EXPECT_EQ(w.runIn(ws, "app:build"), 0) << w.output();
+    EXPECT_EQ(w.runIn(ws / "app", "build"), 0) << w.output();
+}
+
+TEST(BuildToolArmsTests, aSiblingNotYetBuiltIsNamedAsTried) {
+    ArmWorld w;
+    fs::path ws = siblingWorkspace(w);
+    EXPECT_NE(w.runIn(ws / "app", "build"), 0);
+    EXPECT_NE(w.output().find("tried: workspace, olla"), std::string::npos) << w.output();
+}
+
 // ─── toolchain ─────────────────────────────────────────────────────
 
 TEST(BuildToolArmsTests, toolchainUsageHelpAndUnknownSubcommand) {

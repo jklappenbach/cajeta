@@ -1247,6 +1247,8 @@ namespace cajeta::buildtool {
                 if (ref->has_value()) {
                     manifestPath = (**ref).manifestPath;
                     taskName = (**ref).taskName;
+                    std::filesystem::current_path(
+                        std::filesystem::path(manifestPath).parent_path());
                 }
             }
             PropertyOverrides overrides;
@@ -2172,6 +2174,25 @@ namespace cajeta::buildtool {
             return "off";
         }
 
+        // Runs the enclosed work in `dir`, whose manifest's relative paths mean that directory,
+        // and returns to the caller's directory after.
+        class InDirectory {
+        public:
+            explicit InDirectory(const std::string& dir)
+                : back(std::filesystem::current_path()) {
+                std::filesystem::current_path(dir, failure);
+            }
+            ~InDirectory() {
+                std::error_code ignored;
+                std::filesystem::current_path(back, ignored);
+            }
+            InDirectory(const InDirectory&) = delete;
+            InDirectory& operator=(const InDirectory&) = delete;
+            std::error_code failure;
+        private:
+            std::filesystem::path back;
+        };
+
         // `cajeta workspace …`: walk up to the workspace root from anywhere inside it and
         // iterate (or `-p` single-pick) the members. A member's own task of the requested
         // name shadows the workspace-root definition.
@@ -2191,7 +2212,14 @@ namespace cajeta::buildtool {
             std::string manifestForTask = m.manifestPath;
             bool memberWins = (memberTasks->count(taskName) > 0);
             if (!memberWins) {
-                manifestForTask = ws.manifestPath;
+                manifestForTask = std::filesystem::absolute(ws.manifestPath).string();
+            }
+            InDirectory here(m.absPath);
+            if (here.failure) {
+                std::cerr << "cajeta workspace: member '" << memberShortName(m)
+                          << "': cannot enter '" << m.absPath << "': "
+                          << here.failure.message() << "\n";
+                return 1;
             }
             PropertyOverrides overrides;
             loadEnvOverrides(overrides);
@@ -3106,6 +3134,11 @@ namespace cajeta::buildtool {
                 }
             }
             if (!cmd.empty() && cmd[0] == '-') return false;
+            // `<member>:<task>`, from anywhere in a workspace; a drive letter is no member.
+            auto colon = cmd.find(':');
+            if (colon != std::string_view::npos && colon > 1) {
+                return discoverWorkspaceRoot(".").has_value();
+            }
             llvm::Expected<llvm::json::Value> probe =
                 parseJsonCFile("./cajeta.json");
             if (!probe) {

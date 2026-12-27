@@ -4,6 +4,7 @@
 #include "cajeta/buildtool/Melt.h"
 #include "cajeta/buildtool/OllaStore.h"
 #include "cajeta/buildtool/repo/FilesystemRepository.h"
+#include "cajeta/buildtool/repo/WorkspaceRepository.h"
 #include "cajeta/buildtool/repo/GitRepository.h"
 #include "cajeta/buildtool/repo/TimingRepository.h"
 
@@ -535,7 +536,8 @@ namespace cajeta::buildtool {
 
                 // Mirror a remote fetch into ~/.olla so the next resolve is a local
                 // hit; trust on first use, so the fetched bytes define the hash.
-                if (!ollaWriteThroughRoot.empty() && repo->name() != "olla") {
+                if (!ollaWriteThroughRoot.empty() && repo->name() != "olla"
+                        && repo->name() != WorkspaceRepository::kName) {
                     OllaStore ollaStore(ollaWriteThroughRoot);
                     auto wt = ollaStore.writeVerified(
                         name, v, *cached, /*expectedSha256=*/"",
@@ -915,6 +917,11 @@ namespace cajeta::buildtool {
         std::string ollaRoot = OllaStore::resolveRoot(homeOverride);
         repos->insert(repos->begin(),
             std::make_shared<FilesystemRepository>("olla", ollaRoot));
+
+        // A sibling member comes before every store: it is the code being worked on.
+        auto siblings = WorkspaceRepository::enclosing(projectRoot);
+        if (!siblings) { closeTotal(); return siblings.takeError(); }
+        if (*siblings) repos->insert(repos->begin(), *siblings);
 
         // wrapWithTimings passes through on a null pointer, so untimed runs pay nothing.
         std::vector<RepositoryPtr> repoList =
