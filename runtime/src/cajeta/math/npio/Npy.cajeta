@@ -2,6 +2,7 @@ package cajeta.math.npio;
 
 import cajeta.math.Tensor;
 import cajeta.io.file.File;
+import cajeta.io.file.IoException;
 import cajeta.lang.String;
 
 /**
@@ -95,43 +96,73 @@ public final class Npy {
         buf[total - 1] = (int8) 10;                // '\n'
     }
 
-    /** Read the data start offset (`10 + uint16 header length`) from `buf`. */
-    static int64 dataOffset(int8[] buf) {
-        int32 hlen = ((int32) buf[8] & 255) | (((int32) buf[9] & 255) << 8);
-        return 10 + (int64) hlen;
+    /**
+     * Check the header of `.npy` image `buf` against its own bytes, for elements of `width` bytes:
+     * `dims[0..8)` gets the shape, `dims[8]` the rank, and the data's offset is returned. The header's
+     * dtype and order are not read; the caller names the dtype, and the data is taken in C order.
+     * Everything a decoder reads after this lies inside `buf`.
+     *
+     * @throws IoException when `buf` is no `.npy` image or is shorter than its header or shape says
+     */
+    static int64 checkedHeader(int8[] buf, int64 width, int64[] dims) {
+        int64 len = buf.count();
+        if (len < 12 || ((int32) buf[0] & 255) != 147 || buf[1] != (int8) 78 || buf[2] != (int8) 85
+                || buf[3] != (int8) 77 || buf[4] != (int8) 80 || buf[5] != (int8) 89) {
+            throw heap IoException("npy: not a .npy image");
+        }
+        int64 at = 10;
+        int64 hlen = (int64) (((int32) buf[8] & 255) | (((int32) buf[9] & 255) << 8));
+        if (buf[6] != (int8) 1) {
+            at = 12;
+            hlen = hlen | ((int64) ((int32) buf[10] & 255) << 16) | ((int64) ((int32) buf[11] & 255) << 24);
+        }
+        int64 end = at + hlen;
+        if (end > len) { throw heap IoException("npy: the header runs past the end of the file"); }
+        int64 p = Npy.find(buf, at, end, "(") + 1;
+        if (p <= 0) { throw heap IoException("npy: the header names no shape"); }
+        int32 nd = 0;
+        boolean none = false;
+        while (p < end && buf[p] != (int8) 41) {
+            if (buf[p] < (int8) 48 || buf[p] > (int8) 57) { p = p + 1; continue; }
+            int64 v = 0;
+            while (p < end && buf[p] >= (int8) 48 && buf[p] <= (int8) 57) {
+                v = v * 10 + (int64) ((int32) buf[p] - 48);
+                if (v > 4611686018427387) { throw heap IoException("npy: a dimension is out of range"); }
+                p = p + 1;
+            }
+            if (nd == 8) { throw heap IoException("npy: more than 8 dimensions"); }
+            dims[nd] = v;
+            nd = nd + 1;
+            if (v == 0) { none = true; }
+        }
+        if (p >= end) { throw heap IoException("npy: the shape has no end"); }
+        int64 room = (len - end) / width;
+        if (none) { room = 1099511627776; }                          // an empty array: only its product must not overflow
+        int64 n = 1;
+        int32 d = 0;
+        while (d < nd) {
+            if (dims[d] != 0) {
+                if (n > room / dims[d]) { throw heap IoException("npy: the shape asks for more elements than the file holds"); }
+                n = n * dims[d];
+            }
+            d = d + 1;
+        }
+        if (!none && n > room) { throw heap IoException("npy: the shape asks for more elements than the file holds"); }
+        dims[8] = (int64) nd;
+        return end;
     }
 
-    /** Parse the shape tuple from the header dict into `dims`; return the ndim. */
-    static int32 parseShape(int8[] buf, int64[] dims) {
-        int64 p = 10;
-        while (buf[p] != (int8) 40) { p = p + 1; }   // scan to '('
-        p = p + 1;
-        int32 ndp = 0;
-        boolean done = false;
-        while (!done) {
-            int8 ch = buf[p];
-            if (ch == (int8) 41) {                   // ')'
-                done = true;
-            } else if (ch >= (int8) 48 && ch <= (int8) 57) {
-                int64 v = 0;
-                boolean inNum = true;
-                while (inNum) {
-                    int8 dch = buf[p];
-                    if (dch >= (int8) 48 && dch <= (int8) 57) {
-                        int32 digit = (int32) dch - 48;
-                        v = v * 10 + (int64) digit;
-                        p = p + 1;
-                    } else {
-                        inNum = false;
-                    }
-                }
-                dims[ndp] = v;
-                ndp = ndp + 1;
-            } else {
-                p = p + 1;                           // skip space / comma
-            }
+    /** Offset of `what` in `buf[from..end)`, or -1. */
+    static int64 find(int8[] buf, int64 from, int64 end, String what) {
+        int64 n = what.count();
+        int64 at = from;
+        while (at + n <= end) {
+            int64 k = 0;
+            while (k < n && buf[at + k] == what.charAt((int32) k)) { k = k + 1; }
+            if (k == n) { return at; }
+            at = at + 1;
         }
-        return ndp;
+        return -1;
     }
 
     /** Element count = product of `dims[0..nd)`. */
@@ -179,9 +210,9 @@ public final class Npy {
 
     /** Decode a `float32` `.npy` byte image (starting at offset 0). */
     public static #Tensor<float32> decodeF32(int8[] buf) {
-        int64 dataOff = Npy.dataOffset(buf);
-        int64[] dims = heap int64[8];
-        int32 nd = Npy.parseShape(buf, dims);
+        int64[] dims = heap int64[9];
+        int64 dataOff = Npy.checkedHeader(buf, 4, dims);
+        int32 nd = (int32) dims[8];
         int64[] shape = heap int64[nd];
         int32 a = 0;
         while (a < nd) { shape[a] = dims[a]; a = a + 1; }
@@ -251,9 +282,9 @@ public final class Npy {
 
     /** Decode a `float64` `.npy` byte image (starting at offset 0). */
     public static #Tensor<float64> decodeF64(int8[] buf) {
-        int64 dataOff = Npy.dataOffset(buf);
-        int64[] dims = heap int64[8];
-        int32 nd = Npy.parseShape(buf, dims);
+        int64[] dims = heap int64[9];
+        int64 dataOff = Npy.checkedHeader(buf, 8, dims);
+        int32 nd = (int32) dims[8];
         int64[] shape = heap int64[nd];
         int32 a = 0;
         while (a < nd) { shape[a] = dims[a]; a = a + 1; }
@@ -313,9 +344,9 @@ public final class Npy {
 
     /** Decode an `int32` `.npy` byte image (starting at offset 0). */
     public static #Tensor<int32> decodeI32(int8[] buf) {
-        int64 dataOff = Npy.dataOffset(buf);
-        int64[] dims = heap int64[8];
-        int32 nd = Npy.parseShape(buf, dims);
+        int64[] dims = heap int64[9];
+        int64 dataOff = Npy.checkedHeader(buf, 4, dims);
+        int32 nd = (int32) dims[8];
         int64[] shape = heap int64[nd];
         int32 a = 0;
         while (a < nd) { shape[a] = dims[a]; a = a + 1; }
@@ -381,9 +412,9 @@ public final class Npy {
 
     /** Decode an `int64` `.npy` byte image (starting at offset 0). */
     public static #Tensor<int64> decodeI64(int8[] buf) {
-        int64 dataOff = Npy.dataOffset(buf);
-        int64[] dims = heap int64[8];
-        int32 nd = Npy.parseShape(buf, dims);
+        int64[] dims = heap int64[9];
+        int64 dataOff = Npy.checkedHeader(buf, 8, dims);
+        int32 nd = (int32) dims[8];
         int64[] shape = heap int64[nd];
         int32 a = 0;
         while (a < nd) { shape[a] = dims[a]; a = a + 1; }

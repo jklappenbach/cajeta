@@ -3,6 +3,7 @@ package cajeta.math.npio;
 import cajeta.math.Tensor;
 import cajeta.math.npio.Npy;
 import cajeta.io.file.File;
+import cajeta.io.file.IoException;
 import cajeta.lang.String;
 
 /**
@@ -87,33 +88,79 @@ public final class Npz {
 
     // ---- reader: extract one member's raw .npy bytes ---------------------------
 
-    /** Copy the `.npy` image of member `key` out of the ZIP `z` (empty if absent). */
+    /** Read a little-endian `uint64` at `b[o..o+8)`; one above int64's range comes back negative. */
+    static int64 readU64(int8[] b, int64 o) { return Npz.readU32(b, o) | (Npz.readU32(b, o + 4) << 32); }
+
+    /** Refuses the archive unless `[from, from + n)` lies in its `zlen` bytes. */
+    static void inside(int64 from, int64 n, int64 zlen, String what) {
+        if (from < 0 || n < 0 || from > zlen || n > zlen - from) { throw heap IoException("npz: " + what + " lies outside the file"); }
+    }
+
+    /** Offset of the end-of-central-directory record, searched back over an archive comment. */
+    static int64 endRecord(int8[] z, int64 zlen) {
+        int64 e = zlen - 22;
+        int64 least = zlen - 22 - 65535;
+        if (least < 0) { least = 0; }
+        while (e >= least) {
+            if (Npz.readU32(z, e) == 101010256) { return e; }        // 0x06054b50
+            e = e - 1;
+        }
+        throw heap IoException("npz: not a zip archive");
+    }
+
+    /**
+     * Copy the `.npy` image of member `key` out of the ZIP `z` . Sizes and places come
+     * from the central directory, or from its zip64 fields; numpy leaves the local headers' at
+     * 0xFFFFFFFF. Every one is checked against the file before it is used.
+     *
+     * @throws IoException when `z` is no archive, has no `key`, points outside itself, or holds `key` compressed
+     */
     static #int8[] extractMember(int8[] z, int64 zlen, String key) {
-        int64 eocd = zlen - 22;                       // no archive comment (we never write one)
-        int32 nent = Npz.readU16(z, eocd + 10);
-        int64 cdOff = Npz.readU32(z, eocd + 16);
-        int64 p = cdOff;
-        int32 i = 0;
+        int64 eocd = Npz.endRecord(z, zlen);
+        int64 nent = (int64) Npz.readU16(z, eocd + 10);
+        int64 p = Npz.readU32(z, eocd + 16);
+        if (eocd >= 20 && Npz.readU32(z, eocd - 20) == 117853008) {  // 0x07064b50, the zip64 locator
+            int64 e64 = Npz.readU64(z, eocd - 12);
+            Npz.inside(e64, 56, zlen, "the zip64 end record");
+            nent = Npz.readU64(z, e64 + 32);
+            p = Npz.readU64(z, e64 + 48);
+        }
+        int64 i = 0;
         while (i < nent) {
+            Npz.inside(p, 46, zlen, "a directory entry");
+            if (Npz.readU32(z, p) != 33639248) { throw heap IoException("npz: the directory is damaged"); }  // 0x02014b50
             int32 nameLen = Npz.readU16(z, p + 28);
-            int32 extraLen = Npz.readU16(z, p + 30);
-            int32 commLen = Npz.readU16(z, p + 32);
-            int64 lho = Npz.readU32(z, p + 42);
+            int64 extra = p + 46 + (int64) nameLen;
+            int64 extraEnd = extra + (int64) Npz.readU16(z, p + 30);
+            Npz.inside(p, extraEnd - p, zlen, "a directory entry");
             if (Npz.nameMatches(z, p + 46, nameLen, key)) {
-                int32 lnl = Npz.readU16(z, lho + 26);
-                int32 lel = Npz.readU16(z, lho + 28);
-                int64 payloadOff = lho + 30 + (int64) lnl + (int64) lel;
-                int64 usize = Npz.readU32(z, lho + 22);
+                if (Npz.readU16(z, p + 10) != 0) { throw heap IoException("npz: " + key + " is compressed; write it with numpy.savez, not savez_compressed"); }
+                int64 usize = Npz.readU32(z, p + 24);
+                int64 csize = Npz.readU32(z, p + 20);
+                int64 lho = Npz.readU32(z, p + 42);
+                while (extra + 4 <= extraEnd) {
+                    int64 body = extra + 4;
+                    int64 next = body + (int64) Npz.readU16(z, extra + 2);
+                    if (next > extraEnd) { throw heap IoException("npz: the directory is damaged"); }
+                    if (Npz.readU16(z, extra) == 1) {                // zip64: only the fields left at 0xFFFFFFFF, in order
+                        if (usize == 4294967295 && body + 8 <= next) { usize = Npz.readU64(z, body); body = body + 8; }
+                        if (csize == 4294967295 && body + 8 <= next) { csize = Npz.readU64(z, body); body = body + 8; }
+                        if (lho == 4294967295 && body + 8 <= next) { lho = Npz.readU64(z, body); }
+                    }
+                    extra = next;
+                }
+                Npz.inside(lho, 30, zlen, key);
+                int64 from = lho + 30 + (int64) Npz.readU16(z, lho + 26) + (int64) Npz.readU16(z, lho + 28);
+                Npz.inside(from, usize, zlen, key);
                 int8[] mem = heap int8[usize];
-                int64 kk = 0;
-                while (kk < usize) { mem[kk] = z[payloadOff + kk]; kk = kk + 1; }
+                int64 k = 0;
+                while (k < usize) { mem[k] = z[from + k]; k = k + 1; }
                 return #mem;
             }
-            p = p + 46 + (int64) nameLen + (int64) extraLen + (int64) commLen;
+            p = extraEnd + (int64) Npz.readU16(z, p + 32);
             i = i + 1;
         }
-        int8[] empty = heap int8[0];
-        return #empty;
+        throw heap IoException("npz: no array named " + key);
     }
 
     /** Load member `key` from the `.npz` at `path` as a `float32` tensor. */
