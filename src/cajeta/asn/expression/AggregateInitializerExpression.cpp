@@ -201,6 +201,16 @@ namespace cajeta {
             }
             if (value->getType() != fieldTy) {
                 llvm::Type* srcTy = value->getType();
+                // An address in a number's slot is a value nobody loaded: never store its bits.
+                if (srcTy->isPointerTy()
+                        && (fieldTy->isIntegerTy() || fieldTy->isFloatingPointTy())) {
+                    char buf[512];
+                    snprintf(buf, sizeof(buf),
+                        "aggregate initializer for '%s': the expression bound to "
+                        "field '%s' has no value of the field's type",
+                        typeName.c_str(), prop->getName().c_str());
+                    throw Exception(buf, "CAJETA_ERROR_AGGREGATE_INIT_TYPE");
+                }
                 if (fieldTy->isIntegerTy() && srcTy->isIntegerTy()) {
                     value = convertIntBySource(*builder, value, fieldTy, convertsSigned(srcExpr, module));
                 } else if (fieldTy->isFloatingPointTy() && srcTy->isFloatingPointTy()) {
@@ -270,7 +280,8 @@ namespace cajeta {
                 if (!b.expression->getResolvedType()) {
                     b.expression->resolveTypes(module);
                 }
-                llvm::Value* value = b.expression->generateCode(module);
+                llvm::Value* value = loadIfLValue(
+                    module, b.expression->generateCode(module), b.expression);
                 storeField(prop, value, b.expression);
                 boundProps.insert(prop.get());
             }
@@ -303,7 +314,8 @@ namespace cajeta {
                 if (!b.expression->getResolvedType()) {
                     b.expression->resolveTypes(module);
                 }
-                llvm::Value* value = b.expression->generateCode(module);
+                llvm::Value* value = loadIfLValue(
+                    module, b.expression->generateCode(module), b.expression);
                 storeField(prop, value, b.expression);
                 boundProps.insert(prop.get());
             }
