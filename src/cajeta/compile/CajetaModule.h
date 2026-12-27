@@ -547,6 +547,16 @@ namespace cajeta {
             return imports;
         }
 
+        // For an error about the unknown type `name`: what this unit imports by that name, which
+        // nothing given to the compiler holds. Empty when it imports none.
+        std::string importHint(const std::string& name) const {
+            auto imp = imports.find(name);
+            if (imp == imports.end() || imp->second.empty()) return "";
+            const auto& [package, q] = *imp->second.begin();
+            return ": it is imported as " + q->toCanonical() + ", and no source or archive given to the compiler"
+                " holds that. If " + package + " is a dependency, put its archive on the classpath too";
+        }
+
         // A bare type name as this unit sees it: its single-type import of that name,
         // else the unit's own package. A qualified name is returned as is.
         QualifiedNamePtr scopedBound(const QualifiedNamePtr& q) {

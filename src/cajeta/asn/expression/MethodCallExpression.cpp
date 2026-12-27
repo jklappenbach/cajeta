@@ -7049,10 +7049,20 @@ namespace cajeta {
             if (!receiver && !receiverType) {
                 if (auto idExpr = dynamic_pointer_cast<IdentifierExpression>(
                         children[0])) {
+                    // A template's body is written against the imports of the unit it is declared in.
+                    std::string hint = module->importHint(idExpr->getTextValue());
+                    MethodPtr in = module->getCurrentMethod();
+                    if (hint.empty() && in && in->getModule()) {
+                        hint = in->getModule()->importHint(idExpr->getTextValue());
+                    }
+                    if (hint.empty() && in && in->getParent() && in->getParent()->getModule()) {
+                        hint = in->getParent()->getModule()->importHint(idExpr->getTextValue());
+                    }
                     throw locatedException(
                         getSourceLine(), getSourceColumn() + 1,
                         "unknown type '" + idExpr->getTextValue()
-                            + "' (no class, and no local of that name, is in scope)",
+                            + "' (no class, and no local of that name, is in scope)"
+                            + hint,
                         "CAJETA_ERROR_UNRESOLVED_TYPE");
                 }
             }

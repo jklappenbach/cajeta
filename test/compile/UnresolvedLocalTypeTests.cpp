@@ -145,3 +145,20 @@ TEST(UnresolvedLocalTypeTests, knownTypesInNestedBlocksStillCompile) {
     ASSERT_NE(run, nullptr);
     EXPECT_EQ(run(), 16);
 }
+
+// open-defects D-28: a package on the classpath without the one it depends on.
+TEST(UnresolvedLocalTypeTests, anImportThatNothingHoldsIsNamed) {
+    std::string src =
+        "package test;\n"
+        "import dev.nowhere.kernels.Gone;\n"
+        "public final class D {\n"
+        "    public static int32 run() { Gone.into(3); return 0; }\n"
+        "}\n";
+    try {
+        CajetaJit::compile(src, "test.D");
+        FAIL() << "expected CAJETA_ERROR_UNRESOLVED_TYPE";
+    } catch (cajeta::Exception& e) {
+        EXPECT_EQ(e.getErrorId(), "CAJETA_ERROR_UNRESOLVED_TYPE");
+        EXPECT_NE(e.getMessage().find("imported as dev.nowhere.kernels.Gone"), std::string::npos) << e.getMessage();
+    }
+}
