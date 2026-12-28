@@ -398,10 +398,65 @@ private:
         return made[v] = out;
     }
 
+    // Indexes against one length that differ from `first`'s by constants, `low` to `high`: where the lowest
+    // and the highest are in range at both ends of the loop, all of them are, all the way.
+    struct Family { Range first; APInt low, high; };
+
+    bool inFamily(const Range& r) {
+        return !r.fixed && r.through.empty() && (r.whole || isa<SCEVConstant>(r.index->getStepRecurrence(se)));
+    }
+    const SCEV* keyOf(const Range& r) { return r.whole ? r.whole : static_cast<const SCEV*>(r.index); }
+
+    SmallVector<Family, 8> families() {
+        SmallVector<Family, 8> out;
+        for (const Check& c : checks)
+            for (const Range& r : c.ranges) {
+                if (!inFamily(r)) continue;
+                bool placed = false;
+                for (Family& f : out) {
+                    if (f.first.length != r.length || (f.first.whole == nullptr) != (r.whole == nullptr)
+                        || keyOf(f.first)->getType() != keyOf(r)->getType()) continue;
+                    auto* apart = dyn_cast<SCEVConstant>(se.getMinusSCEV(keyOf(r), keyOf(f.first)));
+                    if (!apart || apart->getAPInt().abs().getActiveBits() > 40) continue;
+                    const APInt d = apart->getAPInt().sextOrTrunc(64);
+                    f.low = APIntOps::smin(f.low, d);
+                    f.high = APIntOps::smax(f.high, d);
+                    placed = true;
+                    break;
+                }
+                if (!placed) out.push_back({r, APInt(64, 0), APInt(64, 0)});
+            }
+        return out;
+    }
+
+    // A plain counter's family: its first and last value, each with the lowest and the highest constant.
+    Value* countedFits(const Range& r, Value* turns, SCEVExpander& expand, IRBuilder<>& b,
+                       const APInt& low, const APInt& high) {
+        Instruction* at = entry->getTerminator();
+        Type* i64 = b.getInt64Ty();
+        const APInt& step = cast<SCEVConstant>(r.index->getStepRecurrence(se))->getAPInt();
+        Value* first = expand.expandCodeFor(r.index->getStart(), i64, at);
+        b.SetInsertPoint(at);
+        Value* way = b.CreateBinaryIntrinsic(Intrinsic::umul_with_overflow, turns, b.getInt64(step.abs().getZExtValue()));
+        Value* ok = b.CreateNot(b.CreateExtractValue(way, 1));
+        Value* far = b.CreateExtractValue(way, 0);
+        ok = b.CreateAnd(ok, b.CreateICmpULE(far, b.getInt64(uint64_t(1) << 62)));
+        Value* last = step.isNegative() ? b.CreateSub(first, far) : b.CreateAdd(first, far);
+        Value* length = moved(r.length, b);
+        ok = b.CreateAnd(ok, b.CreateICmpSGE(length, b.getInt64(0)));
+        for (Value* end : {first, last})
+            for (const APInt* by : {&low, &high}) {
+                ok = b.CreateAnd(ok, b.CreateICmpULT(b.CreateAdd(end, b.getInt(*by)), length));
+                if (low == high) break;
+            }
+        return ok;
+    }
+
     // Whether a widened counter's index is in range at the counter's first and last value, the counter not
     // having wrapped between them. The index then moves less than 2^60 from its first value without passing
     // the top, so every value between is in range too. Null when it cannot be worked out here.
-    Value* widenedFits(const Range& r, Value* turns, SCEVExpander& expand, IRBuilder<>& b) {
+    Value* widenedFits(const Range& r, Value* turns, SCEVExpander& expand, IRBuilder<>& b,
+                       const APInt& low, const APInt& high) {
         Instruction* at = entry->getTerminator();
         Type *i64 = b.getInt64Ty(), *narrow = r.index->getType();
         const unsigned w = narrow->getIntegerBitWidth();
@@ -417,9 +472,9 @@ private:
         Value* far = b.CreateExtractValue(way, 0);
         ok = b.CreateAnd(ok, b.CreateICmpULE(far, b.getInt64(uint64_t(1) << 33)));
         Value* last = step.isNegative() ? b.CreateSub(from, far) : b.CreateAdd(from, far);
-        const int64_t low = r.isSigned ? -(int64_t(1) << (w - 1)) : 0;
-        const int64_t high = r.isSigned ? (int64_t(1) << (w - 1)) - 1 : (int64_t) ((uint64_t(1) << w) - 1);
-        ok = b.CreateAnd(ok, b.CreateAnd(b.CreateICmpSGE(last, b.getInt64(low)), b.CreateICmpSLE(last, b.getInt64(high))));
+        const int64_t least = r.isSigned ? -(int64_t(1) << (w - 1)) : 0;
+        const int64_t most = r.isSigned ? (int64_t(1) << (w - 1)) - 1 : (int64_t) ((uint64_t(1) << w) - 1);
+        ok = b.CreateAnd(ok, b.CreateAnd(b.CreateICmpSGE(last, b.getInt64(least)), b.CreateICmpSLE(last, b.getInt64(most))));
         Value* lastNarrow = b.CreateTrunc(last, narrow, "counter.last");
         const SCEV* atLast = InPlaceOf(se, r.index, se.getUnknown(lastNarrow)).visit(r.whole);
         Value* first = expand.expandCodeFor(atStart, i64, at);
@@ -427,8 +482,12 @@ private:
         b.SetInsertPoint(at);
         Value* length = moved(r.length, b);
         ok = b.CreateAnd(ok, b.CreateICmpSGE(length, b.getInt64(0)));
-        ok = b.CreateAnd(ok, b.CreateICmpULT(first, length));
-        return b.CreateAnd(ok, b.CreateICmpULT(end, length));
+        for (Value* at2 : {first, end})
+            for (const APInt* by : {&low, &high}) {
+                ok = b.CreateAnd(ok, b.CreateICmpULT(b.CreateAdd(at2, b.getInt(*by)), length));
+                if (low == high) break;
+            }
+        return ok;
     }
 
     // One condition, before the loop, that every check's first and last index is in range.
@@ -455,18 +514,19 @@ private:
             fits = b.CreateAnd(fits, b.CreateNot(broken));
         }
         SmallVector<Range, 8> seen;
+        for (const Family& family : families()) {
+            Value* ok = family.first.whole ? widenedFits(family.first, turns, expand, b, family.low, family.high)
+                                           : countedFits(family.first, turns, expand, b, family.low, family.high);
+            if (!ok) return nullptr;
+            fits = b.CreateAnd(fits, ok, "in.range");
+        }
         for (const Check& c : checks)
             for (const Range& r : c.ranges) {
+                if (inFamily(r)) continue;
                 if (any_of(seen, [&](const Range& s) {
                         return s.index == r.index && s.fixed == r.fixed && s.length == r.length && s.whole == r.whole
                             && s.through == r.through; })) continue;
                 seen.push_back(r);
-                if (r.whole) {
-                    Value* ok = widenedFits(r, turns, expand, b);
-                    if (!ok) return nullptr;
-                    fits = b.CreateAnd(fits, ok, "in.range");
-                    continue;
-                }
                 if (r.fixed) {
                     Value* length = moved(r.length, b);
                     Value* ok = b.CreateAnd(b.CreateICmpULT(moved(r.fixed, b), length),
