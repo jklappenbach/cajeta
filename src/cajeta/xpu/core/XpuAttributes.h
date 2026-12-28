@@ -36,6 +36,8 @@ namespace xpu {
         static constexpr const char* Unbounded    = "Unbounded";
         // @Access narrows a buffer parameter's mode; @Streaming makes its access non-temporal.
         static constexpr const char* Access       = "Access";
+        // @Extent(e) states how many elements a kernel's buffer parameter holds (kernel-buffer-extents).
+        static constexpr const char* Extent       = "Extent";
         static constexpr const char* Streaming    = "Streaming";
         // @Cost is refused: a kernel's cost is derived or measured, never declared (manifest D6).
         static constexpr const char* Cost         = "Cost";

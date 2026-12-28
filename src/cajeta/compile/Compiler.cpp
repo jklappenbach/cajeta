@@ -64,6 +64,7 @@
 #include "../xpu/XpuTarget.h"
 #include "../xpu/core/KernelManifest.h"
 #include "../xpu/core/LaunchBlocks.h"
+#include "../xpu/core/KernelExtent.h"
 #include "../xpu/mir/XpuMirBuilder.h"
 #include "../asn/expression/LiteralExpression.h"
 #include "../xpu/nvidia/NvptxBackend.h"
@@ -2809,6 +2810,7 @@ namespace cajeta {
         }
         // The largest constant block per kernel budgets amdgpu registers, and a block every
         // site agrees on pins the kernel (workgroup-reduce 6.8).
+        cajeta::xpu::checkExtents(xpuModules);
         cajeta::xpu::LaunchBlocks launchBlocks = cajeta::xpu::scanLaunchBlocks(xpuModules);
         std::unordered_map<std::string, unsigned>& kernelMaxThreads = launchBlocks.maxThreads;
         std::unordered_map<std::string, unsigned>& kernelUnboundedBlock = launchBlocks.unboundedSites;

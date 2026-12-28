@@ -6,6 +6,7 @@
 #include "cajeta/xpu/core/XpuAttributes.h"
 #include "cajeta/xpu/core/KernelManifest.h"
 #include "cajeta/xpu/core/LaunchBlocks.h"
+#include "cajeta/xpu/core/KernelExtent.h"
 #include "cajeta/xpu/XpuTarget.h"
 
 #include "cajeta/error/Diagnostics.h"
@@ -1263,6 +1264,7 @@ BuiltJit buildJitImpl(const JitRunOptions& opts) {
         // Without XPU kernel registration a JIT'd kernel.launch finds no backend,
         // silently no-ops, and leaves every output buffer zero. Gated on --xpu-backend.
         if (!opts.xpuBackends.empty() && primary) {
+            cajeta::xpu::checkExtents(mods);
             std::vector<cajeta::MethodPtr> kernels;
             for (auto& m : mods) {
                 if (!m) continue;

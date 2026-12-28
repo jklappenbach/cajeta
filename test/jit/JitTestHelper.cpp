@@ -35,6 +35,7 @@
 #include "cajeta/xpu/core/XpuAttributes.h"
 #include "cajeta/xpu/XpuTarget.h"
 #include "cajeta/xpu/core/LaunchBlocks.h"
+#include "cajeta/xpu/core/KernelExtent.h"
 
 #include "JitWinSymbols.h"
 #include "JitErrorShim.h"
@@ -1478,6 +1479,10 @@ std::unique_ptr<CajetaJit> CajetaJit::compile(
     // The ctors run in jit->initialize() below (after the JIT is built). No-op
     // when there are no kernels or ptxas is unavailable.
     {
+        {
+            auto all = compiler->getModules();
+            cajeta::xpu::checkExtents({all.begin(), all.end()});
+        }
         std::vector<cajeta::MethodPtr> kernels;
         for (auto& m : compiler->getModules()) {
             for (auto& method : m->getXpuMethods()) {
