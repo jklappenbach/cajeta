@@ -5,7 +5,9 @@ Julian 2026-12-28, asked what to work on next: "Spec: kernels state their sizes
 (Recommended)". Decided with Julian the same day: the extent is spelled on the
 parameter; the first version shows the two measured index forms and the
 strided one; the kernels library adopts it and reports what it has not
-covered. §7 lists what is still open.
+covered; a strided extent is exact and uses subtraction; a check that is kept
+compares with the stated extent; only kernels state extents; the report is in
+the kernels library's census. Nothing is open; the spec waits for approval.
 
 ## 1. Definition
 
@@ -91,13 +93,16 @@ public static void max2d<E>(KernelBuffer<E> out, KernelBuffer<E> argmax,
 - **2.1** When a kernel's buffer parameter carries `@Extent(e)`, the kernel
   may read and write that buffer's elements 0 to `e - 1` and no others.
 - **2.2** When `e` is made of the kernel's integer parameters, a class
-  template's integer parameters, integer constants, `+`, `*` and parentheses,
-  it is accepted. (Other operators: §7.6.)
+  template's integer parameters, integer constants, `+`, `-`, `*` and
+  parentheses, it is accepted. Division, `min` and `max` are not: nothing in
+  §5 needs them yet.
 - **2.3** When `e` names anything else, such as a buffer, a local or a
   floating-point parameter, compilation fails naming it.
 - **2.4** When `@Extent` is on a parameter that is not a `KernelBuffer`, or on
-  a method that is not a kernel, compilation fails naming the parameter.
-  (`@Device` helpers: §7.7.)
+  a method that is not a kernel, compilation fails naming the parameter. That
+  includes a `@Device` helper: it sees the buffer it was passed, with the
+  calling kernel's extent. (Julian 2026-12-28: "Kernels only (Recommended)";
+  not chosen: "Helpers too".)
 - **2.5** When a buffer parameter carries no `@Extent`, nothing changes for
   it.
 - **2.6** When the argument is a slice, the extent is held against the
@@ -114,8 +119,11 @@ Proposed:
   buffer it is stated of, the launch raises `XpuLaunchException` naming the
   kernel, the parameter, the extent and the buffer's elements, and nothing
   runs.
-- **3.2** When the product that makes up an extent does not fit 64 bits, the
-  launch raises the same way.
+- **3.2** When an extent's value does not fit 64 bits, the launch raises the
+  same way.
+- **3.6** When an extent's value is below zero, it is taken as zero: the
+  kernel may touch no element of that buffer. A strided extent at a count of
+  zero is the case.
 - **3.3** When bounds checking is off, a statement is not evaluated.
 - **3.4** When a kernel is launched other than from a launch site (a driver, a
   test that drives a compiled kernel), the statement is evaluated the same.
@@ -129,7 +137,11 @@ Proposed:
 - **4.1** When an access's index is shown below the stated extent, the access
   gets no check, on every backend that checks.
 - **4.2** When an access's index is not shown below the stated extent, it is
-  checked as it is today, against the buffer's length.
+  checked against the stated extent. An index inside the buffer and past the
+  extent is refused like one past the buffer. (Julian 2026-12-28: "The stated
+  extent (Recommended)"; not chosen: "The buffer's length, as today".)
+- **4.5** When a buffer has no stated extent, its accesses are checked against
+  its length, as today.
 - **4.3** When a statement is wrong and the launch did not catch it, no access
   passes the buffer's end: 3.1 makes the extent no larger than the buffer
   before anything runs.
@@ -152,9 +164,12 @@ today (4.2).
   under `a` and `t % b` is under `b`, and so on through a chain
   (`q = t / ow`, `y = q % oh`, `p = q / oh`). The kernel's first test,
   `if (t < n * c * oh * ow)`, is where such a chain starts.
-- **5.3** Strided. When an index is `offset + i * stride`, `i` is shown under
-  a count, and the extent is the matching expression of the same offset,
-  stride and count, the index is under the extent. (Its spelling: §7.5.)
+- **5.3** Strided. When an index is `offset + i * stride`, `i` is shown at
+  least 0 and under `count`, and the extent is
+  `offset + (count - 1) * stride + 1`, the index is under the extent. The
+  extent is exact: the last element touched, plus one. (Julian 2026-12-28:
+  "Exact, with subtraction"; not chosen: "offset + count * stride
+  (Recommended)", "A form of its own".)
 - **5.4** When a size appears in the extent under one name and in the index
   under another that the kernel computed from it, the form is not shown. The
   proof matches the kernel's parameters, not values equal to them.
@@ -173,9 +188,13 @@ report", "Compiler only".
 - **6.2** When a kernel states an extent, its rows are measured before and
   after on the cpu and on amdgpu with the checks on, and the figures are
   recorded with the change.
-- **6.3** When the library is built, each of its kernels that still has a
-  check inside a loop, on a buffer with no stated extent, is named in a build
-  note with the buffer. (What the note is part of: §7.8.)
+- **6.3** When the kernels library's tests take their census, each kernel that
+  still has a check inside a loop, on a buffer with no stated extent, is
+  listed with the buffer. The run does not fail for it. (Julian 2026-12-28:
+  "The kernels library's census (Recommended)"; not chosen: "Every project's
+  build output", "Census, and it fails on new ones".)
+- **6.5** When another project wants the same list for its own kernels, a
+  switch on its build prints it.
 - **6.4** When the two 128-wide block tiles that spill with the device checks
   run without a spill, the amdgpu default can be asked of Julian again.
 
@@ -185,19 +204,8 @@ report", "Compiler only".
 
 ## 7. Open questions
 
-Settled 2026-12-28: how an extent is spelled (§2), the index forms of the first
-version (§5), and the kernels library's part (§6).
-
-- **7.4** Whether a check that remains compares with the stated extent, which
-  is made of the kernel's own scalars, or with the buffer's length as today.
-- **7.5** How a strided extent is written. The exact one is
-  `offset + (count - 1) * stride + 1`, which needs subtraction and has no
-  sensible value at a count of zero; `offset + count * stride` needs neither
-  and asks for up to `stride - 1` elements the kernel never touches, so a
-  buffer that ends on its last strided element would be refused.
-- **7.6** Which operators an extent may use beyond `+` and `*`: `-`, `/`,
-  `min` and `max`.
-- **7.7** Whether a `@Device` helper's buffer parameter may carry an extent,
-  or only a kernel's.
-- **7.8** Where the note of 6.3 lives: the compiler's build output for every
-  project, or the kernels library's own census.
+None. Settled with Julian 2026-12-28: the spelling (§2), the index forms (§5),
+the kernels library's part (§6), what a kept check compares with (4.2), the
+strided extent (5.3), kernels only (2.4) and where the report lives (6.3). The
+operators of 2.2 follow from 5.3 and are Claude's proposal, for approval with
+the rest.
