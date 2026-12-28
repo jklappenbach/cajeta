@@ -722,6 +722,7 @@ private:
         for (unsigned hops = 0; hops < 64; ++hops) {
             auto* op = dyn_cast<Operator>(p);
             if (auto* gep = dyn_cast<GEPOperator>(p)) p = gep->getPointerOperand();
+            else if (auto* held = dyn_cast<FreezeInst>(p)) p = held->getOperand(0);
             else if (op && (op->getOpcode() == Instruction::AddrSpaceCast || op->getOpcode() == Instruction::BitCast)) p = op->getOperand(0);
             else break;
         }
@@ -1011,6 +1012,7 @@ private:
             if (Value* mine = owned(p)) return mine;
             if (isa<Argument>(p) || isa<AllocaInst>(p) || isa<GlobalVariable>(p)) return nullptr;
             if (auto* gep = dyn_cast<GEPOperator>(p)) { p = gep->getPointerOperand(); continue; }
+            if (auto* held = dyn_cast<FreezeInst>(p)) { p = held->getOperand(0); continue; }
             if (auto* op = dyn_cast<Operator>(p); op && (op->getOpcode() == Instruction::AddrSpaceCast
                                                          || op->getOpcode() == Instruction::BitCast)) {
                 p = op->getOperand(0);
