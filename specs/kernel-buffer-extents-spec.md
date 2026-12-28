@@ -1,13 +1,14 @@
 # Kernel buffer extents
 
-Status: **draft** 2026-12-28. Origin: open-defects D-22 (kernel bounds checks).
+Status: **approved** 2026-12-28 (Julian, "Approve, write the plan"). Origin:
+open-defects D-22 (kernel bounds checks). Plan: `agents/kernel-buffer-extents-plan.md`.
 Julian 2026-12-28, asked what to work on next: "Spec: kernels state their sizes
 (Recommended)". Decided with Julian the same day: the extent is spelled on the
 parameter; the first version shows the two measured index forms and the
 strided one; the kernels library adopts it and reports what it has not
 covered; a strided extent is exact and uses subtraction; a check that is kept
 compares with the stated extent; only kernels state extents; the report is in
-the kernels library's census. Nothing is open; the spec waits for approval.
+the kernels library's census.
 
 ## 1. Definition
 
