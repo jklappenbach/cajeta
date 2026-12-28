@@ -373,6 +373,9 @@ public:
         if (record) {
             cast<Instruction>(lengths)->eraseFromParent();
             reportAtReturns();
+            if (noted)
+                errs() << "[access-bounds] " << f.getName() << ": device checks by index " << movedByIndex << ", by address "
+                       << movedByAddress << ", by mask " << movedByMask << ", ending the work item " << stopped << "\n";
         }
         return unnamed;
     }
@@ -501,17 +504,62 @@ public:
         if (a.fork || a.kept || a.lanes || a.at->getType()->isVectorTy()) return false;
         Value* base = owner(a.at);
         auto size = ownBytes(base);
-        if (!size || g.ptr->stripPointerCasts() != base) return false;
+        if (!size) return false;
         const APInt span = g.high - g.low;
         if (span.isNegative() || span.ugt(*size)) return false;
+        // What lies between the owner's start and the group's pointer: offsets by values of known ranges.
+        auto under = offsetRange(g.ptr, base, ranges);
+        if (!under) return false;
         ConstantRange part(APInt(64, 0));
         if (Value* v = g.root.value) {
             ConstantRange narrow = ranges.of(v);
             if (g.root.form == Form::Wide && narrow.getBitWidth() != 64) return false;
             part = g.root.form == Form::Signed ? narrow.signExtend(64) : narrow.zextOrTrunc(64);
         }
-        ConstantRange off = part.multiply(ConstantRange(g.scale)).add(ConstantRange(g.low));
-        return !off.isEmptySet() && off.getUnsignedMax().ult(APInt(64, *size) - span + 1);
+        // Each sum is one that cannot wrap, so that the highest value the result gives is the highest there is.
+        bool wraps = false;
+        auto sum = [&](const ConstantRange& x, const ConstantRange& y) {
+            if (x.isFullSet() || y.isFullSet() || x.isSignWrappedSet() || y.isSignWrappedSet()) { wraps = true; return x; }
+            bool lowOver = false, highOver = false;
+            (void) x.getSignedMin().sadd_ov(y.getSignedMin(), lowOver);
+            (void) x.getSignedMax().sadd_ov(y.getSignedMax(), highOver);
+            wraps = wraps || lowOver || highOver;
+            return x.add(y);
+        };
+        ConstantRange scaled = part.multiply(ConstantRange(g.scale));
+        ConstantRange off = sum(sum(*under, scaled), ConstantRange(g.low));
+        if (wraps || off.isEmptySet() || off.isFullSet() || off.getSignedMin().isNegative()) return false;
+        return off.getUnsignedMax().ult(APInt(64, *size) - span + 1);
+    }
+
+    // The range of `p`'s distance from `base`, reached through offsets and casts; none when it is not known.
+    std::optional<ConstantRange> offsetRange(Value* p, Value* base, Ranges& ranges) {
+        ConstantRange total(APInt(64, 0));
+        for (unsigned hops = 0; hops < 16; ++hops) {
+            if (p == base) return total;
+            auto* op = dyn_cast<Operator>(p);
+            if (op && (op->getOpcode() == Instruction::AddrSpaceCast || op->getOpcode() == Instruction::BitCast)) {
+                p = op->getOperand(0);
+                continue;
+            }
+            auto* gep = dyn_cast<GEPOperator>(p);
+            if (!gep || gep->getType()->isVectorTy()) return std::nullopt;
+            const unsigned w = dl.getIndexTypeSizeInBits(gep->getType());
+            SmallMapVector<Value*, APInt, 4> steps;
+            APInt fixed(w, 0);
+            if (!gep->collectOffset(dl, w, steps, fixed)) return std::nullopt;
+            total = total.add(ConstantRange(fixed.sext(64)));
+            for (auto& [v, scale] : steps) {
+                ConstantRange of = ranges.of(v);
+                if (of.isFullSet() || of.getBitWidth() > 64) return std::nullopt;
+                // An index is taken with its sign; a range that wraps as a signed value says nothing.
+                if (of.isSignWrappedSet()) return std::nullopt;
+                total = total.add(of.signExtend(64).multiply(ConstantRange(scale.sext(64))));
+            }
+            if (total.isFullSet()) return std::nullopt;
+            p = gep->getPointerOperand();
+        }
+        return std::nullopt;
     }
 
 private:
@@ -1285,7 +1333,8 @@ private:
             if (maskOperand(a->in) >= 0) return true;
             return !isa<MemIntrinsic>(a->in) && safePlace(*a) != nullptr;
         };
-        if (!llvm::all_of(all, held)) return stopWhen(bad, first.in, arg, shown);
+        if (!llvm::all_of(all, held)) { ++stopped; return stopWhen(bad, first.in, arg, shown); }
+        ++(maskOperand(first.in) >= 0 ? movedByMask : movedByAddress);
         IRBuilder<> b(first.in);
         keepFault(b, bad);
         for (const Access* a : all) {
@@ -1344,6 +1393,7 @@ private:
         }
         Value* safe = narrow ? nullptr : sinkFor(space, span.getZExtValue());
         if (!narrow && !safe) return false;
+        ++(narrow ? movedByIndex : movedByAddress);
         keepFault(b, bad);
         if (narrow) {
             Value* home = b.getInt32((uint32_t) (-g.low).sdiv(g.scale).getSExtValue());
@@ -1422,6 +1472,7 @@ private:
     AllocaInst* faultWord = nullptr;
     static constexpr uint64_t kSinkBytes = 2048;
     static constexpr uint64_t kOwnSinkBytes = 256;
+    unsigned movedByIndex = 0, movedByAddress = 0, movedByMask = 0, stopped = 0;
     std::map<unsigned, Value*> ownSinks;
     SmallVector<Run, 4> runs;
     std::map<Value*, Held> helds;
