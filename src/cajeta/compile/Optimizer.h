@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <cstdint>
 #include <vector>
 
@@ -88,6 +89,7 @@ void proveBlockBounds(llvm::Function& f, llvm::TargetMachine* tm);
     void vectorizeFunction(llvm::Function& f, llvm::TargetMachine* tm,
                            bool scalarizeVectorValues = false,
                            llvm::StringRef kernelName = {},
-                           llvm::Value* blockX = nullptr);
+                           llvm::Value* blockX = nullptr,
+                           const std::function<void(llvm::Function&)>& beforeLoops = {});
 
 } // namespace cajeta

@@ -132,6 +132,16 @@ struct DumpBeforeLoopVectorizePass : llvm::PassInfoMixin<DumpBeforeLoopVectorize
     }
 };
 
+// The caller's own step on the scalar function, just before its loops are vectorized.
+struct BeforeLoopsPass : llvm::PassInfoMixin<BeforeLoopsPass> {
+    std::function<void(llvm::Function&)> step;
+    explicit BeforeLoopsPass(std::function<void(llvm::Function&)> s) : step(std::move(s)) {}
+    llvm::PreservedAnalyses run(llvm::Function& f, llvm::FunctionAnalysisManager&) {
+        step(f);
+        return llvm::PreservedAnalyses::none();
+    }
+};
+
 // Re-stamp the parallel access groups of the work-item loops.
 //
 // CpuRegistration tags every memory access of a work-item loop with one
@@ -766,7 +776,7 @@ void fuseFunctions(const std::vector<llvm::Function*>& fns, llvm::TargetMachine*
 
 void vectorizeFunction(llvm::Function& f, llvm::TargetMachine* tm,
                        bool scalarizeVectorValues, llvm::StringRef kernelName,
-                       llvm::Value* blockX) {
+                       llvm::Value* blockX, const std::function<void(llvm::Function&)>& beforeLoops) {
     if (f.isDeclaration()) return;
     PassEnv env(tm, &f.getContext());
 
@@ -872,6 +882,7 @@ void vectorizeFunction(llvm::Function& f, llvm::TargetMachine* tm,
     // merged store stays untagged and the epilogue's reduce is left scalar.
     if (!xpu::xpuFault("keep-dropped-access-groups"))
         fpm.addPass(RestampParallelAccessGroupsPass());  // 4.2.1.10
+    if (beforeLoops) fpm.addPass(BeforeLoopsPass(beforeLoops));
     if (const char* preLv = std::getenv("CAJETA_XPU_CPU_DUMP_PRELV"))
         fpm.addPass(DumpBeforeLoopVectorizePass(preLv));
     fpm.addPass(llvm::LoopVectorizePass());           // the work-item loop → SIMD

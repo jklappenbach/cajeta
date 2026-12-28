@@ -1581,7 +1581,8 @@ typedef void (*cajeta_cpu_launch_fn)(void** argv, const int32_t* coord);
 static const int64_t g_cpu_no_lengths[CAJ_CPU_BOUNDS_ARGS] = {
 #define CAJ_L8 INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX
     CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8};
-// hit: 1 + the argument, or CAJ_CPU_BOUNDS_ARGS + 1 for the kernel's own shared or local memory
+// hit: 1 + the argument; CAJ_CPU_BOUNDS_ARGS + 1 for the kernel's own shared or local memory, + 2 for a block
+// of more work items than the kernel declares (`at` is then how many)
 struct caj_cpu_bounds_fault { int32_t hit; int64_t at, length; };
 static __thread const int64_t* g_cpu_block_lengths = g_cpu_no_lengths;
 static __thread struct caj_cpu_bounds_fault* g_cpu_block_fault;
@@ -1602,7 +1603,7 @@ void __cajeta_xpu_cpu_bounds_fault(int32_t arg, int64_t at) {
     struct caj_cpu_bounds_fault* f = g_cpu_block_fault;
     int32_t none = 0;
     if (!f || arg >= CAJ_CPU_BOUNDS_ARGS) return;
-    const int32_t hit = arg < 0 ? CAJ_CPU_BOUNDS_ARGS + 1 : arg + 1;
+    const int32_t hit = arg < 0 ? CAJ_CPU_BOUNDS_ARGS - arg : arg + 1;
     if (__atomic_compare_exchange_n(&f->hit, &none, hit, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
         f->at = at;
         f->length = arg < 0 ? -1 : g_cpu_block_lengths[arg];
@@ -2384,7 +2385,7 @@ static void caj_cpu_bounds_raise(const char* name, const struct caj_cpu_bounds_f
     if (!f->hit) return;
     cajeta_xpu_note_launch_refusal(name, CAJ_XPU_CPU);
     g_xpu_refusal_reason = 13;
-    g_xpu_refusal_detail[0] = f->hit > CAJ_CPU_BOUNDS_ARGS ? -1 : f->hit - 1;
+    g_xpu_refusal_detail[0] = f->hit > CAJ_CPU_BOUNDS_ARGS ? CAJ_CPU_BOUNDS_ARGS - f->hit : f->hit - 1;
     g_xpu_refusal_detail[1] = f->length;
     g_xpu_refusal_detail[2] = f->at;
 }

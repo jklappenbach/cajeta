@@ -155,7 +155,12 @@ kernel, the argument, the buffer's bytes and where the access starts,
 and the next launch runs as usual. Under `trap` the program stops at
 the access. A slice is checked against its own end. A kernel's own
 `shared` arrays and local arrays are checked the same way against
-their declared size. The GPU backends do not check.
+their declared size, and a fill or copy is checked over its whole
+length. An array whose every index is shown to stay inside it when the
+kernel is built gets no check. That proof rests on the kernel's largest
+block, `@Occupancy(maxThreads = N)` or the one block its launch sites
+pass, so a launch with a larger block raises and runs nothing. The GPU
+backends do not check.
 
 - Debug default: `on`. It is the most user-visible source of "why
   did my program crash?", so keep it loud.

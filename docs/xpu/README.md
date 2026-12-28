@@ -149,7 +149,7 @@ author and half are measured from its compiled code.
 
 | annotation | what it tells the toolchain |
 |---|---|
-| `@Occupancy(maxThreads = N)` | the kernel's structural launch ceiling, so the backend budgets registers for the true block rather than a worst-case 1024 threads |
+| `@Occupancy(maxThreads = N)` | the kernel's structural launch ceiling, so the backend budgets registers for the true block rather than a worst-case 1024 threads. On the cpu a launch with a larger block raises `XpuLaunchException` and runs nothing |
 | `@Occupancy(maxWaves = N)` | the same bound in waves, for a kernel written as N waves whose thread count follows the wave width (256 threads at wave 32, 512 at wave 64) |
 | `@Occupancy(maxRegisters = N)`, `minResident = N` | explicit register and residency pins; a spilling kernel's remedy (NVPTX honours all four; AMD has no register pin; Vulkan's workgroup size is a specialisation constant and the annotation is a no-op there) |
 | `@Wave(width = N)` | the lane count the body assumes |

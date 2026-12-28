@@ -1,5 +1,7 @@
 #include "CpuAccessBounds.h"
 
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/Utils/Local.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/VectorUtils.h"
@@ -8,7 +10,11 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/IR/ConstantRange.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PatternMatch.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
 
@@ -17,6 +23,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -26,21 +33,305 @@ namespace cajeta::xpu::cpu {
 
 namespace {
 
+// What the values in a block can be, worked out when it is built: enough to show that an index into one of
+// the kernel's own arrays stays inside it. A read of a slot that was filled with zero before it is zero or one
+// of the values stored to the slot. The range of a vector is that of all its lanes.
+class Ranges {
+public:
+    Ranges(Function& f, ScalarEvolution& se, LoopInfo& li, DominatorTree& dt, function_ref<Value*(Value*)> owner)
+        : se(se), li(li), dt(dt) {
+        for (Instruction& in : instructions(f)) {
+            auto slotOf = [&](Value* at) { return dyn_cast_or_null<AllocaInst>(owner(at)); };
+            // A pointer that may be into one slot or another hides the stores made through it.
+            if ((isa<PHINode>(in) || isa<SelectInst>(in)) && in.getType()->isPtrOrPtrVectorTy()) {
+                auto* whole = slotOf(&in);
+                for (Value* op : in.operands())
+                    if (op->getType()->isPtrOrPtrVectorTy())
+                        if (auto* slot = slotOf(op); slot && slot != whole) unknown.insert(slot);
+                continue;
+            }
+            if (isa<PtrToIntInst>(in)) {
+                if (auto* slot = slotOf(in.getOperand(0))) unknown.insert(slot);
+                continue;
+            }
+            if (auto* st = dyn_cast<StoreInst>(&in)) {
+                if (auto* slot = slotOf(st->getPointerOperand())) stored[slot].push_back(st->getValueOperand());
+                else if (auto* deep = dyn_cast<AllocaInst>(getUnderlyingObject(st->getPointerOperand(), 0)))
+                    unknown.insert(deep);
+                if (st->getValueOperand()->getType()->isPtrOrPtrVectorTy())
+                    if (auto* slot = slotOf(st->getValueOperand())) unknown.insert(slot);
+                continue;
+            }
+            if (isa<LoadInst>(in) || isa<GetElementPtrInst>(in) || isa<CastInst>(in) || isa<PHINode>(in)
+                    || isa<SelectInst>(in) || isa<ICmpInst>(in)) continue;
+            auto* ii = dyn_cast<IntrinsicInst>(&in);
+            if (ii && (ii->isLifetimeStartOrEnd() || ii->getIntrinsicID() == Intrinsic::masked_gather
+                       || ii->getIntrinsicID() == Intrinsic::masked_load || ii->getIntrinsicID() == Intrinsic::prefetch)) continue;
+            if (ii && (ii->getIntrinsicID() == Intrinsic::masked_store || ii->getIntrinsicID() == Intrinsic::masked_scatter)) {
+                if (auto* slot = slotOf(ii->getArgOperand(1))) stored[slot].push_back(ii->getArgOperand(0));
+                continue;
+            }
+            if (auto* set = dyn_cast<MemSetInst>(&in)) {
+                auto* slot = slotOf(set->getDest());
+                auto* zero = dyn_cast<ConstantInt>(set->getValue());
+                if (slot && zero && zero->isZero() && set->getDest()->stripPointerCasts() == slot) zeroed[slot].push_back(set);
+                else if (slot) unknown.insert(slot);
+                continue;
+            }
+            // Anything else that is handed a slot's address may write it.
+            for (Value* op : in.operands())
+                if (op->getType()->isPtrOrPtrVectorTy())
+                    if (auto* slot = slotOf(op)) unknown.insert(slot);
+        }
+        this->owner = owner;
+    }
+
+    ConstantRange of(Value* v, unsigned depth = 0) {
+        const unsigned w = v->getType()->getScalarSizeInBits();
+        if (!v->getType()->isIntOrIntVectorTy() || w == 0) return ConstantRange::getFull(w ? w : 64);
+        if (auto it = known.find(v); it != known.end()) return it->second;
+        if (depth > 48 || !open.insert(v).second) return ConstantRange::getFull(w);
+        ConstantRange out = compute(v, w, depth);
+        open.erase(v);
+        known.insert({v, out});
+        return out;
+    }
+
+    // Prints `v` and what it is made of, each with its range.
+    void tell(Value* v, unsigned depth, unsigned most) {
+        if (!v->getType()->isIntOrIntVectorTy()) return;
+        errs().indent(depth * 4) << of(v) << "  " << *v << "\n";
+        auto* in = dyn_cast<Instruction>(v);
+        if (!in || depth >= most) return;
+        if (isa<LoadInst>(in) || (isa<IntrinsicInst>(in) && cast<IntrinsicInst>(in)->getIntrinsicID() == Intrinsic::masked_gather)) {
+            Value* at = isa<LoadInst>(in) ? in->getOperand(0) : cast<IntrinsicInst>(in)->getArgOperand(0);
+            auto* slot = dyn_cast_or_null<AllocaInst>(owner(at));
+            errs().indent(depth * 4 + 4) << "slot " << (slot ? slot->getName() : "none") << (slot && unknown.count(slot) ? " unknown" : "")
+                                         << (slot && zeroed.count(slot) ? " zeroed" : "") << " stores " << (slot ? stored[slot].size() : 0) << "\n";
+            if (slot) for (Value* s : stored[slot]) tell(s, depth + 1, most);
+            return;
+        }
+        for (Value* op : in->operands()) tell(op, depth + 1, most);
+    }
+
+private:
+    ConstantRange compute(Value* v, unsigned w, unsigned depth) {
+        const ConstantRange full = ConstantRange::getFull(w);
+        if (auto* c = dyn_cast<ConstantInt>(v)) return ConstantRange(c->getValue());
+        if (auto* c = dyn_cast<Constant>(v)) {
+            auto* vt = dyn_cast<FixedVectorType>(c->getType());
+            if (!vt) return full;
+            ConstantRange all = ConstantRange::getEmpty(w);
+            for (unsigned k = 0; k < vt->getNumElements(); ++k) {
+                auto* lane = dyn_cast_or_null<ConstantInt>(c->getAggregateElement(k));
+                if (!lane) return full;
+                all = all.unionWith(ConstantRange(lane->getValue()));
+            }
+            return all;
+        }
+        // What the analysis knows of a scalar: a counter's range from its loop's turns, a value's from its bits.
+        ConstantRange out = full;
+        if (!v->getType()->isVectorTy() && se.isSCEVable(v->getType())) out = se.getUnsignedRange(se.getSCEV(v));
+        auto both = [&](const ConstantRange& more) { return out.intersectWith(more); };
+        // `x - (x / c) * c` is what is left of `x` over `c`, also with the quotient read back from a slot.
+        {
+            using namespace PatternMatch;
+            Value *x, *q, *again;
+            const APInt *c, *by;
+            if (match(v, m_Sub(m_Value(x), m_c_Mul(m_Value(q), m_APInt(by)))) && !by->isZero()
+                    && match(kept(q), m_UDiv(m_Value(again), m_APInt(c))) && *c == *by && same(x, again, 0))
+                return both(ConstantRange(APInt(w, 0), *c));
+        }
+        if (auto* bin = dyn_cast<BinaryOperator>(v))
+            return both(of(bin->getOperand(0), depth + 1).binaryOp(bin->getOpcode(), of(bin->getOperand(1), depth + 1)));
+        if (auto* cast = dyn_cast<CastInst>(v)) {
+            if (!isa<TruncInst>(v) && !isa<ZExtInst>(v) && !isa<SExtInst>(v)) return out;
+            return both(of(cast->getOperand(0), depth + 1).castOp(cast->getOpcode(), w));
+        }
+        if (auto* sel = dyn_cast<SelectInst>(v))
+            return both(of(sel->getTrueValue(), depth + 1).unionWith(of(sel->getFalseValue(), depth + 1)));
+        if (auto* fr = dyn_cast<FreezeInst>(v)) return both(of(fr->getOperand(0), depth + 1));
+        if (auto* ex = dyn_cast<ExtractElementInst>(v)) return both(of(ex->getVectorOperand(), depth + 1));
+        if (auto* ins = dyn_cast<InsertElementInst>(v)) {
+            ConstantRange lane = of(ins->getOperand(1), depth + 1);
+            return isa<UndefValue>(ins->getOperand(0)) ? lane : lane.unionWith(of(ins->getOperand(0), depth + 1));
+        }
+        if (auto* sh = dyn_cast<ShuffleVectorInst>(v)) {
+            ConstantRange lanes = of(sh->getOperand(0), depth + 1);
+            return isa<UndefValue>(sh->getOperand(1)) ? lanes : lanes.unionWith(of(sh->getOperand(1), depth + 1));
+        }
+        if (auto* phi = dyn_cast<PHINode>(v)) return both(merged(phi, w, depth));
+        if (auto* ld = dyn_cast<LoadInst>(v)) return held(ld, ld->getPointerOperand(), w, depth);
+        if (auto* ii = dyn_cast<IntrinsicInst>(v)) {
+            switch (ii->getIntrinsicID()) {
+                case Intrinsic::masked_gather: case Intrinsic::masked_load:
+                    return isa<UndefValue>(ii->getArgOperand(ii->arg_size() - 1)) ? held(ii, ii->getArgOperand(0), w, depth) : full;
+                case Intrinsic::umin: return both(of(ii->getArgOperand(0), depth + 1).umin(of(ii->getArgOperand(1), depth + 1)));
+                case Intrinsic::umax: return both(of(ii->getArgOperand(0), depth + 1).umax(of(ii->getArgOperand(1), depth + 1)));
+                case Intrinsic::smin: return both(of(ii->getArgOperand(0), depth + 1).smin(of(ii->getArgOperand(1), depth + 1)));
+                case Intrinsic::smax: return both(of(ii->getArgOperand(0), depth + 1).smax(of(ii->getArgOperand(1), depth + 1)));
+                default: break;
+            }
+        }
+        return out;
+    }
+
+    // The slot a store, a fill or a masked store writes, if any.
+    const AllocaInst* written(Instruction& in) {
+        Value* at = nullptr;
+        if (auto* st = dyn_cast<StoreInst>(&in)) at = st->getPointerOperand();
+        else if (auto* mi = dyn_cast<MemIntrinsic>(&in)) at = mi->getDest();
+        else if (auto* ii = dyn_cast<IntrinsicInst>(&in)) {
+            if (ii->getIntrinsicID() == Intrinsic::masked_store || ii->getIntrinsicID() == Intrinsic::masked_scatter)
+                at = ii->getArgOperand(1);
+        }
+        return at ? dyn_cast_or_null<AllocaInst>(owner(at)) : nullptr;
+    }
+
+    // What a read holds when the store that wrote its place is earlier in its block with no other write to
+    // the slot between; else the value itself.
+    Value* kept(Value* v) {
+        auto* ld = dyn_cast<LoadInst>(v);
+        auto* slot = ld ? dyn_cast_or_null<AllocaInst>(owner(ld->getPointerOperand())) : nullptr;
+        if (!slot || unknown.count(slot)) return v;
+        for (Instruction* in = ld->getPrevNode(); in; in = in->getPrevNode()) {
+            if (written(*in) != slot) continue;
+            auto* st = dyn_cast<StoreInst>(in);
+            if (st && st->getValueOperand()->getType() == ld->getType() && same(st->getPointerOperand(), ld->getPointerOperand(), 0))
+                return st->getValueOperand();
+            return v;
+        }
+        return v;
+    }
+
+    // Whether `a` and `b` are one value: the same computation over the same values, or two reads of one place
+    // of a slot in one block with no write to the slot between them.
+    bool same(Value* a, Value* b, unsigned depth) {
+        if (a == b) return true;
+        auto *x = dyn_cast<Instruction>(a), *y = dyn_cast<Instruction>(b);
+        if (!x || !y || depth > 8 || x->getType() != y->getType()) return false;
+        if (auto *lx = dyn_cast<LoadInst>(x), *ly = dyn_cast<LoadInst>(y); lx && ly) {
+            auto* slot = dyn_cast_or_null<AllocaInst>(owner(lx->getPointerOperand()));
+            if (!slot || unknown.count(slot) || lx->getParent() != ly->getParent() || lx->isVolatile() || ly->isVolatile()) return false;
+            if (!same(lx->getPointerOperand(), ly->getPointerOperand(), depth + 1)) return false;
+            Instruction *first = lx->comesBefore(ly) ? lx : ly, *last = first == lx ? ly : lx;
+            for (Instruction* in = first->getNextNode(); in != last; in = in->getNextNode())
+                if (written(*in) == slot) return false;
+            return true;
+        }
+        const bool pure = isa<GetElementPtrInst>(x) || isa<CastInst>(x) || isa<BinaryOperator>(x);
+        if (!pure || !x->isSameOperationAs(y)) return false;
+        for (unsigned k = 0; k < x->getNumOperands(); ++k)
+            if (!same(x->getOperand(k), y->getOperand(k), depth + 1)) return false;
+        return true;
+    }
+
+    // A phi is one of what reaches it; a vector that a loop steps by a constant goes as far as the loop turns.
+    ConstantRange merged(PHINode* phi, unsigned w, unsigned depth) {
+        const ConstantRange full = ConstantRange::getFull(w);
+        if (phi->getType()->isVectorTy() && phi->getNumIncomingValues() == 2) {
+            Loop* loop = li.getLoopFor(phi->getParent());
+            for (unsigned side = 0; loop && loop->getHeader() == phi->getParent() && side < 2; ++side) {
+                auto* step = dyn_cast<BinaryOperator>(phi->getIncomingValue(side));
+                if (!step || step->getOpcode() != Instruction::Add || step->getOperand(0) != phi) continue;
+                const unsigned turns = se.getSmallConstantMaxTripCount(loop);
+                ConstantRange by = of(step->getOperand(1), depth + 1);
+                if (turns == 0 || by.isFullSet() || by.isWrappedSet()) return full;
+                ConstantRange way(APInt(w, 0), by.getUnsignedMax() * APInt(w, turns - 1) + 1);
+                bool over = false;
+                (void) by.getUnsignedMax().umul_ov(APInt(w, turns), over);
+                return over ? full : of(phi->getIncomingValue(1 - side), depth + 1).add(way);
+            }
+        }
+        ConstantRange all = ConstantRange::getEmpty(w);
+        for (Value* in : phi->incoming_values()) {
+            if (in == phi) continue;
+            all = all.unionWith(of(in, depth + 1));
+            if (all.isFullSet()) break;
+        }
+        return all.isEmptySet() ? full : all;
+    }
+
+    // What `reader` gets at `at`: zero, or one of the values stored to the slot, where the slot was filled
+    // with zero before the read.
+    ConstantRange held(Instruction* reader, Value* at, unsigned w, unsigned depth) {
+        const ConstantRange full = ConstantRange::getFull(w);
+        auto* slot = dyn_cast_or_null<AllocaInst>(owner(at));
+        auto fill = slot ? zeroed.find(slot) : zeroed.end();
+        if (fill == zeroed.end() || unknown.count(slot)) return full;
+        if (llvm::none_of(fill->second, [&](Instruction* set) { return dt.dominates(set, reader); })) return full;
+        if (!reading.insert(slot).second) return full;
+        ConstantRange all(APInt(w, 0));
+        for (Value* v : stored[slot]) {
+            if (v->getType()->getScalarSizeInBits() != w || !v->getType()->isIntOrIntVectorTy()) { all = full; break; }
+            all = all.unionWith(of(v, depth + 1));
+            if (all.isFullSet()) break;
+        }
+        reading.erase(slot);
+        return all;
+    }
+
+    ScalarEvolution& se;
+    LoopInfo& li;
+    DominatorTree& dt;
+    function_ref<Value*(Value*)> owner = [](Value*) -> Value* { return nullptr; };
+    std::map<const AllocaInst*, SmallVector<Value*, 8>> stored;
+    std::map<const AllocaInst*, SmallVector<Instruction*, 2>> zeroed;
+    SmallPtrSet<const AllocaInst*, 8> unknown, reading;
+    std::map<const Value*, ConstantRange> known;
+    SmallPtrSet<const Value*, 32> open;
+};
+
 // Memory an instruction touches: `bytes` at `at`, or at each lane of it whose `mask` is set.
 // `fork`: the choice between two arguments that `at` rests on, when it rests on no single one.
 struct Access { Instruction* in; Value* at; uint64_t bytes; Value* mask; SelectInst* fork = nullptr; };
 
 class AccessBounds {
 public:
-    AccessBounds(Function& f, unsigned realArgs, bool trap, bool ownMemory, bool note)
-        : f(f), realArgs(std::min(realArgs, 64u)), trap(trap), ownMemory(ownMemory), noted(note),
-          dl(f.getParent()->getDataLayout()) {}
+    AccessBounds(Function& f, unsigned realArgs, unsigned blockSizes, unsigned mostItems, bool trap, bool ownMemory,
+                 bool note)
+        : f(f), allArgs(realArgs), blockSizes(blockSizes), mostItems(mostItems), realArgs(std::min(realArgs, 64u)),
+          trap(trap), ownMemory(ownMemory), noted(note), dl(f.getParent()->getDataLayout()) {}
 
+private:
+    struct Group;
+
+public:
     unsigned run() {
         SmallVector<Access, 64> all;
         for (Instruction& in : instructions(f)) collect(in, all);
-        if (all.empty()) return unnamed;
-        IRBuilder<> b(&*f.getEntryBlock().getFirstInsertionPt());
+        if (ownMemory) holdBlockToItsLimit();
+        if (all.empty() && runs.empty()) return unnamed;
+        std::vector<Group> groups = grouped(all);
+        if (ownMemory) {
+            // Analyses of the block as it stands; nothing below changes its shape until they are done with.
+            PassBuilder pb;
+            LoopAnalysisManager lam; FunctionAnalysisManager fam; CGSCCAnalysisManager cam; ModuleAnalysisManager mam;
+            pb.registerModuleAnalyses(mam); pb.registerCGSCCAnalyses(cam); pb.registerFunctionAnalyses(fam);
+            pb.registerLoopAnalyses(lam); pb.crossRegisterProxies(lam, fam, cam, mam);
+            auto owns = [&](Value* at) { return owner(at); };
+            Ranges ranges(f, fam.getResult<ScalarEvolutionAnalysis>(f), fam.getResult<LoopAnalysis>(f),
+                          fam.getResult<DominatorTreeAnalysis>(f), owns);
+            const size_t before = groups.size();
+            const char* why = std::getenv("CAJETA_XPU_CPU_BOUNDS_WHY");
+            const bool told = why && f.getName().contains(why);
+            if (told && std::getenv("CAJETA_XPU_CPU_BOUNDS_IR")) {
+                std::error_code ec;
+                raw_fd_ostream out(std::getenv("CAJETA_XPU_CPU_BOUNDS_IR"), ec);
+                if (!ec) f.print(out);
+            }
+            llvm::erase_if(groups, [&](const Group& g) {
+                const bool shown = inside(g, ranges);
+                if (told && !shown && g.root.value && ownBytes(owner(g.first.at))) {
+                    errs() << "[access-bounds-left] " << *g.first.in << "\n";
+                    ranges.tell(g.root.value, 1, 7);
+                }
+                return shown;
+            });
+            if (noted) errs() << "[access-bounds] " << f.getName() << ": " << (before - groups.size()) << " of " << before
+                              << " checks shown when built\n";
+        }
+        IRBuilder<> b(&*f.getEntryBlock().getFirstNonPHIOrDbgOrAlloca());
         Module& m = *f.getParent();
         FunctionCallee where = m.getOrInsertFunction("__cajeta_xpu_cpu_block_lengths", b.getPtrTy());
         if (auto* fn = dyn_cast<Function>(where.getCallee())) {
@@ -49,8 +340,146 @@ public:
             fn->setWillReturn();
         }
         lengths = b.CreateCall(where, {}, "lengths");
-        for (const Group& g : grouped(all)) check(g);
+        for (const Group& g : groups) check(g);
+        for (const Run& r : runs) checkRun(r);
         return unnamed;
+    }
+
+    // Marks each own array whose every access is shown inside it, for blocks within the kernel's limit. An array
+    // is passed over when anything but a load, a store or a fill of fixed length reaches it.
+    unsigned showArrays() {
+        SmallVector<Access, 64> all;
+        for (Instruction& in : instructions(f))
+            if (!isa<IntrinsicInst>(in) || !isMaskedLoadOrStore(cast<IntrinsicInst>(&in))) collect(in, all);
+        // The block's sizes are held to the limit for the proof alone: the loops reach the vectorizer as they
+        // were, and checkBufferAccesses puts in the test that makes the limit true.
+        SmallVector<std::pair<Instruction*, Argument*>, 3> heldSizes;
+        if (mostItems != 0 && blockSizes + 3 <= f.arg_size()) {
+            IRBuilder<> b(&*f.getEntryBlock().getFirstNonPHIOrDbgOrAlloca());
+            for (unsigned d = 0; d < 3; ++d) {
+                Argument* size = f.getArg(blockSizes + d);
+                auto* held = cast<Instruction>(b.CreateBinaryIntrinsic(Intrinsic::umin, size, b.getInt32(mostItems)));
+                size->replaceUsesWithIf(held, [&](Use& u) { return isa<Instruction>(u.getUser()) && u.getUser() != held; });
+                heldSizes.push_back({held, size});
+            }
+        }
+        const unsigned shown = showArraysHeld(all);
+        for (auto& [held, size] : heldSizes) {
+            held->replaceAllUsesWith(size);
+            held->eraseFromParent();
+        }
+        return shown;
+    }
+
+    unsigned showArraysHeld(ArrayRef<Access> all) {
+        PassBuilder pb;
+        LoopAnalysisManager lam; FunctionAnalysisManager fam; CGSCCAnalysisManager cam; ModuleAnalysisManager mam;
+        pb.registerModuleAnalyses(mam); pb.registerCGSCCAnalyses(cam); pb.registerFunctionAnalyses(fam);
+        pb.registerLoopAnalyses(lam); pb.crossRegisterProxies(lam, fam, cam, mam);
+        auto owns = [&](Value* at) { return owner(at); };
+        Ranges ranges(f, fam.getResult<ScalarEvolutionAnalysis>(f), fam.getResult<LoopAnalysis>(f),
+                      fam.getResult<DominatorTreeAnalysis>(f), owns);
+        const char* why = std::getenv("CAJETA_XPU_CPU_BOUNDS_WHY");
+        const bool told = why && f.getName().contains(why);
+        std::map<AllocaInst*, bool> arrays;
+        for (const Group& g : grouped(all)) {
+            auto* slot = dyn_cast_or_null<AllocaInst>(g.first.fork ? nullptr : owner(g.first.at));
+            if (!slot || itemSlots(slot) || !ownBytes(slot)) continue;
+            auto [it, fresh] = arrays.try_emplace(slot, reachedOnlyByAccesses(slot));
+            if (!it->second) continue;
+            it->second = inside(g, ranges);
+            if (told && !it->second) {
+                errs() << "[own-array-left] " << slot->getName() << ": " << *g.first.in << "\n";
+                if (g.root.value) ranges.tell(g.root.value, 1, 7);
+            }
+        }
+        unsigned shown = 0;
+        for (auto& [slot, ok] : arrays) {
+            if (!ok) continue;
+            slot->setMetadata("cajeta.xpu.shown", MDNode::get(f.getContext(), {}));
+            ++shown;
+        }
+        if (noted && !arrays.empty())
+            errs() << "[access-bounds] " << f.getName() << ": " << shown << " of " << arrays.size() << " own arrays shown when built\n";
+        return shown;
+    }
+
+    static bool isMaskedLoadOrStore(const IntrinsicInst* ii) {
+        return ii->getIntrinsicID() == Intrinsic::masked_load || ii->getIntrinsicID() == Intrinsic::masked_store;
+    }
+
+    // Whether every use of `slot` is the address of a load, a store or a fill or copy of fixed length, through
+    // offsets and casts alone. A masked access, a choice between pointers or a call leaves the array checked.
+    bool reachedOnlyByAccesses(AllocaInst* slot) {
+        SmallVector<Value*, 16> work{slot};
+        SmallPtrSet<Value*, 16> seen;
+        while (!work.empty()) {
+            Value* p = work.pop_back_val();
+            if (!seen.insert(p).second) continue;
+            for (User* u : p->users()) {
+                if (isa<GetElementPtrInst>(u) || isa<BitCastInst>(u) || isa<AddrSpaceCastInst>(u)) {
+                    if (u->getType()->isVectorTy()) return false;
+                    work.push_back(u);
+                } else if (auto* ld = dyn_cast<LoadInst>(u)) {
+                    if (ld->getPointerOperand() != p) return false;
+                } else if (auto* st = dyn_cast<StoreInst>(u)) {
+                    if (st->getPointerOperand() != p || st->getValueOperand() == p) return false;
+                } else if (auto* ii = dyn_cast<IntrinsicInst>(u)) {
+                    if (ii->isLifetimeStartOrEnd()) continue;
+                    auto* mi = dyn_cast<MemIntrinsic>(ii);
+                    if (!mi || !isa<ConstantInt>(mi->getLength())) return false;
+                } else if (!isa<ICmpInst>(u)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // A block with more work items than the kernel declares runs nothing, so that what is shown of its own
+    // arrays when it is built holds for every block that runs.
+    void holdBlockToItsLimit() {
+        if (mostItems == 0 || blockSizes + 3 > f.arg_size() || f.hasFnAttribute("cajeta.xpu.block-held")) return;
+        f.addFnAttr("cajeta.xpu.block-held");
+        Instruction* at = &*f.getEntryBlock().getFirstNonPHIOrDbgOrAlloca();
+        IRBuilder<> b(at);
+        Value* most = b.getInt32(mostItems);
+        Value *items = b.getInt64(1), *over = b.getFalse();
+        for (unsigned d = 0; d < 3; ++d) {
+            Value* size = f.getArg(blockSizes + d);
+            over = b.CreateOr(over, b.CreateICmpUGT(size, most));
+            items = b.CreateMul(items, b.CreateZExt(size, b.getInt64Ty()));
+        }
+        over = b.CreateOr(over, b.CreateICmpUGT(items, b.getInt64(mostItems)));
+        stopWhen(over, at, b.getInt32(-2), [&](IRBuilder<>&) { return items; });
+        b.SetInsertPoint(at);
+        for (unsigned d = 0; d < 3; ++d) {
+            Argument* size = f.getArg(blockSizes + d);
+            Value* held = b.CreateBinaryIntrinsic(Intrinsic::umin, size, most, {}, "items");
+            size->replaceUsesWithIf(held, [&](Use& u) {
+                auto* in = dyn_cast<Instruction>(u.getUser());
+                return in && in != held && in->getParent() != &f.getEntryBlock();
+            });
+        }
+    }
+
+    // Whether every access of `g` is shown to stay inside the kernel's own array it points into.
+    bool inside(const Group& g, Ranges& ranges) {
+        const Access& a = g.first;
+        if (a.fork || a.at->getType()->isVectorTy()) return false;
+        Value* base = owner(a.at);
+        auto size = ownBytes(base);
+        if (!size || g.ptr->stripPointerCasts() != base) return false;
+        const APInt span = g.high - g.low;
+        if (span.isNegative() || span.ugt(*size)) return false;
+        ConstantRange part(APInt(64, 0));
+        if (Value* v = g.root.value) {
+            ConstantRange narrow = ranges.of(v);
+            if (g.root.form == Form::Wide && narrow.getBitWidth() != 64) return false;
+            part = g.root.form == Form::Signed ? narrow.signExtend(64) : narrow.zextOrTrunc(64);
+        }
+        ConstantRange off = part.multiply(ConstantRange(g.scale)).add(ConstantRange(g.low));
+        return !off.isEmptySet() && off.getUnsignedMax().ult(APInt(64, *size) - span + 1);
     }
 
 private:
@@ -71,14 +500,20 @@ private:
 
     // Accesses of one block, some fixed bytes apart: all of them are made or none is, so one check of the
     // whole stretch, before the first, does for them all.
-    // The stretch is `[low, high)` bytes from `ptr + scale * var`.
-    struct Group { Access first; Value* ptr; Value* var; APInt scale, low, high; };
+    // How a stretch's varying part is read: a 64-bit value as it is, or a 32-bit one widened with or without
+    // its sign. With `lane` set, `value` is a vector of 32-bit values and the part is that lane of it.
+    enum class Form { Wide, Signed, Unsigned };
+    struct Root { Value* value = nullptr; Form form = Form::Wide; int lane = -1; };
 
-    // `at` as `ptr + scale * var + fixed`, with the constants inside a 64-bit index counted as fixed.
-    void place(Value* at, Value*& ptr, Value*& var, APInt& scale, APInt& fixed) {
+    // The stretch is `[low, high)` bytes from `ptr + scale * root`; `lanes` has a bit for each lane read.
+    struct Group { Access first; Value* ptr; Root root; APInt scale, low, high; uint64_t lanes = 0; };
+
+    // `at` as `ptr + scale * root + fixed`, with the constants inside the index counted as fixed. `small`: what
+    // `at` points into is under 2^31 bytes, so a signed 32-bit index that wraps is out of range either way.
+    void place(Value* at, bool small, Value*& ptr, Root& root, APInt& scale, APInt& fixed) {
         fixed = APInt(64, 0);
         scale = APInt(64, 0);
-        var = nullptr;
+        root = Root();
         ptr = at->stripAndAccumulateConstantOffsets(dl, fixed, /*AllowNonInbounds=*/true);
         auto* gep = dyn_cast<GEPOperator>(ptr);
         SmallMapVector<Value*, APInt, 4> steps;
@@ -93,33 +528,79 @@ private:
                 if (Value* alone = laneOf(lane->getVectorOperand(), (unsigned) which->getZExtValue(), b, 0)) v = alone;
             }
         APInt inside(64, 0);
-        for (;;) {
-            auto* bin = dyn_cast<BinaryOperator>(v);
-            auto* c = bin ? dyn_cast<ConstantInt>(bin->getOperand(1)) : nullptr;
-            auto* apart = dyn_cast_or_null<PossiblyDisjointInst>(bin);
-            if (!c || (bin->getOpcode() != Instruction::Add && !(apart && apart->isDisjoint()))) break;
-            inside += c->getValue();
+        auto constantAdded = [](Value* x) -> BinaryOperator* {
+            auto* bin = dyn_cast<BinaryOperator>(x);
+            if (!bin || !isa<ConstantInt>(bin->getOperand(1))) return nullptr;
+            auto* apart = dyn_cast<PossiblyDisjointInst>(bin);
+            return bin->getOpcode() == Instruction::Add || (apart && apart->isDisjoint()) ? bin : nullptr;
+        };
+        while (BinaryOperator* bin = constantAdded(v)) {
+            inside += cast<ConstantInt>(bin->getOperand(1))->getValue();
             v = bin->getOperand(0);
         }
+        root.value = v;
+        auto* widened = dyn_cast<CastInst>(v);
+        if (widened && (isa<SExtInst>(v) || isa<ZExtInst>(v)) && widened->getSrcTy()->isIntegerTy(32)) {
+            const bool isSigned = isa<SExtInst>(v);
+            Value* narrow = widened->getOperand(0);
+            root.form = isSigned ? Form::Signed : Form::Unsigned;
+            if (auto* lane = dyn_cast<ExtractElementInst>(narrow))
+                if (auto* which = dyn_cast<ConstantInt>(lane->getIndexOperand())) {
+                    IRBuilder<> b(lane);
+                    auto* vt = dyn_cast<FixedVectorType>(lane->getVectorOperandType());
+                    if (Value* alone = laneOf(lane->getVectorOperand(), (unsigned) which->getZExtValue(), b, 0)) narrow = alone;
+                    else if (vt && vt->getNumElements() <= 64) root.lane = (int) which->getZExtValue();
+                }
+            if (root.lane >= 0) {
+                root.value = cast<ExtractElementInst>(narrow)->getVectorOperand();
+            } else {
+                // `ext(x + c)` is `ext(x) + c` where the sum cannot wrap.
+                while (BinaryOperator* bin = constantAdded(narrow)) {
+                    const bool whole = isa<PossiblyDisjointInst>(bin)
+                        || (isSigned ? small || bin->hasNoSignedWrap() : bin->hasNoUnsignedWrap());
+                    if (!whole) break;
+                    const APInt& c = cast<ConstantInt>(bin->getOperand(1))->getValue();
+                    inside += isSigned ? c.sext(64) : c.zext(64);
+                    narrow = bin->getOperand(0);
+                }
+                root.value = narrow;
+            }
+        }
         scale = steps.begin()->second;
-        var = v;
         fixed += own + scale * inside;
         APInt below(64, 0);
         ptr = gep->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, below, /*AllowNonInbounds=*/true);
         fixed += below;
     }
 
+    // The bytes of the kernel's own memory `base`, when they are known here.
+    std::optional<uint64_t> ownBytes(const Value* base) {
+        if (auto* gv = dyn_cast_or_null<GlobalVariable>(base)) return dl.getTypeAllocSize(gv->getValueType()).getFixedValue();
+        auto* slot = dyn_cast_or_null<AllocaInst>(base);
+        auto* n = slot ? dyn_cast<ConstantInt>(slot->getArraySize()) : nullptr;
+        if (!n) return std::nullopt;
+        return dl.getTypeAllocSize(slot->getAllocatedType()).getFixedValue() * n->getZExtValue();
+    }
+
     std::vector<Group> grouped(ArrayRef<Access> all) {
         std::vector<Group> out;
-        std::map<std::tuple<const Value*, const Value*, uint64_t>, size_t> open;
+        std::map<std::tuple<const Value*, const Value*, uint64_t, int, int64_t>, size_t> open;
         const BasicBlock* block = nullptr;
         for (const Access& a : all) {
             APInt at(64, 0), scale(64, 0);
-            Value *ptr = a.at, *var = nullptr;
-            if (!a.at->getType()->isVectorTy()) place(a.at, ptr, var, scale, at);
+            Value* ptr = a.at;
+            Root root;
+            if (!a.at->getType()->isVectorTy()) {
+                auto bytes = ownBytes(owner(a.at));
+                place(a.at, bytes && *bytes < (uint64_t(1) << 31), ptr, root, scale, at);
+            }
             APInt end = at + a.bytes;
             if (a.in->getParent() != block) { block = a.in->getParent(); open.clear(); }
-            auto [it, fresh] = open.try_emplace({ptr, var, scale.getZExtValue()}, out.size());
+            // The lanes of one vector share a check only at one place and width; other stretches grow.
+            const bool laned = root.lane >= 0;
+            auto [it, fresh] = open.try_emplace({ptr, root.value, scale.getZExtValue(),
+                                                 (int) root.form * 2 + (laned ? 1 : 0),
+                                                 laned ? at.getSExtValue() * 64 + (int64_t) a.bytes : 0}, out.size());
             bool apart = a.fork || a.at->getType()->isVectorTy() || (!fresh && between(out[it->second].first.in, a.in));
             // A stretch stays far below 2^63 bytes, so that its ends cannot meet around the top.
             if (!fresh && !apart) {
@@ -127,10 +608,15 @@ private:
                 APInt span = APIntOps::smax(g.high, end) - APIntOps::smin(g.low, at);
                 apart = span.isNegative() || span.ugt(APInt(64, uint64_t(1) << 40));
             }
-            if (fresh || apart) { it->second = out.size(); out.push_back({a, ptr, var, scale, at, end}); continue; }
+            if (fresh || apart) {
+                it->second = out.size();
+                out.push_back({a, ptr, root, scale, at, end, laned ? uint64_t(1) << root.lane : 0});
+                continue;
+            }
             Group& g = out[it->second];
             g.low = APIntOps::smin(g.low, at);
             g.high = APIntOps::smax(g.high, end);
+            if (laned) g.lanes |= uint64_t(1) << root.lane;
         }
         return out;
     }
@@ -155,14 +641,19 @@ private:
                 case Intrinsic::masked_store: masked(ii, 1, 2, ii->getArgOperand(0)->getType(), all); return;
                 case Intrinsic::masked_gather: a = {&in, ii->getArgOperand(0), size(ii->getType()->getScalarType()), ii->getArgOperand(1)}; break;
                 case Intrinsic::masked_scatter: a = {&in, ii->getArgOperand(1), size(ii->getArgOperand(0)->getType()->getScalarType()), ii->getArgOperand(2)}; break;
-                case Intrinsic::memcpy: case Intrinsic::memmove: case Intrinsic::memset: {
+                case Intrinsic::memcpy: case Intrinsic::memmove: case Intrinsic::memset:
+                case Intrinsic::memcpy_inline: case Intrinsic::memset_inline: {
                     auto* n = dyn_cast<ConstantInt>(ii->getArgOperand(2));
-                    for (unsigned k = 0; k < (ii->getIntrinsicID() == Intrinsic::memset ? 1u : 2u); ++k) {
+                    const bool fill = ii->getIntrinsicID() == Intrinsic::memset || ii->getIntrinsicID() == Intrinsic::memset_inline;
+                    for (unsigned k = 0; k < (fill ? 1u : 2u); ++k) {
                         if (n) add({&in, ii->getArgOperand(k), n->getZExtValue(), nullptr}, all);
-                        else if (owner(ii->getArgOperand(k))) ++unnamed;
+                        else addRun({ii, ii->getArgOperand(k), ii->getArgOperand(2), 1});
                     }
                     return;
                 }
+                case Intrinsic::experimental_memset_pattern:
+                    addRun({ii, ii->getArgOperand(0), ii->getArgOperand(2), size(ii->getArgOperand(1)->getType())});
+                    return;
                 default: return;
             }
         }
@@ -173,6 +664,7 @@ private:
     void masked(IntrinsicInst* ii, unsigned ptr, unsigned mask, Type* type, SmallVectorImpl<Access>& all) {
         Value* base = ii->getArgOperand(ptr);
         if (!owner(base)) { note(base); return; }
+        if (itemSlots(owner(base))) return;
         IRBuilder<> b(ii);
         auto* vt = cast<FixedVectorType>(type);
         SmallVector<Constant*, 16> lanes;
@@ -181,17 +673,76 @@ private:
         all.push_back({ii, each, dl.getTypeStoreSize(vt->getElementType()).getFixedValue(), ii->getArgOperand(mask)});
     }
 
+    // A fill or copy whose length is known only when it runs: `count` elements of `each` bytes at `at`.
+    struct Run { IntrinsicInst* in; Value* at; Value* count; uint64_t each; };
+
+    void addRun(Run r) {
+        Value* base = owner(r.at);
+        if (base && itemSlots(base)) return;
+        if (!base && !forkOf(r.at)) { note(r.at); return; }
+        runs.push_back(r);
+    }
+
+    // The choice between two owners that `at` rests on, when it rests on no single one.
+    SelectInst* forkOf(Value* at) {
+        auto* fork = dyn_cast<SelectInst>(const_cast<Value*>(getUnderlyingObject(at, 20)));
+        if (!fork || at->getType()->isVectorTy() || fork->getType()->isVectorTy()) return nullptr;
+        return owner(fork->getTrueValue()) && owner(fork->getFalseValue()) ? fork : nullptr;
+    }
+
+    // The whole run is inside its owner, or none of it is made.
+    void checkRun(const Run& r) {
+        IRBuilder<> b(r.in);
+        Type* i64 = b.getInt64Ty();
+        Value *off, *past, *number;
+        if (Value* base = owner(r.at)) {
+            off = offsetOf(r.at, base, b);
+            past = limit(base, 0);
+            number = b.getInt32(numberOf(base));
+        } else {
+            SelectInst* fork = forkOf(r.at);
+            Value *yes = owner(fork->getTrueValue()), *no = owner(fork->getFalseValue());
+            Value *pastYes = limit(yes, 0), *pastNo = limit(no, 0);
+            b.SetInsertPoint(r.in);
+            Value* which = fork->getCondition();
+            off = b.CreateSub(b.CreatePtrToInt(r.at, i64),
+                              b.CreateSelect(which, b.CreatePtrToInt(yes, i64), b.CreatePtrToInt(no, i64)));
+            past = b.CreateSelect(which, pastYes, pastNo);
+            number = b.CreateSelect(which, b.getInt32(numberOf(yes)), b.getInt32(numberOf(no)));
+        }
+        // `past` is one more than the owner's bytes.
+        Value* bytes = b.CreateZExtOrTrunc(r.count, i64);
+        Value* bad = b.CreateICmpUGE(off, past);
+        if (r.each != 1) {
+            Value* wide = b.CreateBinaryIntrinsic(Intrinsic::umul_with_overflow, bytes, b.getInt64(r.each));
+            bytes = b.CreateExtractValue(wide, 0);
+            bad = b.CreateOr(bad, b.CreateExtractValue(wide, 1));
+        }
+        bad = b.CreateOr(bad, b.CreateICmpUGT(bytes, b.CreateSub(b.CreateSub(past, b.getInt64(1)), off)), "past");
+        stopWhen(bad, r.in, number, [&](IRBuilder<>&) { return off; });
+    }
+
     void add(Access a, SmallVectorImpl<Access>& all) {
-        if (owner(a.at)) { all.push_back(a); return; }
-        auto* fork = dyn_cast<SelectInst>(const_cast<Value*>(getUnderlyingObject(a.at, 20)));
-        if (fork && !a.at->getType()->isVectorTy() && !fork->getType()->isVectorTy()
-                && owner(fork->getTrueValue()) && owner(fork->getFalseValue())) {
+        if (Value* base = owner(a.at)) {
+            if (!itemSlots(base)) all.push_back(a);
+            return;
+        }
+        if (SelectInst* fork = forkOf(a.at)) {
             a.fork = fork;
             all.push_back(a);
             return;
         }
         note(a.at);
     }
+    // Memory that needs no check: the fission's own slots, one of a scalar a work item, which it reaches by the
+    // item's number alone, and an array every access to which was shown inside it before the loops were vectorized.
+    static bool itemSlots(const Value* base) {
+        auto* slot = dyn_cast<AllocaInst>(base);
+        if (!slot) return false;
+        if (slot->getMetadata("cajeta.xpu.shown")) return true;
+        return slot->getMetadata("cajeta.xpu.item_slots") && !slot->getAllocatedType()->isArrayTy();
+    }
+
     // Counts an access that rests on nothing whose size is known here.
     void note(Value* at) {
         const Value* under = getUnderlyingObject(at, 20);
@@ -297,16 +848,30 @@ private:
         const bool one = a.at->getType()->isVectorTy();
         Value* most = limit(base, one ? a.bytes : (g.high - g.low).getZExtValue());
         IRBuilder<> b(a.in);
-        Value* off = nullptr;
+        Value *off = nullptr, *read = a.mask;
         if (one) off = offsetOf(a.at, base, b);
         else {
             off = b.CreateAdd(offsetOf(g.ptr, base, b), b.getInt(g.low));
-            if (g.var) off = b.CreateAdd(off, b.CreateMul(g.var, b.getInt(g.scale)));
+            if (Value* part = g.root.value) {
+                // A lane group widens the whole vector; only the lanes that are read count.
+                Type* wide = b.getInt64Ty();
+                if (auto* vt = dyn_cast<FixedVectorType>(part->getType())) {
+                    wide = FixedVectorType::get(wide, vt->getNumElements());
+                    SmallVector<Constant*, 16> lanes;
+                    for (unsigned k = 0; k < vt->getNumElements(); ++k) lanes.push_back(b.getInt1((g.lanes >> k) & 1));
+                    read = ConstantVector::get(lanes);
+                    off = b.CreateVectorSplat(vt->getElementCount(), off);
+                }
+                if (g.root.form == Form::Signed) part = b.CreateSExt(part, wide);
+                if (g.root.form == Form::Unsigned) part = b.CreateZExt(part, wide);
+                Value* by = ConstantInt::get(wide, g.scale);
+                off = b.CreateAdd(off, b.CreateMul(part, by));
+            }
         }
         Value *bad, *each = nullptr;
         if (auto* vt = dyn_cast<VectorType>(off->getType())) {
             each = b.CreateICmpUGE(off, b.CreateVectorSplat(vt->getElementCount(), most));
-            if (a.mask) each = b.CreateAnd(each, a.mask);
+            if (read) each = b.CreateAnd(each, read);
             bad = b.CreateOrReduce(each);
         } else {
             bad = b.CreateICmpUGE(off, most, "past");
@@ -351,19 +916,27 @@ private:
     }
 
     Function& f;
+    unsigned allArgs, blockSizes, mostItems;
     unsigned realArgs;
     bool trap, ownMemory, noted;
     const DataLayout& dl;
     Value* lengths = nullptr;
     unsigned unnamed = 0;
+    SmallVector<Run, 4> runs;
     std::map<std::pair<Value*, uint64_t>, Value*> limits;
 };
 
 } // namespace
 
-unsigned checkBufferAccesses(Function& wrapper, unsigned realArgs, bool trap, bool ownMemory) {
+unsigned showOwnArrays(Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems, bool trap) {
     static const bool note = std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE") != nullptr;
-    return AccessBounds(wrapper, realArgs, trap, ownMemory, note).run();
+    return AccessBounds(wrapper, realArgs, blockSizes, mostItems, trap, /*ownMemory=*/true, note).showArrays();
+}
+
+unsigned checkBufferAccesses(Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems,
+                             bool trap, bool ownMemory) {
+    static const bool note = std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE") != nullptr;
+    return AccessBounds(wrapper, realArgs, blockSizes, mostItems, trap, ownMemory, note).run();
 }
 
 } // namespace cajeta::xpu::cpu

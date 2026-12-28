@@ -2158,6 +2158,8 @@ void fissionBarrierKernel(llvm::Function* linked, llvm::Function* wrapper,
             auto* arr = eb.CreateAlloca(a->getAllocatedType(), 0, ntidAll,
                                         a->getName() + ".ctx");
             arr->setAlignment(a->getAlign());
+            // Reached by the work item's number alone: the bounds checks pass a scalar's slots by.
+            arr->setMetadata("cajeta.xpu.item_slots", llvm::MDNode::get(ctx, {}));
             ctxArray[a] = arr;
             // ZERO-FILLED (xpu-kernel-adaptor 4.2.1.15). The array is stack
             // memory in the wrapper. A work-item that skips the region that

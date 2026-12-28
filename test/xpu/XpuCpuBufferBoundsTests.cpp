@@ -23,6 +23,7 @@ import cajeta.error.RecoverableException;
 import cajeta.xpu.Barrier;
 import cajeta.xpu.Shared;
 import cajeta.xpu.Kernel;
+import cajeta.xpu.Occupancy;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
@@ -58,6 +59,72 @@ public class B {
         s[(int64) (t + off)] = (int32) t + 1;
         Barrier.workgroup();
         out[(int64) t] = s[(int64) (t + off)];
+    }
+    @Kernel @Occupancy(maxThreads = 16)
+    public static void held(KernelBuffer<int32> out, uint32 off) {
+        Shared<int32> s = shared int32[32];
+        uint32 t = KernelThread.x();
+        uint32 a = t * 2;
+        s[(int64) a] = (int32) t + 1;
+        s[(int64) (a + 1)] = (int32) t + 1;
+        Barrier.workgroup();
+        out[(int64) t] = s[(int64) (a + off)];
+    }
+    @Kernel @Occupancy(maxThreads = 16)
+    public static void tight(KernelBuffer<int32> out) {
+        Shared<int32> s = shared int32[31];
+        uint32 t = KernelThread.x();
+        uint32 a = t * 2;
+        Barrier.workgroup();
+        s[(int64) (a + 1)] = (int32) t + 1;
+        Barrier.workgroup();
+        out[(int64) t] = s[(int64) (a + 1)];
+    }
+    @Kernel @Occupancy(maxThreads = 256)
+    public static void tiled(KernelBuffer<int32> out, uint32 k) {
+        Shared<int32> sa = shared int32[1024];
+        uint32 t = KernelThread.x();
+        uint32 ar = t / 64;
+        uint32 ak = t - ar * 64;
+        uint32 k0 = 0;
+        int32 acc = 0;
+        while (k0 < k) {
+            sa[ar * 64 + ak] = (int32) t;
+            sa[(ar + 4) * 64 + ak] = 1;
+            sa[(ar + 8) * 64 + ak] = 2;
+            sa[(ar + 12) * 64 + ak] = 3;
+            Barrier.workgroup();
+            acc = acc + sa[ar * 64 + ak] + sa[(ar + 12) * 64 + ak];
+            k0 = k0 + 64;
+            Barrier.workgroup();
+        }
+        out[(int64) t] = acc;
+    }
+    @Kernel public static void wipe(KernelBuffer<int32> out, int64 n) {
+        int64 k = 0;
+        while (k < n) { out[k] = -1; k = k + 1; }
+    }
+    @Kernel public static void copy(KernelBuffer<int32> out, KernelBuffer<int32> in, int64 n) {
+        int64 k = 0;
+        while (k < n) { out[k] = in[k]; k = k + 1; }
+    }
+    @Kernel public static void wipeOwn(KernelBuffer<int32> out, int64 n) {
+        Shared<int32> s = shared int32[16];
+        int64 k = 0;
+        while (k < n) { s[k] = -1; k = k + 1; }
+        Barrier.workgroup();
+        out[(int64) KernelThread.x()] = s[0] + 8;
+    }
+    @Kernel @Occupancy(maxThreads = 256)
+    public static void skew(KernelBuffer<int32> out, uint32 off) {
+        Shared<int32> sa = shared int32[1024];
+        uint32 t = KernelThread.x();
+        uint32 ar = t / 64;
+        if (off > 1) { ar = ar + off; }
+        uint32 ak = t - ar * (64 - off * 32);
+        sa[(ar + 12) * 64 + ak] = (int32) t;
+        Barrier.workgroup();
+        out[(int64) t] = sa[(ar + 12) * 64 + ak];
     }
     @Kernel public static void table(KernelBuffer<int32> out, uint32 off) {
         int32[] t = [10, 20, 30, 40];
@@ -199,6 +266,107 @@ public class B {
             return B.said(e, "own shared or local arrays", "would pass its end", "'scratch'");
         }
     }
+    /** 100 + what the last work item of a block of `n` read back, or what the refusal said. */
+    public static int32 heldAt(uint32 off, uint32 n) {
+        KernelBuffer<int32> out #= B.of(64, 0, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            held.launch(s, grid: [1], block: [n])(out, off);
+            s.sync();
+            int32[] h = heap int32[64];
+            out.download(h);
+            return 100 + h[(int64) n - 1];
+        } catch (XpuLaunchException e) {
+            if (e.getMessage().contains("more than the kernel declares")) {
+                int32[] h = heap int32[64];
+                out.download(h);
+                return 0 - (B.said(e, "17 work items", "nothing ran", "'held'") + 1000 * h[0]);
+            }
+            return B.said(e, "own shared or local arrays", "would pass its end", "'held'");
+        }
+    }
+    public static int32 tightAt(uint32 n) {
+        KernelBuffer<int32> out #= B.of(64, 0, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            tight.launch(s, grid: [1], block: [n])(out);
+            s.sync();
+            int32[] h = heap int32[64];
+            out.download(h);
+            return 100 + h[(int64) n - 1];
+        } catch (XpuLaunchException e) {
+            return B.said(e, "own shared or local arrays", "would pass its end", "'tight'");
+        }
+    }
+    /** 100 + what the last work item of a block of `n` summed over `k / 64` rounds, or what the refusal said. */
+    public static int32 tiledAt(uint32 k, uint32 n) {
+        KernelBuffer<int32> out #= B.of(256, 0, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            tiled.launch(s, grid: [1], block: [n])(out, k);
+            s.sync();
+            int32[] h = heap int32[256];
+            out.download(h);
+            return 100 + h[(int64) n - 1];
+        } catch (XpuLaunchException e) {
+            return B.said(e, "own shared or local arrays", "would pass its end", "'tiled'");
+        }
+    }
+    /** Through a slice of elements 16 to 32 of 64: 100 + the -1s inside it + 1000 for each outside. */
+    public static int32 wipeOf(int64 n) {
+        KernelBuffer<int32> whole #= B.of(64, 0, 0);
+        KernelBuffer<int32> part #= whole.slice((uint64) 16, (uint64) 16);
+        KernelStream s #= KernelStream.current();
+        int32 r = 100;
+        try {
+            wipe.launch(s, grid: [1], block: [1])(part, n);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            r = B.said(e, "argument 0", "64 bytes", "'wipe'");
+        }
+        return r + B.count(whole, 64, 16, 32, 0 - 1) + 1000 * (B.count(whole, 64, 0, 16, 0 - 1) + B.count(whole, 64, 32, 64, 0 - 1));
+    }
+    /** The same with a copy of `n` fives out of a slice of 16 of them inside 64 nines. */
+    public static int32 copyOf(int64 n) {
+        KernelBuffer<int32> whole #= B.of(64, 0, 0);
+        KernelBuffer<int32> part #= whole.slice((uint64) 16, (uint64) 16);
+        KernelBuffer<int32> from #= B.of(64, 5, 0);
+        KernelBuffer<int32> some #= from.slice((uint64) 16, (uint64) 16);
+        KernelStream s #= KernelStream.current();
+        int32 r = 100;
+        try {
+            copy.launch(s, grid: [1], block: [1])(part, some, n);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            r = B.said(e, "argument ", "64 bytes", "'copy'");
+        }
+        return r + B.count(whole, 64, 16, 32, 5) + 1000 * (B.count(whole, 64, 0, 16, 5) + B.count(whole, 64, 32, 64, 5));
+    }
+    public static int32 wipeOwnOf(int64 n) {
+        KernelBuffer<int32> out #= B.of(4, 0, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            wipeOwn.launch(s, grid: [1], block: [4])(out, n);
+            s.sync();
+            return 100 + B.count(out, 4, 0, 4, 7);
+        } catch (XpuLaunchException e) {
+            return B.said(e, "own shared or local arrays", "would pass its end", "'wipeOwn'");
+        }
+    }
+    /** 100 + what the last work item of a block of `n` read back, or what the refusal said. */
+    public static int32 skewAt(uint32 off, uint32 n) {
+        KernelBuffer<int32> out #= B.of(256, 0, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            skew.launch(s, grid: [1], block: [n])(out, off);
+            s.sync();
+            int32[] h = heap int32[256];
+            out.download(h);
+            return 100 + h[(int64) n - 1];
+        } catch (XpuLaunchException e) {
+            return B.said(e, "own shared or local arrays", "would pass its end", "'skew'");
+        }
+    }
     public static int32 tableAt(uint32 off) {
         KernelBuffer<int32> out #= B.of(4, 0, 0);
         KernelStream s #= KernelStream.current();
@@ -317,6 +485,51 @@ TEST_F(XpuCpuBufferBounds, aSharedArrayIsCheckedAgainstItsDeclaredSize) {
     EXPECT_EQ(run("scratchAt", uint32_t(1)), kRefusedNamingAll);
     EXPECT_EQ(run("scratchAt", uint32_t(4000000000u)), kRefusedNamingAll);
     EXPECT_EQ(run("scratchAt", uint32_t(0)), 116);
+}
+
+// A kernel that declares its largest block has its own arrays' indexes worked out when it is built.
+TEST_F(XpuCpuBufferBounds, aDeclaredBlockLimitDoesNotHideAnIndexPastTheEnd) {
+    EXPECT_EQ(run("heldAt", uint32_t(0), uint32_t(16)), 116);
+    EXPECT_EQ(run("heldAt", uint32_t(1), uint32_t(16)), 116);
+    EXPECT_EQ(run("heldAt", uint32_t(2), uint32_t(16)), kRefusedNamingAll);
+    // Fifteen blocks' worth of indexes fit thirty-one elements; the sixteenth work item's does not.
+    EXPECT_EQ(run("tightAt", uint32_t(15)), 115);
+    EXPECT_EQ(run("tightAt", uint32_t(16)), kRefusedNamingAll);
+}
+
+TEST_F(XpuCpuBufferBounds, aTileIndexedByRowAndColumnOfTheItemRunsRight) {
+    EXPECT_EQ(run("tiledAt", uint32_t(64), uint32_t(256)), 100 + 255 + 3);
+    EXPECT_EQ(run("tiledAt", uint32_t(128), uint32_t(256)), 100 + 2 * (255 + 3));
+    EXPECT_EQ(run("tiledAt", uint32_t(64), uint32_t(100)), 100 + 99 + 3);
+}
+
+// A loop that fills or copies becomes one call to do it; the call's whole length is checked.
+TEST_F(XpuCpuBufferBounds, aLoopMadeIntoOneFillOrCopyIsChecked) {
+    EXPECT_EQ(run("wipeOf", int64_t(16)), 116);
+    int32_t r = run("wipeOf", int64_t(24));
+    EXPECT_GE(r, kRefusedNamingAll) << r;
+    EXPECT_LE(r, kRefusedNamingAll + 16) << r;
+    EXPECT_EQ(run("copyOf", int64_t(16)), 116);
+    r = run("copyOf", int64_t(17));
+    EXPECT_GE(r, kRefusedNamingAll) << r;
+    EXPECT_LE(r, kRefusedNamingAll + 16) << r;
+    EXPECT_EQ(run("wipeOwnOf", int64_t(16)), 104);
+    EXPECT_EQ(run("wipeOwnOf", int64_t(17)), kRefusedNamingAll);
+    EXPECT_EQ(run("wipeOwnOf", int64_t(4000)), kRefusedNamingAll);
+}
+
+// What looks like a row and a column of the item but is not one is still checked.
+TEST_F(XpuCpuBufferBounds, anIndexThatIsNotARemainderIsStillChecked) {
+    EXPECT_EQ(run("skewAt", uint32_t(0), uint32_t(256)), 100 + 255);
+    // The column taken with half the row's width passes 64 from the 129th work item on.
+    EXPECT_EQ(run("skewAt", uint32_t(1), uint32_t(64)), 100 + 63);
+    EXPECT_EQ(run("skewAt", uint32_t(1), uint32_t(256)), kRefusedNamingAll);
+    EXPECT_EQ(run("skewAt", uint32_t(5), uint32_t(64)), kRefusedNamingAll);
+}
+
+TEST_F(XpuCpuBufferBounds, aBlockOverTheDeclaredLimitRunsNothing) {
+    EXPECT_EQ(run("heldAt", uint32_t(0), uint32_t(17)), -kRefusedNamingAll);
+    EXPECT_EQ(run("heldAt", uint32_t(0), uint32_t(16)), 116);
 }
 
 TEST_F(XpuCpuBufferBounds, aLocalArrayIsCheckedAgainstItsElements) {

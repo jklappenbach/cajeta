@@ -85,13 +85,34 @@ unsigned long long cpuVectorizeDeadlineMs() {
     return 600ULL * 1000ULL;
 }
 
+// The most work items a block of this kernel holds: the one block its launch sites pass, else what it
+// declares; 0 for neither.
+unsigned mostItemsOf(Method& method) {
+    if (const auto& pin = method.pinnedLaunchBlock()) return (*pin)[0] * (*pin)[1] * (*pin)[2];
+    if (auto attr = XpuKernelAttr::from(method)) return attr->maxThreads().value_or(0);
+    return 0;
+}
+
+// The step that shows a kernel's own arrays safe before its loops are vectorized, or none with checks off.
+std::function<void(llvm::Function&)> ownArrayProof(Method& method, unsigned nReal) {
+    BoundsCheck mode = BoundsCheck::On;
+    if (auto owner = method.getModule()) mode = owner->getFlags().bounds;
+    if (mode == BoundsCheck::Off || std::getenv("CAJETA_XPU_CPU_NO_CHECKS") || std::getenv("CAJETA_XPU_CPU_NO_OWN_CHECKS")
+            || std::getenv("CAJETA_XPU_CPU_NO_ARRAY_PROOF"))
+        return {};
+    const unsigned most = mostItemsOf(method);
+    const bool trap = mode == BoundsCheck::Trap;
+    return [=](llvm::Function& wrapper) { showOwnArrays(wrapper, nReal, nReal + 3, most, trap); };
+}
+
 // Runs vectorizeFunction under the deadline (see cpuVectorizeDeadlineMs).
 void vectorizeUnderDeadline(llvm::Function& wrapper, llvm::TargetMachine* tm,
                             bool waveKernel, const std::string& entryName,
-                            llvm::Value* ntidX) {
+                            llvm::Value* ntidX, const std::function<void(llvm::Function&)>& beforeLoops) {
     const unsigned long long ms = cpuVectorizeDeadlineMs();
     if (ms == 0) {
-        vectorizeFunction(wrapper, tm, waveKernel && !wrapper.hasFnAttribute("cajeta.xpu.keep-vectors"), entryName, ntidX);
+        vectorizeFunction(wrapper, tm, waveKernel && !wrapper.hasFnAttribute("cajeta.xpu.keep-vectors"), entryName, ntidX,
+                          beforeLoops);
         return;
     }
     std::promise<void> done;
@@ -101,7 +122,8 @@ void vectorizeUnderDeadline(llvm::Function& wrapper, llvm::TargetMachine* tm,
         // that does not come back, twice the deadline of sleep first.
         if (xpuFault("vectorize-stall"))
             std::this_thread::sleep_for(std::chrono::milliseconds(2 * ms + 50));
-        vectorizeFunction(wrapper, tm, waveKernel && !wrapper.hasFnAttribute("cajeta.xpu.keep-vectors"), entryName, ntidX);
+        vectorizeFunction(wrapper, tm, waveKernel && !wrapper.hasFnAttribute("cajeta.xpu.keep-vectors"), entryName, ntidX,
+                          beforeLoops);
         done.set_value();
     });
     if (fut.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready) {
@@ -2562,7 +2584,7 @@ void foldWaveVariants(llvm::Function& f) {
                             fprintf(stderr, "[vectorize-begin] %s instrs=%u wi=%u blocks=%u wave=%d\n",
                                     entryName.c_str(), instrs, wi, wiBlocks, waveKernel ? 1 : 0);
                         const auto t0 = std::chrono::steady_clock::now();
-                        vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX);
+                        vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX, ownArrayProof(*method, nReal));
                         restoreScalarExp(*wrapper);
                         restoreScalarHalfQuads(*wrapper);
                         restoreScalarHalf(*wrapper);
@@ -2764,7 +2786,7 @@ void foldWaveVariants(llvm::Function& f) {
                         fprintf(stderr, "[vectorize-begin] %s instrs=%u wi=%u blocks=%u wave=%d\n",
                                 entryName.c_str(), instrs, wi, wiBlocks, waveKernel ? 1 : 0);
                     const auto t0 = std::chrono::steady_clock::now();
-                    vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX);
+                    vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX, ownArrayProof(*method, nReal));
                         restoreScalarExp(*wrapper);
                         restoreScalarHalfQuads(*wrapper);
                         restoreScalarHalf(*wrapper);
@@ -2818,7 +2840,8 @@ void foldWaveVariants(llvm::Function& f) {
                 if (auto owner = method->getModule()) mode = owner->getFlags().bounds;
                 if (mode != BoundsCheck::Off && !std::getenv("CAJETA_XPU_CPU_NO_CHECKS")) {
                     settleFunction(*wrapper, hostTm.get());
-                    unsigned loose = checkBufferAccesses(*wrapper, nReal, mode == BoundsCheck::Trap,
+                    unsigned loose = checkBufferAccesses(*wrapper, nReal, nReal + 3, mostItemsOf(*method),
+                                                         mode == BoundsCheck::Trap,
                                                          std::getenv("CAJETA_XPU_CPU_NO_OWN_CHECKS") == nullptr);
                     proveBlockBounds(*wrapper, hostTm.get());
                     if (loose && std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE"))
