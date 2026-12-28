@@ -11,6 +11,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsAMDGPU.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Dominators.h"
@@ -300,6 +301,13 @@ public:
         : f(f), allArgs(realArgs), blockSizes(blockSizes), mostItems(mostItems), realArgs(std::min(realArgs, 64u)),
           trap(trap), ownMemory(ownMemory), noted(note), dl(f.getParent()->getDataLayout()) {}
 
+    // A device kernel: `lengths[i]` is argument i's bytes, or null for one that is no buffer.
+    void onDevice(ArrayRef<Value*> lengths, Value* faultRecord, Value* kernelTag) {
+        deviceLengths.assign(lengths.begin(), lengths.end());
+        record = faultRecord;
+        tag = kernelTag;
+    }
+
 private:
     struct Group;
 
@@ -340,15 +348,27 @@ public:
         }
         IRBuilder<> b(&*f.getEntryBlock().getFirstNonPHIOrDbgOrAlloca());
         Module& m = *f.getParent();
-        FunctionCallee where = m.getOrInsertFunction("__cajeta_xpu_cpu_block_lengths", b.getPtrTy());
-        if (auto* fn = dyn_cast<Function>(where.getCallee())) {
-            fn->setDoesNotThrow();
-            fn->setOnlyReadsMemory();
-            fn->setWillReturn();
+        if (record) {
+            // Only a place in the entry block for what the checks work out once.
+            lengths = b.CreateIntrinsic(Intrinsic::donothing, {});
+            faultWord = b.CreateAlloca(b.getInt32Ty(), nullptr, "bounds.fault");
+            b.CreateStore(b.getInt32(0), faultWord);
+            sink = b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), record, 64, "bounds.sink");
+        } else {
+            FunctionCallee where = m.getOrInsertFunction("__cajeta_xpu_cpu_block_lengths", b.getPtrTy());
+            if (auto* fn = dyn_cast<Function>(where.getCallee())) {
+                fn->setDoesNotThrow();
+                fn->setOnlyReadsMemory();
+                fn->setWillReturn();
+            }
+            lengths = b.CreateCall(where, {}, "lengths");
         }
-        lengths = b.CreateCall(where, {}, "lengths");
         for (const Group& g : groups) check(g);
         for (const Run& r : runs) checkRun(r);
+        if (record) {
+            cast<Instruction>(lengths)->eraseFromParent();
+            reportAtReturns();
+        }
         return unnamed;
     }
 
@@ -513,7 +533,10 @@ private:
     struct Root { Value* value = nullptr; Form form = Form::Wide; int lane = -1; };
 
     // The stretch is `[low, high)` bytes from `ptr + scale * root`; `lanes` has a bit for each lane read.
-    struct Group { Access first; Value* ptr; Root root; APInt scale, low, high; uint64_t lanes = 0; };
+    struct Group {
+        Access first; Value* ptr; Root root; APInt scale, low, high; uint64_t lanes = 0;
+        SmallVector<Access, 2> rest;   // the accesses after the first that its check covers
+    };
 
     // `at` as `ptr + scale * root + fixed`, with the constants inside the index counted as fixed. `small`: what
     // `at` points into is under 2^31 bytes, so a signed 32-bit index that wraps is out of range either way.
@@ -521,19 +544,19 @@ private:
         fixed = APInt(64, 0);
         scale = APInt(64, 0);
         root = Root();
-        ptr = at->stripAndAccumulateConstantOffsets(dl, fixed, /*AllowNonInbounds=*/true);
+        ptr = at;
+        // A device's workgroup memory is addressed in 32 bits, which a small array's index cannot wrap.
+        const unsigned w = dl.getIndexTypeSizeInBits(at->getType());
+        if (w != 64 && !(w == 32 && small)) return;
+        APInt direct(w, 0);
+        ptr = at->stripAndAccumulateConstantOffsets(dl, direct, /*AllowNonInbounds=*/true);
+        fixed = direct.sext(64);
         auto* gep = dyn_cast<GEPOperator>(ptr);
         SmallMapVector<Value*, APInt, 4> steps;
-        APInt own(64, 0);
-        if (!gep || !gep->collectOffset(dl, 64, steps, own) || steps.size() != 1) return;
+        APInt own(w, 0);
+        if (!gep || !gep->collectOffset(dl, w, steps, own) || steps.size() != 1) return;
         Value* v = steps.begin()->first;
-        if (!v->getType()->isIntegerTy(64)) return;
-        // An index taken out of a vector of them is worked out here without the vector.
-        if (auto* lane = dyn_cast<ExtractElementInst>(v))
-            if (auto* which = dyn_cast<ConstantInt>(lane->getIndexOperand())) {
-                IRBuilder<> b(lane);
-                if (Value* alone = laneOf(lane->getVectorOperand(), (unsigned) which->getZExtValue(), b, 0)) v = alone;
-            }
+        if (!v->getType()->isIntegerTy(w)) return;
         APInt inside(64, 0);
         auto constantAdded = [](Value* x) -> BinaryOperator* {
             auto* bin = dyn_cast<BinaryOperator>(x);
@@ -541,15 +564,30 @@ private:
             auto* apart = dyn_cast<PossiblyDisjointInst>(bin);
             return bin->getOpcode() == Instruction::Add || (apart && apart->isDisjoint()) ? bin : nullptr;
         };
-        while (BinaryOperator* bin = constantAdded(v)) {
-            inside += cast<ConstantInt>(bin->getOperand(1))->getValue();
-            v = bin->getOperand(0);
+        // The 32-bit value the index is made of, and whether it is widened with its sign.
+        Value* narrow = nullptr;
+        bool isSigned = true;
+        if (w == 64) {
+            // An index taken out of a vector of them is worked out here without the vector.
+            if (auto* lane = dyn_cast<ExtractElementInst>(v))
+                if (auto* which = dyn_cast<ConstantInt>(lane->getIndexOperand())) {
+                    IRBuilder<> b(lane);
+                    if (Value* alone = laneOf(lane->getVectorOperand(), (unsigned) which->getZExtValue(), b, 0)) v = alone;
+                }
+            while (BinaryOperator* bin = constantAdded(v)) {
+                inside += cast<ConstantInt>(bin->getOperand(1))->getValue();
+                v = bin->getOperand(0);
+            }
+            root.value = v;
+            auto* widened = dyn_cast<CastInst>(v);
+            if (widened && (isa<SExtInst>(v) || isa<ZExtInst>(v)) && widened->getSrcTy()->isIntegerTy(32)) {
+                isSigned = isa<SExtInst>(v);
+                narrow = widened->getOperand(0);
+            }
+        } else {
+            narrow = v;
         }
-        root.value = v;
-        auto* widened = dyn_cast<CastInst>(v);
-        if (widened && (isa<SExtInst>(v) || isa<ZExtInst>(v)) && widened->getSrcTy()->isIntegerTy(32)) {
-            const bool isSigned = isa<SExtInst>(v);
-            Value* narrow = widened->getOperand(0);
+        if (narrow) {
             root.form = isSigned ? Form::Signed : Form::Unsigned;
             if (auto* lane = dyn_cast<ExtractElementInst>(narrow))
                 if (auto* which = dyn_cast<ConstantInt>(lane->getIndexOperand())) {
@@ -573,11 +611,11 @@ private:
                 root.value = narrow;
             }
         }
-        scale = steps.begin()->second;
-        fixed += own + scale * inside;
-        APInt below(64, 0);
+        scale = steps.begin()->second.sext(64);
+        fixed += own.sext(64) + scale * inside;
+        APInt below(w, 0);
         ptr = gep->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, below, /*AllowNonInbounds=*/true);
-        fixed += below;
+        fixed += below.sext(64);
     }
 
     // The bytes of the kernel's own memory `base`, when they are known here.
@@ -621,6 +659,7 @@ private:
                 continue;
             }
             Group& g = out[it->second];
+            g.rest.push_back(a);
             g.low = APIntOps::smin(g.low, at);
             g.high = APIntOps::smax(g.high, end);
             if (laned) g.lanes |= uint64_t(1) << root.lane;
@@ -820,7 +859,7 @@ private:
             each = a.mask ? b.CreateAnd(bad, a.mask) : bad;
             bad = b.CreateOrReduce(each);
         }
-        stopWhen(bad, a.in, b.getInt32(numberOf(owners[0])), [&](IRBuilder<>& at) -> Value* {
+        stopAccesses(bad, each, a, {}, b.getInt32(numberOf(owners[0])), [&](IRBuilder<>& at) -> Value* {
             if (!each) return off;
             return at.CreateUnaryIntrinsic(Intrinsic::vector_reduce_umin,
                                            at.CreateSelect(each, off, Constant::getAllOnesValue(off->getType())));
@@ -891,7 +930,7 @@ private:
         Value* first = b.CreateZExtOrTrunc(b.CreateBinaryIntrinsic(Intrinsic::cttz, bits, b.getTrue()), i64);
         Value* bad = b.CreateOrReduce(each);
         Value* number = b.CreateExtractElement(ConstantVector::get(numbers), first);
-        stopWhen(bad, a.in, number, [&](IRBuilder<>& at) -> Value* { return at.CreateExtractElement(off, first); });
+        stopAccesses(bad, each, a, {}, number, [&](IRBuilder<>& at) -> Value* { return at.CreateExtractElement(off, first); });
     }
 
     // The owner a pointer rests on when it runs: its address, one more than its bytes, and its number.
@@ -958,6 +997,14 @@ private:
             bad = b.CreateOr(bad, b.CreateExtractValue(wide, 1));
         }
         bad = b.CreateOr(bad, b.CreateICmpUGT(bytes, b.CreateSub(b.CreateSub(past, b.getInt64(1)), off)), "past");
+        if (record) {
+            // On a device a run past an end is one of no bytes.
+            if (auto* c = dyn_cast<ConstantInt>(bad); c && c->isZero()) return;
+            IRBuilder<> at(r.in);
+            keepFault(at, bad, number, off);
+            r.in->setArgOperand(2, at.CreateSelect(bad, Constant::getNullValue(r.count->getType()), r.count));
+            return;
+        }
         stopWhen(bad, r.in, number, [&](IRBuilder<>&) { return off; });
     }
 
@@ -998,6 +1045,13 @@ private:
     // Counts an access that rests on nothing whose size is known here.
     void note(Value* at) {
         const Value* under = getUnderlyingObject(at, 20);
+        // The runtime's own device globals, the launch's constants and the fault records, and the device's
+        // own packet for the dispatch: none of them is the program's memory.
+        if (auto* gv = dyn_cast<GlobalVariable>(under); gv && record && gv->getName().starts_with("__cajeta_xpu_")) return;
+        if (auto* ii = dyn_cast<IntrinsicInst>(under); ii && record
+                && (ii->getIntrinsicID() == Intrinsic::amdgcn_dispatch_ptr || ii->getIntrinsicID() == Intrinsic::amdgcn_implicitarg_ptr
+                    || ii->getIntrinsicID() == Intrinsic::amdgcn_kernarg_segment_ptr || ii->getIntrinsicID() == Intrinsic::amdgcn_queue_ptr))
+            return;
         if (!ownMemory && (isa<AllocaInst>(under) || isa<GlobalVariable>(under)
                 || at->getType()->getScalarType()->getPointerAddressSpace() == 3)) return;
         ++unnamed;
@@ -1025,7 +1079,10 @@ private:
         return nullptr;
     }
     Value* owned(Value* p) {
-        if (auto* arg = dyn_cast<Argument>(p)) return arg->getArgNo() < realArgs ? p : nullptr;
+        if (auto* arg = dyn_cast<Argument>(p)) {
+            if (record) return arg->getArgNo() < deviceLengths.size() && deviceLengths[arg->getArgNo()] ? p : nullptr;
+            return arg->getArgNo() < realArgs ? p : nullptr;
+        }
         if (!ownMemory) return nullptr;
         if (auto* slot = dyn_cast<AllocaInst>(p)) return slot->getAllocatedType()->isSized() ? p : nullptr;
         if (auto* gv = dyn_cast<GlobalVariable>(p))
@@ -1053,6 +1110,8 @@ private:
             auto* gep = dyn_cast<GEPOperator>(p);
             if (!gep) break;
             Value* step = emitGEPOffset(&b, dl, gep, /*NoAssumptions=*/true);
+            if (step->getType()->getScalarSizeInBits() != 64)
+                step = b.CreateSExt(step, step->getType()->getWithNewBitWidth(64));
             if (step->getType() != i64) step = b.CreateVectorSplat(cast<VectorType>(i64)->getElementCount(), step);
             sum = b.CreateAdd(step, sum);
             p = gep->getPointerOperand();
@@ -1071,7 +1130,9 @@ private:
         if (!fresh) return it->second;
         Value* length = nullptr;
         IRBuilder<> b(cast<Instruction>(lengths)->getNextNode());
-        if (auto* arg = dyn_cast<Argument>(base)) {
+        if (auto* arg = dyn_cast<Argument>(base); arg && record) {
+            length = deviceLengths[arg->getArgNo()];
+        } else if (arg) {
             length = b.CreateLoad(b.getInt64Ty(), b.CreateConstInBoundsGEP1_32(b.getInt64Ty(), lengths, arg->getArgNo()), "length");
             cast<Instruction>(length)->setMetadata(LLVMContext::MD_invariant_load, MDNode::get(b.getContext(), {}));
         } else if (auto* gv = dyn_cast<GlobalVariable>(base)) {
@@ -1132,7 +1193,7 @@ private:
             bad = b.CreateICmpUGE(off, most, "past");
         }
         // Of several lanes, the lowest place past the end is the one reported.
-        stopWhen(bad, a.in, b.getInt32(numberOf(base)), [&](IRBuilder<>& at) -> Value* {
+        stopAccesses(bad, each, a, g.rest, b.getInt32(numberOf(base)), [&](IRBuilder<>& at) -> Value* {
             if (!each) return off;
             return at.CreateUnaryIntrinsic(Intrinsic::vector_reduce_umin,
                                            at.CreateSelect(each, off, Constant::getAllOnesValue(off->getType())));
@@ -1150,7 +1211,7 @@ private:
         if (!a.mask) {
             Value* bad = b.CreateOr(b.CreateICmpUGE(off, h.past),
                                     b.CreateICmpUGT(b.getInt64(a.bytes), b.CreateSub(b.CreateSub(h.past, b.getInt64(1)), off)), "past");
-            stopWhen(bad, a.in, h.number, [&](IRBuilder<>&) { return off; });
+            stopAccesses(bad, nullptr, a, {}, h.number, [&](IRBuilder<>&) { return off; });
             return;
         }
         auto* vt = cast<FixedVectorType>(a.mask->getType());
@@ -1159,12 +1220,95 @@ private:
         Value* each = b.CreateAdd(b.CreateVectorSplat(vt->getElementCount(), off), ConstantVector::get(steps));
         Value* room = b.CreateBinaryIntrinsic(Intrinsic::usub_sat, h.past, b.getInt64(a.bytes));
         Value* over = b.CreateAnd(b.CreateICmpUGE(each, b.CreateVectorSplat(vt->getElementCount(), room)), a.mask);
-        stopWhen(b.CreateOrReduce(over), a.in, h.number, [&](IRBuilder<>& at) -> Value* {
+        stopAccesses(b.CreateOrReduce(over), over, a, {}, h.number, [&](IRBuilder<>& at) -> Value* {
             return at.CreateUnaryIntrinsic(Intrinsic::vector_reduce_umin,
                                            at.CreateSelect(over, each, Constant::getAllOnesValue(each->getType())));
         });
     }
 
+
+    // Where a device access of `a` goes when it would pass an end: the sink for a buffer's, the start of its own
+    // array for one into that; null when neither holds it.
+    Value* safePlace(const Access& a) {
+        const unsigned space = a.at->getType()->getPointerAddressSpace();
+        if (space == record->getType()->getPointerAddressSpace()) return a.bytes <= kSinkBytes ? sink : nullptr;
+        Value* base = a.fork || a.kept || a.lanes ? nullptr : owner(a.at);
+        auto bytes = base ? ownBytes(base) : std::nullopt;
+        return bytes && *bytes >= a.bytes && base->getType()->getPointerAddressSpace() == space ? base : nullptr;
+    }
+
+    static int maskOperand(const Instruction* in) {
+        auto* ii = dyn_cast<IntrinsicInst>(in);
+        if (!ii) return -1;
+        switch (ii->getIntrinsicID()) {
+            case Intrinsic::masked_load: case Intrinsic::masked_gather: return 1;
+            case Intrinsic::masked_store: case Intrinsic::masked_scatter: return 2;
+            default: return -1;
+        }
+    }
+
+    // The argument's number plus 2 above bit 24 and the place below, which stops at the most 24 bits hold.
+    Value* faultCode(IRBuilder<>& b, Value* arg, Value* at) {
+        Value* place = b.CreateTrunc(b.CreateBinaryIntrinsic(Intrinsic::umin, at, b.getInt64(0xFFFFFF)), b.getInt32Ty());
+        return b.CreateOr(b.CreateShl(b.CreateAdd(arg, b.getInt32(2)), 24), place);
+    }
+
+    // Keeps the lane's first access past an end, in one 32-bit word.
+    void keepFault(IRBuilder<>& b, Value* bad, Value* arg, Value* at) {
+        Value* old = b.CreateLoad(b.getInt32Ty(), faultWord);
+        b.CreateStore(b.CreateSelect(b.CreateAnd(bad, b.CreateICmpEQ(old, b.getInt32(0))), faultCode(b, arg, at), old),
+                      faultWord);
+    }
+
+    // A check's accesses when it fails: on the cpu the block reports and returns. On a device the lane goes on
+    // with each access sent where it can do no harm, or left out of its mask; `each` has the lanes that failed.
+    void stopAccesses(Value* bad, Value* each, const Access& first, ArrayRef<Access> rest, Value* arg,
+                      function_ref<Value*(IRBuilder<>&)> shown) {
+        if (!record) return stopWhen(bad, first.in, arg, shown);
+        if (auto* c = dyn_cast<ConstantInt>(bad); c && c->isZero()) return;
+        SmallVector<const Access*, 4> all{&first};
+        for (const Access& a : rest) all.push_back(&a);
+        auto held = [&](const Access* a) {
+            if (maskOperand(a->in) >= 0) return true;
+            return !isa<MemIntrinsic>(a->in) && safePlace(*a) != nullptr;
+        };
+        if (!llvm::all_of(all, held)) return stopWhen(bad, first.in, arg, shown);
+        IRBuilder<> b(first.in);
+        keepFault(b, bad, arg, shown(b));
+        for (const Access* a : all) {
+            b.SetInsertPoint(a->in);
+            if (int at = maskOperand(a->in); at >= 0) {
+                Value* mask = a->in->getOperand(at);
+                const bool byLane = each && each->getType() == mask->getType();
+                a->in->setOperand(at, byLane ? b.CreateAnd(mask, b.CreateNot(each))
+                                             : b.CreateSelect(bad, Constant::getNullValue(mask->getType()), mask));
+                continue;
+            }
+            Value* safe = safePlace(*a);
+            for (Use& u : a->in->operands())
+                if (u.get() == a->at) u.set(b.CreateSelect(bad, safe, a->at));
+        }
+    }
+
+    // At each return of a device kernel: a lane that kept an access past an end takes the record if it is free.
+    void reportAtReturns() {
+        SmallVector<ReturnInst*, 4> rets;
+        for (BasicBlock& bb : f)
+            if (auto* ret = dyn_cast<ReturnInst>(bb.getTerminator())) rets.push_back(ret);
+        for (ReturnInst* ret : rets) {
+            IRBuilder<> b(ret);
+            Value* kept = b.CreateLoad(b.getInt32Ty(), faultWord);
+            Instruction* tell = SplitBlockAndInsertIfThen(b.CreateICmpNE(kept, b.getInt32(0)), ret, /*Unreachable=*/false,
+                                                          MDBuilder(f.getContext()).createUnlikelyBranchWeights());
+            b.SetInsertPoint(tell);
+            auto* take = b.CreateAtomicCmpXchg(record, b.getInt64(0), tag, MaybeAlign(8), AtomicOrdering::Monotonic,
+                                               AtomicOrdering::Monotonic);
+            Instruction* mine = SplitBlockAndInsertIfThen(b.CreateExtractValue(take, 1), tell, /*Unreachable=*/false);
+            IRBuilder<> w(mine);
+            w.CreateStore(w.CreateZExt(kept, w.getInt64Ty()), w.CreateConstInBoundsGEP1_64(w.getInt64Ty(), record, 1),
+                          /*isVolatile=*/true);
+        }
+    }
 
     // Before `in`: when `bad`, the access is reported as argument `arg`'s at `shown`'s place and the block returns.
     void stopWhen(Value* bad, Instruction* in, Value* arg, function_ref<Value*(IRBuilder<>&)> shown) {
@@ -1172,7 +1316,21 @@ private:
         Instruction* stop = SplitBlockAndInsertIfThen(bad, in, /*Unreachable=*/true,
                                                       MDBuilder(in->getContext()).createUnlikelyBranchWeights());
         IRBuilder<> b(stop);
-        if (trap) {
+        if (record) {
+            // The first fault of the process takes the record; this work item ends here either way.
+            Value* at = shown(b);
+            auto* take = b.CreateAtomicCmpXchg(record, b.getInt64(0), tag, MaybeAlign(8), AtomicOrdering::Monotonic,
+                                               AtomicOrdering::Monotonic);
+            take->setMetadata("cajeta.bounds.stop", MDNode::get(f.getContext(), {}));
+            BasicBlock* first = BasicBlock::Create(f.getContext(), "bounds.first", &f, stop->getParent()->getNextNode());
+            BasicBlock* out = BasicBlock::Create(f.getContext(), "bounds.out", &f, first->getNextNode());
+            b.CreateCondBr(b.CreateExtractValue(take, 1), first, out);
+            IRBuilder<> w(first);
+            w.CreateStore(w.CreateZExt(faultCode(w, arg, at), w.getInt64Ty()),
+                          w.CreateConstInBoundsGEP1_64(w.getInt64Ty(), record, 1), /*isVolatile=*/true);
+            w.CreateBr(out);
+            ReturnInst::Create(f.getContext(), out);
+        } else if (trap) {
             b.CreateIntrinsic(Intrinsic::trap, {});
             b.CreateUnreachable();
         } else {
@@ -1191,6 +1349,14 @@ private:
     const DataLayout& dl;
     Value* lengths = nullptr;
     unsigned unnamed = 0;
+    // On a device: each buffer argument's bytes by its number, the fault record and the kernel's tag.
+    SmallVector<Value*, 16> deviceLengths;
+    Value *record = nullptr, *tag = nullptr;
+    // On a device a lane that would pass an end goes on: its access is sent to `sink`, spare bytes after the
+    // record, and the first such access of the lane is kept in `faultWord` and written to the record at the end.
+    Value* sink = nullptr;
+    AllocaInst* faultWord = nullptr;
+    static constexpr uint64_t kSinkBytes = 2048;
     SmallVector<Run, 4> runs;
     std::map<Value*, Held> helds;
     std::map<AllocaInst*, SmallVector<Value*, 2>> slotOwners;
@@ -1202,6 +1368,56 @@ private:
 unsigned showOwnArrays(Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems, bool trap) {
     static const bool note = std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE") != nullptr;
     return AccessBounds(wrapper, realArgs, blockSizes, mostItems, trap, /*ownMemory=*/true, note).showArrays();
+}
+
+uint64_t deviceLengthMask(const Function& kernel) {
+    uint64_t mask = 0;
+    for (const Argument& a : kernel.args())
+        if (a.getArgNo() < 64 && a.getType()->isPointerTy() && a.getType()->getPointerAddressSpace() == 1)
+            mask |= uint64_t(1) << a.getArgNo();
+    return mask;
+}
+
+Function* checkDeviceKernel(Function& kernel, unsigned& unnamed) {
+    static const bool note = std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE") != nullptr;
+    LLVMContext& ctx = kernel.getContext();
+    Type* i64 = Type::getInt64Ty(ctx);
+    const uint64_t mask = deviceLengthMask(kernel);
+    FunctionType* was = kernel.getFunctionType();
+    SmallVector<Type*, 32> params(was->param_begin(), was->param_end());
+    const unsigned own = (unsigned) params.size();
+    for (unsigned k = 0; k < own && k < 64; ++k)
+        if ((mask >> k) & 1) params.push_back(i64);
+    params.push_back(PointerType::get(ctx, 1));
+    params.push_back(i64);
+    Function* made = Function::Create(FunctionType::get(was->getReturnType(), params, false), kernel.getLinkage(),
+                                      kernel.getAddressSpace(), "", kernel.getParent());
+    made->copyAttributesFrom(&kernel);
+    // It now reads and writes the fault record as well.
+    made->removeFnAttr(Attribute::Memory);
+    made->takeName(&kernel);
+    made->splice(made->begin(), &kernel);
+    SmallVector<std::pair<unsigned, MDNode*>, 4> mds;
+    kernel.getAllMetadata(mds);
+    for (auto& [kind, md] : mds) made->addMetadata(kind, *md);
+    SmallVector<Value*, 16> lengths(own, nullptr);
+    unsigned next = own;
+    for (unsigned k = 0; k < own; ++k) {
+        made->getArg(k)->takeName(kernel.getArg(k));
+        kernel.getArg(k)->replaceAllUsesWith(made->getArg(k));
+        if (k < 64 && ((mask >> k) & 1)) lengths[k] = made->getArg(next++);
+    }
+    kernel.replaceAllUsesWith(made);
+    kernel.eraseFromParent();
+    // The mark the launch looks for before it hands the kernel its extra arguments.
+    Module& m = *made->getParent();
+    if (!m.getNamedGlobal(kDeviceBoundsMark))
+        new GlobalVariable(m, i64, false, GlobalValue::ExternalLinkage, ConstantInt::get(i64, 0), kDeviceBoundsMark,
+                           nullptr, GlobalValue::NotThreadLocal, 1);
+    AccessBounds bounds(*made, own, 0, 0, /*trap=*/false, /*ownMemory=*/true, note);
+    bounds.onDevice(lengths, made->getArg(next), made->getArg(next + 1));
+    unnamed = bounds.run();
+    return made;
 }
 
 unsigned checkBufferAccesses(Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems,

@@ -1,6 +1,7 @@
 // AMDGPU kernel registration pass — see header. Structurally identical to
 // NvptxRegistration, differing only in the binary format behind the entry name.
 
+#include "cajeta/xpu/cpu/CpuAccessBounds.h"
 #include "AmdgpuRegistration.h"
 #include "AmdgpuBackend.h"
 #include "AmdgpuKernelLowering.h"
@@ -8,6 +9,7 @@
 #include "../lowering/KernelLowering.h"
 #include "../core/XpuKernelGate.h"
 #include "cajeta/method/Method.h"
+#include "cajeta/compile/CajetaModule.h"
 #include "cajeta/xpu/core/XpuAttributes.h"
 #include "cajeta/xpu/core/XpuKernelAttr.h"
 #include "cajeta/xpu/core/KernelManifest.h"
@@ -108,6 +110,11 @@ namespace amd {
             // subtarget feature gates must stay conservative across all of them.
             devMod.addModuleFlag(llvm::Module::Warning, "cajeta.amdgpu.archlist",
                                  llvm::MDString::get(devCtx, arch));
+            // With CAJETA_XPU_GPU_CHECKS set, every access of the kernel is bounds-checked where array indexes
+            // are (open-defects D-22). Not the default yet: llm on gfx1151 is 4 to 20% slower with it.
+            BoundsCheck boundsMode = BoundsCheck::On;
+            if (auto owner = method->getModule()) boundsMode = owner->getFlags().bounds;
+            const bool wantChecks = boundsMode != BoundsCheck::Off && std::getenv("CAJETA_XPU_GPU_CHECKS") != nullptr;
             llvm::Function* kfn = nullptr;
             resetCoop16WideLoadsTaken();
             try {
@@ -122,6 +129,11 @@ namespace amd {
                 continue;
             }
             if (!kfn) continue;
+            // The launch can append to 64 parameters at most.
+            const uint64_t boundsMask = cpu::deviceLengthMask(*kfn);
+            const unsigned ownParams = (unsigned) kfn->arg_size();
+            const bool checked = wantChecks && ownParams > 0 && ownParams <= 64;
+            if (checked) devMod.addModuleFlag(llvm::Module::Warning, "cajeta.xpu.bounds", 1);
             // What the lowered body does to each buffer, read off the IR before assembly.
             KernelAccessSummary access = classifyKernelAccess(*kfn, method);
 
@@ -177,6 +189,7 @@ namespace amd {
                 configureDeviceModule(*altMod, *tm);
                 altMod->addModuleFlag(llvm::Module::Warning, "cajeta.amdgpu.archlist",
                                       llvm::MDString::get(*altCtx, arch));
+                if (checked) altMod->addModuleFlag(llvm::Module::Warning, "cajeta.xpu.bounds", 1);
                 llvm::Function* altFn = nullptr;
                 setCoop16WideLoads(false);
                 try {
@@ -338,6 +351,14 @@ namespace amd {
                                     kindGV, szGV});
             }
 
+            // A checked kernel takes its buffers' bytes, the fault record and its tag after its own parameters.
+            {
+                llvm::FunctionCallee boundsFn = hostModule.getOrInsertFunction(
+                    "__cajeta_xpu_register_kernel_bounds", llvm::Type::getVoidTy(ctx), b.getPtrTy(), i32Ty, i32Ty, i64Ty);
+                b.CreateCall(boundsFn, {nameStr, llvm::ConstantInt::get(i32Ty, 1) /*CAJ_XPU_HIP*/,
+                                        llvm::ConstantInt::get(i32Ty, checked ? ownParams : 0),
+                                        llvm::ConstantInt::get(i64Ty, boundsMask)});
+            }
             for (size_t i = 0; i < kernelManifests.size(); ++i)
                 emitManifestRegistration(hostModule, b, nameStr, /*CAJ_XPU_HIP=*/1,
                                          perArch[i].arch, kernelManifests[i]);

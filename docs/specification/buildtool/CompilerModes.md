@@ -160,7 +160,11 @@ length. An array whose every index is shown to stay inside it when the
 kernel is built gets no check. That proof rests on the kernel's largest
 block, `@Occupancy(maxThreads = N)` or the one block its launch sites
 pass, so a launch with a larger block raises and runs nothing. The GPU
-backends do not check.
+backends do not check by default. On amdgpu, building with
+`CAJETA_XPU_GPU_CHECKS=1` in the environment checks every access the
+same way: an access past an end is not made, the kernel goes on, and
+the next `KernelStream.sync()` raises naming the kernel and the
+argument.
 
 - Debug default: `on`. It is the most user-visible source of "why
   did my program crash?", so keep it loud.

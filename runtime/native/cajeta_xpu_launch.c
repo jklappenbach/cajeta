@@ -658,6 +658,7 @@ struct caj_hip_res {
     void* specValues;                // its __cajeta_xpu_spec_values, or NULL
     size_t specValuesBytes;
     void* alignFault;                // its __cajeta_xpu_align_fault, or NULL
+    int boundsMarked;   // the module holds __cajeta_xpu_bounds_checked
 };
 #define CAJ_HIP_RES_SLOTS 1024   // a power of two
 static struct caj_hip_res g_hip_res[CAJ_HIP_RES_SLOTS];
@@ -684,6 +685,72 @@ static struct caj_hip_res* caj_hip_res_locked(const char* name) {
 
 // HIP launch: mirrors cajeta_xpu_launch_cuda with hip* entry points, over the shared
 // module table. Texture/image objects are built here and destroyed after the launch.
+// The process's fault record for hip kernels: two words, zero while free, in a page whose bytes from 64 on are
+// where a checked kernel sends an access that would pass an end. Such a kernel writes its tag and, in one
+// word, the argument and the place, and the next synchronize reads them. The page is pinned host memory where
+// the driver has it, which the host reads and clears with no copy; else device memory.
+#define CAJ_HIP_BOUNDS_PAGE 4096
+static void* g_hip_bounds_record;
+static int g_hip_bounds_pinned;
+static int g_hip_bounds_launched;
+
+static void* caj_hip_bounds_record(void) {
+    void* rec = __atomic_load_n(&g_hip_bounds_record, __ATOMIC_ACQUIRE);
+    if (rec) return rec;
+    static const int64_t zero[4] = {0, 0, 0, 0};
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    rec = g_hip_bounds_record;
+    if (!rec) {
+        void* fresh = NULL;
+        if (g_xpu_hip.hipHostMalloc && g_xpu_hip.hipHostMalloc(&fresh, CAJ_HIP_BOUNDS_PAGE, 0) == 0 && fresh) {
+            memset(fresh, 0, CAJ_HIP_BOUNDS_PAGE);
+            g_hip_bounds_pinned = 1;
+            rec = fresh;
+        } else if (g_xpu_hip.hipMalloc && g_xpu_hip.hipMemcpyHtoD && g_xpu_hip.hipMalloc(&fresh, CAJ_HIP_BOUNDS_PAGE) == 0
+                   && fresh && g_xpu_hip.hipMemcpyHtoD(fresh, zero, sizeof zero) == 0) {
+            rec = fresh;
+        }
+        if (rec) __atomic_store_n(&g_hip_bounds_record, rec, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
+    return rec;
+}
+
+static void caj_hip_bounds_poll(void) {
+    void* rec = __atomic_load_n(&g_hip_bounds_record, __ATOMIC_ACQUIRE);
+    if (!rec || !__atomic_exchange_n(&g_hip_bounds_launched, 0, __ATOMIC_ACQ_REL)) return;
+    static const int64_t zero[4] = {0, 0, 0, 0};
+    int64_t got[4] = {0, 0, 0, 0};
+    if (g_hip_bounds_pinned) {
+        if (__atomic_load_n((int64_t*) rec, __ATOMIC_ACQUIRE) == 0) return;
+    } else if (g_xpu_hip.hipMemcpyDtoH(got, rec, sizeof got) != 0 || got[0] == 0) {
+        return;
+    }
+    // Another stream's kernel may be between the tag and the rest: let the device finish, then read.
+    g_xpu_hip.hipDeviceSynchronize();
+    if (g_hip_bounds_pinned) {
+        memcpy(got, rec, sizeof got);
+        memset(rec, 0, sizeof zero);
+    } else {
+        g_xpu_hip.hipMemcpyDtoH(got, rec, sizeof got);
+        g_xpu_hip.hipMemcpyHtoD(rec, zero, sizeof zero);
+    }
+    char name[256] = "?";
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    for (int i = 0; i < g_xpu_kparam_count; ++i)
+        if (CAJ_KPARAMS(i)->boundsTag == got[0]) {
+            memcpy(name, CAJ_KPARAMS(i)->name, sizeof name);
+            break;
+        }
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
+    // The second word: the argument's number plus 2 above bit 24, and the place below, which stops at 2^24 - 1.
+    const int64_t arg = (int64_t) ((uint64_t) got[1] >> 24) - 2;
+    const int64_t at = (int64_t) ((uint64_t) got[1] & 0xFFFFFF);
+    caj_device_bounds_raise(name, CAJ_XPU_HIP, arg, at);
+    fprintf(stderr, "cajeta.xpu: kernel '%s' on hip would have passed the end of %s at byte %lld; the access was "
+            "not made\n", name, arg < 0 ? "its own memory" : "a buffer argument", (long long) at);
+}
+
 static void cajeta_xpu_launch_hip(const char* kernelName,
                                   int32_t gridX, int32_t gridY, int32_t gridZ,
                                   int32_t blockX, int32_t blockY, int32_t blockZ,
@@ -711,8 +778,10 @@ static void cajeta_xpu_launch_hip(const char* kernelName,
     void* specValuesG = NULL;
     size_t specValuesBytes = 0;
     void* alignFaultG = NULL;
+    int marked = 0;   // the module was built with bounds checks
     if (mod && g_xpu_hip.hipModuleGetGlobal) {
         if (site && site->mod == mod) {
+            marked = site->boundsMarked;
             specCountG = site->specCount;
             specValuesG = site->specValues;
             specValuesBytes = site->specValuesBytes;
@@ -730,8 +799,10 @@ static void cajeta_xpu_launch_hip(const char* kernelName,
             if (g_xpu_hip.hipModuleGetGlobal(&g, &gbytes, mod, "__cajeta_xpu_align_fault") == 0
                     && gbytes >= 2 * sizeof(int64_t))
                 alignFaultG = g;
+            marked = g_xpu_hip.hipModuleGetGlobal(&g, &gbytes, mod, "__cajeta_xpu_bounds_checked") == 0;
             if (site) {
                 site->mod = mod;
+                site->boundsMarked = marked;
                 site->specCount = specCountG;
                 site->specValues = specValuesG;
                 site->specValuesBytes = specValuesBytes;
@@ -876,6 +947,40 @@ static void cajeta_xpu_launch_hip(const char* kernelName,
                 }
             }
             useArgv = subArgv;
+        }
+    }
+
+    // A checked kernel: its buffers' bytes, the fault record and its tag follow its own arguments.
+    void* boundArgv[64 + 64 + 2];
+    int64_t boundBytes[64];
+    void* boundRecord = NULL;
+    int64_t boundTag = 0;
+    const int own = kp ? kp->boundsOwn[CAJ_XPU_HIP] : 0;
+    if (launchOk && marked && (own <= 0 || own > 64)) {
+        fprintf(stderr, "cajeta.xpu: '%s' was built with bounds checks and is registered without them; it is not "
+                "launched\n", kernelName);
+        launchOk = 0;
+    }
+    if (launchOk && marked) {
+        const int64_t* bytes = argvv == (void*) g_cpu_lengths_argv ? g_cpu_lengths_mine : NULL;
+        g_cpu_lengths_argv = NULL;
+        boundRecord = caj_hip_bounds_record();
+        if (!boundRecord) {
+            fprintf(stderr, "cajeta.xpu: no device memory for the bounds fault record; '%s' is not launched\n", kernelName);
+            launchOk = 0;
+        } else {
+            int n = 0, k = 0;
+            for (int i = 0; i < own; ++i) boundArgv[n++] = useArgv[i];
+            for (int i = 0; i < own; ++i)
+                if ((kp->boundsMask[CAJ_XPU_HIP] >> i) & 1) {
+                    boundBytes[k] = bytes ? bytes[i] : INT64_MAX;
+                    boundArgv[n++] = &boundBytes[k++];
+                }
+            boundTag = kp->boundsTag;
+            boundArgv[n++] = &boundRecord;
+            boundArgv[n++] = &boundTag;
+            useArgv = boundArgv;
+            __atomic_store_n(&g_hip_bounds_launched, 1, __ATOMIC_RELEASE);
         }
     }
 

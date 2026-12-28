@@ -2,6 +2,8 @@
 
 #include <vector>
 #include <algorithm>
+#include "cajeta/compile/Optimizer.h"
+#include "cajeta/xpu/cpu/CpuAccessBounds.h"
 #include "llvm/Support/Path.h"
 #include "AmdgpuBackend.h"
 #include "../lowering/AlignmentProof.h"
@@ -180,6 +182,23 @@ void linkAmdDeviceLibsIfNeeded(llvm::Module& m, llvm::TargetMachine& tm) {
 namespace {
 
 /// Runs the IR pipeline before ISA emission, device libraries linked first.
+// Bounds checks for the kernels of a module its registration marked `cajeta.xpu.bounds` (open-defects D-22).
+static void checkKernelBounds(llvm::Module& m, llvm::TargetMachine& tm) {
+    if (!m.getModuleFlag("cajeta.xpu.bounds")) return;
+    llvm::SmallVector<llvm::Function*, 4> kernels;
+    for (llvm::Function& f : m)
+        if (!f.isDeclaration() && f.getCallingConv() == llvm::CallingConv::AMDGPU_KERNEL) kernels.push_back(&f);
+    for (llvm::Function* kernel : kernels) {
+        unsigned unnamed = 0;
+        llvm::Function* made = cajeta::xpu::cpu::checkDeviceKernel(*kernel, unnamed);
+        cajeta::settleDeviceChecks(*made, &tm);
+        if (unnamed)
+            fprintf(stderr, "cajeta: warning: [xpu-kernel-unchecked] %s on amdgpu: %u memory access%s on nothing whose "
+                    "size is known and %s not bounds-checked\n", made->getName().str().c_str(), unnamed,
+                    unnamed == 1 ? " rests" : "es rest", unnamed == 1 ? "is" : "are");
+    }
+}
+
 void optimizeDeviceModule(llvm::Module& m, llvm::TargetMachine& tm) {
     linkAmdDeviceLibsIfNeeded(m, tm);
     llvm::PassBuilder pb(&tm);
@@ -214,6 +233,7 @@ void optimizeDeviceModule(llvm::Module& m, llvm::TargetMachine& tm) {
         mpm.run(m, mam);
         cajeta::xpu::applyStatedAlignments(m);
         cajeta::xpu::dropUnusedAlignFault(m);
+        checkKernelBounds(m, tm);
         llvm::raw_fd_ostream post(std::string(dumpDir) + "/" + m.getName().str() + ".post.ll", ec);
         if (!ec) m.print(post, nullptr);
         return;
@@ -223,6 +243,7 @@ void optimizeDeviceModule(llvm::Module& m, llvm::TargetMachine& tm) {
     // spec 3.1, 3.3).
     cajeta::xpu::applyStatedAlignments(m);
     cajeta::xpu::dropUnusedAlignFault(m);
+    checkKernelBounds(m, tm);
 }
 
 /// Turns MachineSink off while the codegen pipeline is built: it moved an unrolled tile's FMAs past

@@ -66,6 +66,10 @@ namespace cajeta {
 // (open-defects D-30).
 void settleFunction(llvm::Function& f, llvm::TargetMachine* tm);
 
+// After a device kernel's bounds checks are in: the word each lane keeps becomes a value, and what the
+// checks made foldable is folded.
+void settleDeviceChecks(llvm::Function& f, llvm::TargetMachine* tm);
+
 // After checks went into a cpu kernel's block: takes those that can be proven before a loop out of it.
 void proveBlockBounds(llvm::Function& f, llvm::TargetMachine* tm);
 

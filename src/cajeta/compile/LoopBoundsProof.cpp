@@ -62,6 +62,8 @@ struct Check {
 // True when `bb` is where a failed check goes: it falls to `unreachable` without rejoining, or, in a cpu
 // kernel's block, reports the access and returns.
 bool endsProgram(BasicBlock* bb) {
+    // A device kernel's stop: the block that takes the fault record.
+    if (any_of(*bb, [](Instruction& in) { return in.getMetadata("cajeta.bounds.stop") != nullptr; })) return true;
     for (unsigned hops = 0; hops < 3; ++hops) {
         if (isa<ReturnInst>(bb->getTerminator()))
             return any_of(*bb, [](Instruction& in) {

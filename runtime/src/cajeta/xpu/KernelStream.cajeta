@@ -70,6 +70,7 @@ public final class KernelStream {
      */
     public void sync() {
         this.nativeSync(this.handle);
+        Device.checkLaunch();
     }
 
     /**

@@ -1527,11 +1527,15 @@ int32_t __cajeta_xpu_device_supports(int32_t cap) {
 // The profiler's collect lands the Vulkan batch so in-stream brackets resolve first.
 void __cajeta_xpu_vk_prof_flush(void) { cajeta_xpu_vk_flush(); }
 
+// Reads the hip fault record after a synchronize and raises what a checked kernel left there.
+static void caj_hip_bounds_poll(void);
+
 static void cajeta_xpu_sync_active(void) {
     switch (cajeta_xpu_active_backend()) {
         case CAJ_XPU_CUDA: g_xpu_cuda.cuCtxSynchronize();
                            caj_cuda_bracket_drain();        break;
-        case CAJ_XPU_HIP:  g_xpu_hip.hipDeviceSynchronize(); break;
+        case CAJ_XPU_HIP:  g_xpu_hip.hipDeviceSynchronize();
+                           caj_hip_bounds_poll();           break;
         case CAJ_XPU_VULKAN: cajeta_xpu_vk_flush();          break;
         default: break;
     }
@@ -2381,6 +2385,16 @@ static void* caj_cpu_found(const char* name, struct cajeta_kparams** kp) {
 }
 
 // Raises a launch's access past a buffer as refusal 13: the argument, its bytes and the place.
+// A device kernel's bounds fault, read back from the fault record: `arg` is the argument, or -1 for the
+// kernel's own memory, and `at` the byte the access starts at. The buffer's bytes are not known here.
+static void caj_device_bounds_raise(const char* name, int32_t backend, int64_t arg, int64_t at) {
+    cajeta_xpu_note_launch_refusal(name, backend);
+    g_xpu_refusal_reason = 13;
+    g_xpu_refusal_detail[0] = arg;
+    g_xpu_refusal_detail[1] = -1;
+    g_xpu_refusal_detail[2] = at;
+}
+
 static void caj_cpu_bounds_raise(const char* name, const struct caj_cpu_bounds_fault* f) {
     if (!f->hit) return;
     cajeta_xpu_note_launch_refusal(name, CAJ_XPU_CPU);
@@ -3133,7 +3147,9 @@ void __cajeta_xpu_stream_sync(void* self, int64_t handle) {
                 break;
             case CAJ_XPU_HIP:
                 if (g_xpu_hip.hipStreamSynchronize) {
-                    g_xpu_hip.hipStreamSynchronize(st); return;
+                    g_xpu_hip.hipStreamSynchronize(st);
+                    caj_hip_bounds_poll();
+                    return;
                 }
                 break;
             default: break;

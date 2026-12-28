@@ -87,7 +87,7 @@ backend a kernel's access past the end of a `KernelBuffer` argument, or of
 one of its own shared or local arrays, is not made, and the launch raises
 `XpuLaunchException` (see `--bounds` in the
 [compiler modes](../specification/buildtool/CompilerModes.md)); the GPU
-backends do not check. `Shared<T>` is
+backends do not check by default, and amdgpu does when it is asked to. `Shared<T>` is
 workgroup memory declared inside the kernel, and `Barrier.workgroup()`
 synchronises a workgroup. The wave verbs (`Wave.reduceSumF32`,
 `Wave.prefixSumI64`, `Wave.ballotSync`, `Wave.shuffleSync`), the workgroup

@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 namespace llvm { class Function; }
 
 namespace cajeta::xpu::cpu {
@@ -20,6 +22,21 @@ namespace cajeta::xpu::cpu {
     // shown to stay inside when the kernel is built gets no check, and a block over the limit runs nothing.
     unsigned checkBufferAccesses(llvm::Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems,
                                  bool trap, bool ownMemory);
+
+    // A device kernel, after it is optimized. It is replaced by one that takes, after its own parameters, the
+    // bytes of each buffer (the parameters deviceLengthMask names, in order), the address of the process's
+    // fault record and a tag for this kernel, and that checks every access to a buffer and to its own shared and
+    // local arrays. An access past an end is not made: it goes to spare bytes after the record, or is left out
+    // of its mask, the work item goes on, and at its end the tag, the argument and the place go to the record
+    // if it is free. `unnamed` counts accesses that rest on nothing known.
+    llvm::Function* checkDeviceKernel(llvm::Function& kernel, unsigned& unnamed);
+
+    // The device global a checked kernel's module holds; the launch refuses a kernel whose registration and
+    // module disagree about it, since the kernel would read its extra arguments from nothing.
+    inline constexpr const char* kDeviceBoundsMark = "__cajeta_xpu_bounds_checked";
+
+    // A bit for each parameter of a device kernel that is a buffer and gets its bytes appended.
+    uint64_t deviceLengthMask(const llvm::Function& kernel);
 
     // Run on the scalar block, before its loops are vectorized: marks each of the kernel's own arrays whose
     // every access is shown to stay inside it, and checkBufferAccesses then passes those arrays by. Returns

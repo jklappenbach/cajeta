@@ -1651,6 +1651,11 @@ struct cajeta_kparams {
     // Per parameter, the alignment the device code assumes of a buffer's base
     // (1 = none), or NULL when the kernel assumes none at all.
     const uint8_t* align;
+    // Per backend, for a kernel built with bounds checks: its own parameter count (0 = unchecked), a bit for
+    // each parameter whose bytes follow them, and the tag it writes to the fault record.
+    int boundsOwn[4];
+    uint64_t boundsMask[4];
+    int64_t boundsTag;
 };
 static struct caj_reg g_xpu_kparams = { {0}, sizeof(struct cajeta_kparams) };
 #define CAJ_KPARAMS(i) ((struct cajeta_kparams*) caj_reg_at(&g_xpu_kparams, (i)))
@@ -1689,6 +1694,33 @@ void __cajeta_xpu_register_kernel_params(const char* name, int32_t count,
     g_xpu_registry_gen++;
     // Publish a new slot only after its fields are written (lock-free readers).
     if (isNew) g_xpu_kparam_count++;
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
+}
+
+// A device kernel built with bounds checks takes, after its `own` parameters, the bytes of each parameter in
+// `mask`, the fault record's address and its tag. `own` 0 marks the kernel unchecked on that backend.
+static int64_t g_xpu_bounds_tags;
+void __cajeta_xpu_register_kernel_bounds(const char* name, int32_t backend, int32_t own, uint64_t mask) {
+    if (!name || backend < 0 || backend >= 4) return;
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    int idx = -1;
+    for (int i = 0; i < g_xpu_kparam_count; ++i)
+        if (strncmp(CAJ_KPARAMS(i)->name, name, sizeof(CAJ_KPARAMS(i)->name)) == 0) { idx = i; break; }
+    // A kernel with no parameters has no entry yet.
+    if (idx < 0 && caj_reg_make(&g_xpu_kparams, g_xpu_kparam_count)) {
+        idx = g_xpu_kparam_count;
+        struct cajeta_kparams* fresh = CAJ_KPARAMS(idx);
+        memset(fresh, 0, sizeof *fresh);
+        strncpy(fresh->name, name, sizeof(fresh->name) - 1);
+        g_xpu_kparam_count++;
+    }
+    if (idx >= 0) {
+        struct cajeta_kparams* e = CAJ_KPARAMS(idx);
+        e->boundsOwn[backend] = own;
+        e->boundsMask[backend] = mask;
+        if (!e->boundsTag) e->boundsTag = ++g_xpu_bounds_tags;
+    }
+    g_xpu_registry_gen++;
     pthread_mutex_unlock(&g_xpu_cuda_lock);
 }
 

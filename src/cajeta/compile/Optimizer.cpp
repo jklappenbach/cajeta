@@ -918,6 +918,16 @@ void settleFunction(llvm::Function& f, llvm::TargetMachine* tm) {
     fpm.run(f, env.fam);
 }
 
+void settleDeviceChecks(llvm::Function& f, llvm::TargetMachine* tm) {
+    PassEnv env(tm, &f.getContext());
+    llvm::FunctionPassManager fpm;
+    fpm.addPass(llvm::PromotePass());
+    fpm.addPass(llvm::EarlyCSEPass());
+    fpm.addPass(llvm::InstCombinePass());
+    fpm.addPass(llvm::SimplifyCFGPass());
+    fpm.run(f, env.fam);
+}
+
 void proveBlockBounds(llvm::Function& f, llvm::TargetMachine* tm) {
     PassEnv env(tm, &f.getContext());
     // A quotient is one value from here on: as an expression it could not be worked out before a loop, in case

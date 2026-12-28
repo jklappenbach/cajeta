@@ -632,6 +632,10 @@ public final class Device {
                 why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2)
                     + " of one of the kernel's own shared or local arrays would pass its end; it was not made, "
                     + "and the launch's results are incomplete";
+            } else if (Device.nativeLastLaunchDetail(1) < 0) {
+                why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2) + " of argument "
+                    + Device.nativeLastLaunchDetail(0) + " would pass the end of that buffer; it was not made, "
+                    + "and the results of the launches since the last sync are incomplete";
             } else {
                 why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2) + " of argument "
                     + Device.nativeLastLaunchDetail(0) + " would pass the end of that buffer, "
