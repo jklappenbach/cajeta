@@ -1658,6 +1658,8 @@ struct cajeta_kparams {
     int64_t boundsTag;
     // The most work items a block of the checked kernel may hold, 0 for no such limit.
     int boundsMost[4];
+    // Holds a launch's buffers to the kernel's stated extents: the first parameter that fails, or -1.
+    int32_t (*extents)(void** argv, const int64_t* lengths, int64_t* out);
 };
 static struct caj_reg g_xpu_kparams = { {0}, sizeof(struct cajeta_kparams) };
 #define CAJ_KPARAMS(i) ((struct cajeta_kparams*) caj_reg_at(&g_xpu_kparams, (i)))
@@ -1726,6 +1728,42 @@ void __cajeta_xpu_register_kernel_bounds(const char* name, int32_t backend, int3
     }
     g_xpu_registry_gen++;
     pthread_mutex_unlock(&g_xpu_cuda_lock);
+}
+
+// How many kernels have registered extents: none means no launch has anything to hold.
+static int g_xpu_extent_kernels;
+
+// A kernel's stated extents, as the function its launches are held with.
+void __cajeta_xpu_register_kernel_extents(const char* name,
+                                          int32_t (*held)(void**, const int64_t*, int64_t*)) {
+    if (!name) return;
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    int idx = -1;
+    for (int i = 0; i < g_xpu_kparam_count; ++i)
+        if (strncmp(CAJ_KPARAMS(i)->name, name, sizeof(CAJ_KPARAMS(i)->name)) == 0) { idx = i; break; }
+    if (idx < 0 && caj_reg_make(&g_xpu_kparams, g_xpu_kparam_count)) {
+        idx = g_xpu_kparam_count;
+        struct cajeta_kparams* fresh = CAJ_KPARAMS(idx);
+        memset(fresh, 0, sizeof *fresh);
+        strncpy(fresh->name, name, sizeof(fresh->name) - 1);
+        g_xpu_kparam_count++;
+    }
+    if (idx >= 0) {
+        CAJ_KPARAMS(idx)->extents = held;
+        if (held) __atomic_fetch_add(&g_xpu_extent_kernels, 1, __ATOMIC_RELAXED);
+    }
+    g_xpu_registry_gen++;
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
+}
+
+// The texts of a refused extent: the parameter and the extent as written.
+static char g_xpu_refusal_text[2][192];
+int64_t __cajeta_xpu_last_launch_text(int32_t which, void* arr, int64_t cap) {
+    if (!arr || cap <= 0 || which < 0 || which > 1) return 0;
+    size_t n = strlen(g_xpu_refusal_text[which]);
+    if (n > (size_t) cap) n = (size_t) cap;
+    memcpy((char*) arr + 8, g_xpu_refusal_text[which], n);
+    return (int64_t) n;
 }
 
 // The buffer parameters whose base the device code reads in words. Registered

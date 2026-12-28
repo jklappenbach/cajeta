@@ -9,6 +9,7 @@
 
 #include "cajeta/xpu/core/KernelExtent.h"
 #include "cajeta/xpu/core/XpuAttributes.h"
+#include "cajeta/xpu/core/KernelManifest.h"
 #include "cajeta/xpu/cpu/CpuRegistration.h"
 #include "cajeta/error/Exception.h"
 
@@ -21,9 +22,12 @@
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include "KernelLoweringProbe.h"
+#include "XpuDeviceTestUtil.h"
 
 using cajeta::Compiler;
 using cajeta::MethodPtr;
@@ -87,7 +91,176 @@ std::string blockOf(const std::string& source, const std::string& name) {
     return "";
 }
 
+// A program whose kernels state extents, and launches that hold or break them. Every kernel reads only
+// elements under what it states, so a launch that slips through reads nothing it should not.
+const char* kHeld = R"CJ(package test;
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.XpuLaunchException;
+public class M {
+    @Kernel public static void copy(KernelBuffer<int32> y, @Extent(n) KernelBuffer<int32> x, uint32 n) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < 16) { y[i] = x[i]; }
+    }
+    @Kernel public static void wide(KernelBuffer<int32> y, @Extent(n * m * m * m) KernelBuffer<int32> x, uint32 n, int64 m) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < 1) { y[i] = x[i]; }
+    }
+    @Kernel public static void strided(KernelBuffer<int32> y, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
+                                       uint32 p0, uint32 p1, uint32 len) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < len) { y[i] = x[p1 + i * p0]; }
+    }
+
+    /** 1, plus 2, 4, 8 and 16 for each of the four texts the message holds. */
+    static int32 said(XpuLaunchException e, String a, String b, String c, String d) {
+        String m = e.getMessage();
+        System.stderr.println(m);
+        int32 r = 1;
+        if (m.contains(a)) { r = r + 2; }
+        if (m.contains(b)) { r = r + 4; }
+        if (m.contains(c)) { r = r + 8; }
+        if (m.contains(d)) { r = r + 16; }
+        return r;
+    }
+    static #KernelBuffer<int32> of(int64 n, int32 value) {
+        int32[] h = heap int32[n];
+        for (int64 j = 0; j < n; ++j) { h[j] = value; }
+        KernelBuffer<int32> b = heap KernelBuffer<int32>((uint64) n);
+        b.upload(h);
+        return #b;
+    }
+    static int32 count(KernelBuffer<int32> b, int64 n, int32 what) {
+        int32[] h = heap int32[n];
+        b.download(h);
+        int32 c = 0;
+        for (int64 j = 0; j < n; ++j) { if (h[j] == what) { c = c + 1; } }
+        return c;
+    }
+
+    /** `copy` stating `n` of a buffer of 16 sevens out of a parent of 32: 100 + the sevens copied, or what the refusal said. */
+    public static int32 stated(uint32 n) {
+        KernelBuffer<int32> whole #= M.of(32, 7);
+        KernelBuffer<int32> x #= whole.slice((uint64) 0, (uint64) 16);
+        KernelBuffer<int32> y #= M.of(16, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            copy.launch(s, grid: [1], block: [16])(y, x, n);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            return M.said(e, "'copy'", "'x'", "" + n, "16 elements") + 1000 * M.count(y, 16, 7);
+        }
+        return 100 + M.count(y, 16, 7);
+    }
+    /** An extent of `n * m^3`. */
+    public static int32 wideOf(uint32 n, int64 m) {
+        KernelBuffer<int32> x #= M.of(16, 7);
+        KernelBuffer<int32> y #= M.of(16, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            wide.launch(s, grid: [1], block: [1])(y, x, n, m);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            return M.said(e, "'wide'", "'x'", "64 bits", "16 elements") + 1000 * M.count(y, 16, 7);
+        }
+        return 100 + M.count(y, 16, 7);
+    }
+    /** A strided read of `len` sevens out of a buffer of `have`. */
+    public static int32 stridedOf(uint32 p0, uint32 p1, uint32 len, int64 have) {
+        KernelBuffer<int32> x #= M.of(have, 7);
+        KernelBuffer<int32> y #= M.of(16, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            strided.launch(s, grid: [1], block: [16])(y, x, p0, p1, len);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            return M.said(e, "'strided'", "'x'", "p1 + (len - 1) * p0 + 1", "" + have + " elements") + 1000 * M.count(y, 16, 7);
+        }
+        return 100 + M.count(y, 16, 7);
+    }
+}
+)CJ";
+
+std::unique_ptr<CajetaJit> held(cajeta::xpu::Backend backend, std::optional<cajeta::BoundsCheck> mode = std::nullopt) {
+    CajetaJit::Options o;
+    o.xpuBackends = {backend};
+    o.boundsCheckMode = mode;
+    return CajetaJit::compile(kHeld, "test.M", o);
+}
+
+const int32_t kRefusedSayingAll = 1 + 2 + 4 + 8 + 16;
+
+// What 3.1 asks of a backend: the launch that fits runs, the one that does not is refused by name with
+// nothing run, and the next launch runs.
+void expectHeld(cajeta::xpu::Backend backend) {
+    auto jit = held(backend);
+    ASSERT_NE(jit, nullptr);
+    auto stated = jit->lookup<int32_t (*)(uint32_t)>("stated");
+    EXPECT_EQ(stated(16), 116);
+    EXPECT_EQ(stated(17), kRefusedSayingAll);
+    EXPECT_EQ(stated(16), 116);
+}
+
 } // namespace
+
+// 3.1, 2.6: an extent larger than the buffer refuses the launch, and a slice is held to its own elements.
+TEST(XpuKernelExtentLaunch, aLaunchIsRefusedWhenTheBufferCannotHoldTheExtent) {
+    expectHeld(cajeta::xpu::Backend::Cpu);
+}
+
+// 3.5: the host evaluates it, so every backend refuses the same.
+TEST(XpuKernelExtentLaunch, theSameOnHip) {
+    CAJETA_SKIP_IF_NO_HIP();
+    expectHeld(cajeta::xpu::Backend::Amdgpu);
+}
+
+TEST(XpuKernelExtentLaunch, theSameOnVulkan) {
+    CAJETA_SKIP_IF_NO_VULKAN();
+    expectHeld(cajeta::xpu::Backend::Spirv);
+}
+
+// 3.2, 3.6.
+TEST(XpuKernelExtentLaunch, anExtentPast64BitsIsRefusedAndOneBelowZeroIsZero) {
+    auto jit = held(cajeta::xpu::Backend::Cpu);
+    ASSERT_NE(jit, nullptr);
+    auto wideOf = jit->lookup<int32_t (*)(uint32_t, int64_t)>("wideOf");
+    EXPECT_EQ(wideOf(2, 2), 101);
+    EXPECT_EQ(wideOf(4, int64_t(1) << 40), kRefusedSayingAll);
+    auto stridedOf = jit->lookup<int32_t (*)(uint32_t, uint32_t, uint32_t, int64_t)>("stridedOf");
+    // Three reads four apart from the third element need eleven elements exactly.
+    EXPECT_EQ(stridedOf(4, 2, 3, 11), 103);
+    EXPECT_EQ(stridedOf(4, 2, 3, 10), kRefusedSayingAll);
+    // No reads: 0 + (0 - 1) * 4 + 1 is below zero, which is no elements.
+    EXPECT_EQ(stridedOf(4, 0, 0, 1), 100);
+}
+
+// 3.3: with bounds off a statement is not evaluated. The read past the slice lands in its parent.
+TEST(XpuKernelExtentLaunch, withBoundsOffNothingIsHeld) {
+    auto jit = held(cajeta::xpu::Backend::Cpu, cajeta::BoundsCheck::Off);
+    ASSERT_NE(jit, nullptr);
+    auto stated = jit->lookup<int32_t (*)(uint32_t)>("stated");
+    EXPECT_EQ(stated(17), 116);
+}
+
+// 2.8: the manifest carries what each parameter states.
+TEST(XpuKernelExtentLaunch, theManifestCarriesTheExtents) {
+    Compiler compiler;
+    auto module = compileForInspection(compiler, src(kernel("k", "@Extent(n * 4 + c) KernelBuffer<float32> x, uint32 n, uint32 c")));
+    std::vector<MethodPtr> kernels;
+    for (auto& [k, m] : module->getStructures()["test.M"]->getMethods())
+        if (m && cajeta::xpu::isKernel(*m)) kernels.push_back(m);
+    llvm::LLVMContext ctx;
+    llvm::Module host("xpu_extent_manifest", ctx);
+    std::vector<cajeta::xpu::KernelManifest> out;
+    cajeta::xpu::cpu::emitKernelRegistration(kernels, host, "", &out);
+    ASSERT_EQ(out.size(), 1u);
+    ASSERT_EQ(out[0].extents.size(), 1u);
+    EXPECT_EQ(out[0].extents[0].param, "x");
+    EXPECT_EQ(out[0].extents[0].extent, "n * 4 + c");
+    EXPECT_NE(cajeta::xpu::toJson(out[0]).find("\"extents\""), std::string::npos);
+}
 
 // 2.1, 2.2: the forms an extent may take.
 TEST(XpuKernelExtent, theAcceptedFormsCompile) {

@@ -38,4 +38,8 @@ namespace cajeta::xpu {
     // Refuses every `@Extent` of `modules` that is ill-formed or not on a kernel's buffer parameter.
     void checkExtents(const std::vector<CajetaModulePtr>& modules);
 
+    // For each of `kernels` that states an extent and is built with bounds checks: a host function that a
+    // launch holds the statements with, registered under the kernel's name. Once a kernel a module.
+    void emitExtentChecks(const std::vector<MethodPtr>& kernels, llvm::Module& host);
+
 }

@@ -2,9 +2,15 @@
 
 #include "XpuAttributes.h"
 
+#include "KernelManifest.h"
 #include "cajeta/error/Exception.h"
+#include "cajeta/xpu/lowering/KernelLowering.h"
 #include "cajeta/type/CajetaClass.h"
 #include "cajeta/type/CajetaConstantType.h"
+
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 #include <algorithm>
 #include <cctype>
@@ -248,6 +254,87 @@ std::vector<std::optional<KernelExtent>> kernelExtents(const MethodPtr& kernel) 
     std::vector<std::optional<KernelExtent>> out;
     for (auto& p : kernel->getParameterList()) out.push_back(p ? extentOf(kernel, p) : std::nullopt);
     return out;
+}
+
+// `i32 fn(ptr argv, ptr lengths, ptr out)`: the place in argv of the first parameter whose extent its buffer
+// cannot hold, or -1. `out` gets the extent (-1 when it does not fit 64 bits), the buffer's elements, and the
+// parameter's name and the extent as written.
+void emitExtentChecks(const std::vector<MethodPtr>& kernels, llvm::Module& host) {
+    llvm::LLVMContext& ctx = host.getContext();
+    llvm::Type* i64 = llvm::Type::getInt64Ty(ctx);
+    llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+    llvm::PointerType* ptr = llvm::PointerType::getUnqual(ctx);
+    const llvm::DataLayout& dl = host.getDataLayout();
+    for (const MethodPtr& kernel : kernels) {
+        if (!kernel) continue;
+        if (auto owner = kernel->getModule(); owner && owner->getFlags().bounds == BoundsCheck::Off) continue;
+        auto stated = kernelExtents(kernel);
+        if (std::none_of(stated.begin(), stated.end(), [](const auto& e) { return e.has_value(); })) continue;
+        const std::string registered = kernelRegistryName(kernel);
+        const std::string name = "__cajeta_xpu_extents." + registered;
+        if (host.getFunction(name)) continue;
+        std::vector<KernelArgument> args = kernelArguments(kernel, ctx);
+        auto placeOf = [&](const std::string& n) -> int {
+            for (size_t i = 0; i < args.size(); ++i)
+                if (args[i].name == n) return (int) i;
+            return -1;
+        };
+        auto* fn = llvm::Function::Create(llvm::FunctionType::get(i32, {ptr, ptr, ptr}, false),
+                                          llvm::GlobalValue::WeakODRLinkage, name, host);
+        llvm::Value *argv = fn->getArg(0), *lengths = fn->getArg(1), *out = fn->getArg(2);
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+        auto params = kernel->getParameterList();
+        for (size_t p = 0; p < stated.size() && p < params.size(); ++p) {
+            if (!stated[p]) continue;
+            const int place = placeOf(params[p]->getName());
+            if (place < 0 || !args[place].type) continue;
+            // The sum of products over the launch's own arguments, noting any step that leaves 64 bits.
+            llvm::Value *total = b.getInt64(0), *left = b.getFalse();
+            auto checked = [&](llvm::Intrinsic::ID op, llvm::Value* x, llvm::Value* y) {
+                llvm::Value* both = b.CreateBinaryIntrinsic(op, x, y);
+                left = b.CreateOr(left, b.CreateExtractValue(both, 1));
+                return b.CreateExtractValue(both, 0);
+            };
+            for (const ExtentTerm& term : stated[p]->terms) {
+                llvm::Value* product = b.getInt64((uint64_t) term.factor);
+                for (const std::string& factor : term.names) {
+                    const int at = placeOf(factor);
+                    llvm::Value* slot = b.CreateLoad(ptr, b.CreateConstInBoundsGEP1_32(ptr, argv, (unsigned) at));
+                    llvm::Value* v = b.CreateLoad(args[at].type, slot);
+                    if (v->getType() != i64) v = args[at].isSigned ? b.CreateSExt(v, i64) : b.CreateZExt(v, i64);
+                    // An unsigned 64-bit value past the signed range does not fit either.
+                    else if (!args[at].isSigned) left = b.CreateOr(left, b.CreateICmpSLT(v, b.getInt64(0)));
+                    product = checked(llvm::Intrinsic::smul_with_overflow, product, v);
+                }
+                total = checked(llvm::Intrinsic::sadd_with_overflow, total, product);
+            }
+            llvm::Value* extent = b.CreateSelect(left, b.getInt64((uint64_t) -1),
+                                                 b.CreateBinaryIntrinsic(llvm::Intrinsic::smax, total, b.getInt64(0)));
+            llvm::Value* bytes = b.CreateLoad(i64, b.CreateConstInBoundsGEP1_32(i64, lengths, (unsigned) place));
+            llvm::Value* elements = b.CreateUDiv(bytes, b.getInt64(std::max<uint64_t>(1, dl.getTypeAllocSize(args[place].type))));
+            llvm::Value* refused = b.CreateOr(left, b.CreateICmpSGT(extent, elements));
+            auto* tell = llvm::BasicBlock::Create(ctx, "refused", fn);
+            auto* next = llvm::BasicBlock::Create(ctx, "held", fn);
+            b.CreateCondBr(refused, tell, next);
+            b.SetInsertPoint(tell);
+            b.CreateStore(extent, out);
+            b.CreateStore(elements, b.CreateConstInBoundsGEP1_32(i64, out, 1));
+            b.CreateStore(b.CreateGlobalString(params[p]->getName()), b.CreateConstInBoundsGEP1_32(i64, out, 2));
+            b.CreateStore(b.CreateGlobalString(stated[p]->text), b.CreateConstInBoundsGEP1_32(i64, out, 3));
+            b.CreateRet(b.getInt32((uint32_t) place));
+            b.SetInsertPoint(next);
+        }
+        b.CreateRet(b.getInt32((uint32_t) -1));
+        // Registered when the module loads, like the kernel itself.
+        auto* ctor = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), false),
+                                            llvm::GlobalValue::InternalLinkage, "__cajeta_xpu_extents_ctor." + registered, host);
+        llvm::IRBuilder<> c(llvm::BasicBlock::Create(ctx, "entry", ctor));
+        llvm::FunctionCallee reg = host.getOrInsertFunction("__cajeta_xpu_register_kernel_extents",
+                                                             llvm::Type::getVoidTy(ctx), ptr, ptr);
+        c.CreateCall(reg, {c.CreateGlobalString(registered), fn});
+        c.CreateRetVoid();
+        llvm::appendToGlobalCtors(host, ctor, /*priority=*/65535);
+    }
 }
 
 void checkExtents(const std::vector<CajetaModulePtr>& modules) {

@@ -2,6 +2,7 @@
 
 #include "KernelManifest.h"
 #include "DeviceProfile.h"
+#include "KernelExtent.h"
 
 #include "cajeta/method/Method.h"
 #include "cajeta/type/CajetaClass.h"
@@ -125,6 +126,13 @@ namespace xpu {
     }
 
     void applyCost(KernelManifest& m, const MethodPtr& kernel) {
+        m.extents.clear();
+        {
+            auto stated = kernelExtents(kernel);
+            auto params = kernel->getParameterList();
+            for (size_t i = 0; i < stated.size() && i < params.size(); ++i)
+                if (stated[i]) m.extents.push_back({params[i]->getName(), stated[i]->text});
+        }
         m.work = deriveKernelCost(kernel, m.waveWidth);
     }
 
@@ -210,6 +218,16 @@ namespace xpu {
             access.push_back(std::move(o));
         }
         root["access"] = std::move(access);
+        if (!m.extents.empty()) {
+            llvm::json::Array extents;
+            for (const KernelManifest::Extent& e : m.extents) {
+                llvm::json::Object o;
+                o["param"] = e.param;
+                o["extent"] = e.extent;
+                extents.push_back(std::move(o));
+            }
+            root["extents"] = std::move(extents);
+        }
         // Always present, so a kernel that should carry an mma and shows an
         // empty list is a visible absence rather than an omitted key.
         llvm::json::Array nativeOps;

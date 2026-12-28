@@ -1,4 +1,5 @@
 // XPU backend dispatch — see header.
+#include "core/KernelExtent.h"
 #include "XpuTarget.h"
 
 #include "nvidia/NvptxRegistration.h"
@@ -28,6 +29,7 @@ namespace xpu {
                                const std::unordered_map<std::string, unsigned>&
                                    kernelMaxThreads,
                                std::vector<KernelManifest>* manifests) {
+        emitExtentChecks(kernels, hostModule);
         switch (backend) {
             case Backend::Nvptx:
                 return nvidia::emitKernelRegistration(kernels, hostModule, arch,

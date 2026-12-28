@@ -668,6 +668,22 @@ public final class Device {
             why = "this device has no matrix unit for the kernel's tile, and the portable "
                 + "tile lays it out over 32 lanes, wider than this device's subgroups";
         }
+        if (reason == 14) {
+            int8[] pb = heap int8[192];
+            int64 pn = Device.nativeLastLaunchText(0, pb, (int64) 192);
+            String param #= heap String(#pb, (int32) pn);
+            int8[] eb = heap int8[192];
+            int64 en = Device.nativeLastLaunchText(1, eb, (int64) 192);
+            String extent #= heap String(#eb, (int32) en);
+            if (Device.nativeLastLaunchDetail(1) < 0) {
+                why = "parameter '" + param + "' states @Extent(" + extent + "), which does not fit 64 bits for these "
+                    + "arguments; the buffer passed holds " + Device.nativeLastLaunchDetail(2) + " elements; nothing ran";
+            } else {
+                why = "parameter '" + param + "' is stated to hold " + Device.nativeLastLaunchDetail(1)
+                    + " elements, @Extent(" + extent + "), and the buffer passed holds "
+                    + Device.nativeLastLaunchDetail(2) + " elements; nothing ran";
+            }
+        }
         if (reason == 12) {
             why = "the kernel declares SPIR-V capability " + Device.nativeLastLaunchDetail(0)
                 + ", which this device has not enabled, and no rung keeps the kernel's results";
@@ -704,6 +720,9 @@ public final class Device {
 
     @Native("__cajeta_xpu_last_launch_name")
     private static int64 nativeLastLaunchName(int8[] buf, int64 cap);
+
+    @Native("__cajeta_xpu_last_launch_text")
+    private static int64 nativeLastLaunchText(int32 which, int8[] buf, int64 cap);
 
     @Native("__cajeta_xpu_consume_launch_refusal")
     private static void nativeConsumeLaunchRefusal();

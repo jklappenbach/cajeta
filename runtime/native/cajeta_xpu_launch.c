@@ -1671,12 +1671,46 @@ static void caj_xpu_dispatch_raw(const char* kernelName,
         cajeta_xpu_census_note_launch(kernelName);
 }
 
+// Holds a launch to its kernel's stated extents (kernel-buffer-extents 3): when a buffer cannot hold what
+// its parameter states, the launch is refused with reason 14 and nothing runs.
+static int caj_xpu_extent_refused(const char* name, void* argv) {
+    if (!__atomic_load_n(&g_xpu_extent_kernels, __ATOMIC_RELAXED)) return 0;
+    // The kernel's record, kept by the launch site's name and the registry's generation.
+    static __thread struct { const char* key; unsigned gen; struct cajeta_kparams* kp; } sites[256];
+    uintptr_t h = (uintptr_t) name;
+    h ^= h >> 17; h *= (uintptr_t) 0x9E3779B97F4A7C15ull; h ^= h >> 29;
+    const unsigned at = (unsigned) h & 255u;
+    const unsigned gen = g_xpu_registry_gen;
+    if (sites[at].key != name || sites[at].gen != gen) {
+        sites[at].kp = cajeta_xpu_find_kparams(name);
+        sites[at].key = name;
+        sites[at].gen = gen;
+    }
+    struct cajeta_kparams* kp = sites[at].kp;
+    if (!kp || !kp->extents || !argv || g_cpu_lengths_argv != argv || !g_cpu_lengths_mine) return 0;
+    int64_t out[4] = {0, 0, 0, 0};
+    const int32_t which = kp->extents((void**) argv, g_cpu_lengths_mine, out);
+    if (which < 0) return 0;
+    g_cpu_lengths_argv = NULL;
+    cajeta_xpu_note_launch_refusal(name, cajeta_xpu_active_backend());
+    g_xpu_refusal_reason = 14;
+    g_xpu_refusal_detail[0] = which;
+    g_xpu_refusal_detail[1] = out[0];
+    g_xpu_refusal_detail[2] = out[1];
+    for (int t = 0; t < 2; ++t) {
+        const char* text = (const char*) (intptr_t) out[2 + t];
+        snprintf(g_xpu_refusal_text[t], sizeof g_xpu_refusal_text[t], "%s", text ? text : "");
+    }
+    return 1;
+}
+
 static void caj_xpu_dispatch_raw_backend(const char* kernelName,
                              int32_t gridX, int32_t gridY, int32_t gridZ,
                              int32_t blockX, int32_t blockY, int32_t blockZ,
                              uint32_t sharedBytes, void* argv,
                              int64_t streamHandle,
                              int32_t specCount, const int32_t* specValues) {
+    if (caj_xpu_extent_refused(kernelName, argv)) return;
     int backend = cajeta_xpu_active_backend();
     switch (backend) {
         case CAJ_XPU_CUDA:

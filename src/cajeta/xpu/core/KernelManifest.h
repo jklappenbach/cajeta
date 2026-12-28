@@ -85,6 +85,9 @@ namespace xpu {
         // One entry per buffer-like parameter, in declaration order, classified on
         // the lowered IR; `drainsDevice` = every global write hits a constant element.
         std::vector<KernelAccessEntry> access;
+        // What each buffer parameter is stated to hold, `@Extent(e)`, as written.
+        struct Extent { std::string param, extent; };
+        std::vector<Extent> extents;
         bool restartable = false;
         bool drainsDevice = false;
         // False until derived — the conservative reading, never a claim.

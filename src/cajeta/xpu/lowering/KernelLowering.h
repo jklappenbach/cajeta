@@ -11,6 +11,7 @@
 #include "cajeta_xpu_abi.h"   // CajetaXpuParamKind — the frozen XPU FFI contract
 
 namespace llvm {
+    class Type;
     class Module;
     class Function;
     class LLVMContext;
@@ -64,6 +65,16 @@ namespace xpu {
     std::vector<KernelParamInfo> collectKernelParamInfo(const MethodPtr& method,
                                                         llvm::LLVMContext& ctx,
                                                         const llvm::DataLayout& dl);
+
+    // A kernel's arguments as a launch passes them, in argv order: the name, a scalar's type or a buffer's
+    // element type, and whether it is a plain buffer.
+    struct KernelArgument {
+        std::string name;
+        llvm::Type* type = nullptr;
+        bool isSigned = false;
+        bool isBuffer = false;
+    };
+    std::vector<KernelArgument> kernelArguments(const MethodPtr& method, llvm::LLVMContext& ctx);
 
 } // namespace xpu
 } // namespace cajeta

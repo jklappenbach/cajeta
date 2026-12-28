@@ -10624,6 +10624,15 @@ static std::vector<LoweringTarget::KernelParam> collectParams(
     return params;
 }
 
+std::vector<KernelArgument> kernelArguments(const MethodPtr& method, llvm::LLVMContext& ctx) {
+    std::vector<KernelArgument> out;
+    if (!method) return out;
+    for (auto& p : collectParams(method, ctx))
+        out.push_back({p.name, p.type, p.isSigned,
+                       p.isBuffer && !p.isBufferArray && !p.isTexture && !p.isImage && !p.isAccelStruct && !p.isSampler});
+    return out;
+}
+
 std::vector<KernelParamInfo> collectKernelParamInfo(const MethodPtr& method,
                                                     llvm::LLVMContext& ctx,
                                                     const llvm::DataLayout& dl) {
