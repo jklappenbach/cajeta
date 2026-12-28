@@ -1,5 +1,7 @@
 #include "CpuAccessBounds.h"
 
+#include "cajeta/xpu/core/DeclarationCheck.h"
+
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/Utils/Local.h"
@@ -285,7 +287,11 @@ private:
 // Memory an instruction touches: `bytes` at `at`, or at each lane of it whose `mask` is set.
 // `fork`: where branches or a choice join the owners `at` may rest on, when it rests on no single one.
 // `kept`: the read of a per-item slot that gives back the address `at` rests on, when it rests on one.
-struct Access { Instruction* in; Value* at; uint64_t bytes; Value* mask; Value* fork = nullptr; Instruction* kept = nullptr; };
+// `lanes`: `at` is a vector of addresses put together lane by lane, each lane with an owner of its own.
+struct Access {
+    Instruction* in; Value* at; uint64_t bytes; Value* mask;
+    Value* fork = nullptr; Instruction* kept = nullptr; bool lanes = false;
+};
 
 class AccessBounds {
 public:
@@ -467,7 +473,7 @@ public:
     // Whether every access of `g` is shown to stay inside the kernel's own array it points into.
     bool inside(const Group& g, Ranges& ranges) {
         const Access& a = g.first;
-        if (a.fork || a.kept || a.at->getType()->isVectorTy()) return false;
+        if (a.fork || a.kept || a.lanes || a.at->getType()->isVectorTy()) return false;
         Value* base = owner(a.at);
         auto size = ownBytes(base);
         if (!size || g.ptr->stripPointerCasts() != base) return false;
@@ -820,6 +826,73 @@ private:
         });
     }
 
+    // The owner of each lane of a vector of addresses, where every lane has one. `out` is sized here.
+    bool laneOwners(Value* at, SmallVectorImpl<Value*>& out, unsigned depth) {
+        auto* vt = dyn_cast<FixedVectorType>(at->getType());
+        if (!vt || depth > 8) return false;
+        const unsigned n = vt->getNumElements();
+        out.assign(n, nullptr);
+        if (Value* base = owner(at)) { out.assign(n, base); return true; }
+        if (auto* gep = dyn_cast<GEPOperator>(at)) return laneOwners(gep->getPointerOperand(), out, depth + 1);
+        if (auto* mix = dyn_cast<ShuffleVectorInst>(at)) {
+            SmallVector<Value*, 16> left, right;
+            const unsigned from = cast<FixedVectorType>(mix->getOperand(0)->getType())->getNumElements();
+            const bool hasLeft = laneOwners(mix->getOperand(0), left, depth + 1);
+            const bool hasRight = laneOwners(mix->getOperand(1), right, depth + 1);
+            for (unsigned k = 0; k < n; ++k) {
+                const int m = mix->getMaskValue(k);
+                if (m < 0) return false;
+                const bool low = (unsigned) m < from;
+                if (!(low ? hasLeft : hasRight)) return false;
+                out[k] = low ? left[m] : right[m - from];
+            }
+            return true;
+        }
+        Value* rest = at;
+        while (auto* put = dyn_cast<InsertElementInst>(rest)) {
+            auto* lane = dyn_cast<ConstantInt>(put->getOperand(2));
+            if (!lane || lane->getZExtValue() >= n) return false;
+            Value*& slot = out[lane->getZExtValue()];
+            if (!slot && !(slot = owner(put->getOperand(1)))) return false;
+            rest = put->getOperand(0);
+        }
+        if (rest == at) return false;
+        if (llvm::all_of(out, [](Value* v) { return v != nullptr; })) return true;
+        SmallVector<Value*, 16> under;
+        if (!laneOwners(rest, under, depth + 1)) return false;
+        for (unsigned k = 0; k < n; ++k) if (!out[k]) out[k] = under[k];
+        return true;
+    }
+
+    // A gather or scatter at addresses put together lane by lane: each lane against its own owner.
+    void checkLanes(const Access& a) {
+        SmallVector<Value*, 16> owners;
+        laneOwners(a.at, owners, 0);
+        if (noted) errs() << "[access-bounds] " << f.getName() << ": checked by lane" << *a.in << "\n";
+        SmallVector<Value*, 16> rooms;
+        for (Value* base : owners) rooms.push_back(limit(base, a.bytes));
+        IRBuilder<> b(a.in);
+        Type* i64 = b.getInt64Ty();
+        auto* vt = cast<FixedVectorType>(a.at->getType());
+        Type* wide = FixedVectorType::get(i64, vt->getNumElements());
+        Value *bases = PoisonValue::get(wide), *room = PoisonValue::get(wide);
+        SmallVector<Constant*, 16> numbers;
+        for (unsigned k = 0; k < owners.size(); ++k) {
+            bases = b.CreateInsertElement(bases, b.CreatePtrToInt(owners[k], i64), k);
+            room = b.CreateInsertElement(room, rooms[k], k);
+            numbers.push_back(b.getInt32(numberOf(owners[k])));
+        }
+        Value* off = b.CreateSub(b.CreatePtrToInt(a.at, wide), bases);
+        Value* each = b.CreateICmpUGE(off, room);
+        if (a.mask) each = b.CreateAnd(each, a.mask);
+        // The first lane past its owner's end is the one reported.
+        Value* bits = b.CreateBitCast(each, b.getIntNTy(vt->getNumElements()));
+        Value* first = b.CreateZExtOrTrunc(b.CreateBinaryIntrinsic(Intrinsic::cttz, bits, b.getTrue()), i64);
+        Value* bad = b.CreateOrReduce(each);
+        Value* number = b.CreateExtractElement(ConstantVector::get(numbers), first);
+        stopWhen(bad, a.in, number, [&](IRBuilder<>& at) -> Value* { return at.CreateExtractElement(off, first); });
+    }
+
     // The owner a pointer rests on when it runs: its address, one more than its bytes, and its number.
     struct Held { Value* base; Value* past; Value* number; };
 
@@ -889,6 +962,8 @@ private:
 
     void add(Access a, SmallVectorImpl<Access>& all) {
         if (Value* base = owner(a.at)) {
+            // CAJETA_XPU_FAULT=bounds-by-lane: the tests' way to send every gather through the per-lane check.
+            a.lanes = a.at->getType()->isVectorTy() && xpuFault("bounds-by-lane");
             if (!itemSlots(base)) all.push_back(a);
             return;
         }
@@ -899,6 +974,12 @@ private:
         }
         if (Instruction* kept = keptOf(a.at)) {
             a.kept = kept;
+            all.push_back(a);
+            return;
+        }
+        SmallVector<Value*, 16> owners;
+        if (laneOwners(a.at, owners, 0)) {
+            a.lanes = true;
             all.push_back(a);
             return;
         }
@@ -1015,6 +1096,7 @@ private:
         const Access& a = g.first;
         if (a.fork) return checkFork(a);
         if (a.kept) return checkKept(a);
+        if (a.lanes) return checkLanes(a);
         Value* base = owner(a.at);
         const bool one = a.at->getType()->isVectorTy();
         Value* most = limit(base, one ? a.bytes : (g.high - g.low).getZExtValue());

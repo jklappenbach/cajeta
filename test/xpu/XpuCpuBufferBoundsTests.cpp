@@ -6,6 +6,7 @@
 //
 
 #include <gtest/gtest.h>
+#include "../PortableEnv.h"
 #include "../jit/JitTestHelper.h"
 #include "../DeathTestUtil.h"
 
@@ -141,6 +142,22 @@ public class B {
         uint32 g = KernelThread.globalIdX();
         int32 v = in[g];
         out[g + off] = Workgroup.reduce(GroupOp.Add, v);
+    }
+    @Kernel public static void strided(KernelBuffer<float32> out, KernelBuffer<float32> x, uint32 p0, uint32 p1, int64 end) {
+        uint32 b = KernelThread.globalIdX();
+        int64 s = (int64) p0;
+        int64 q = (int64) p1;
+        int64 i = (int64) b * 64L;
+        Vector<float32,16> a = heap Vector<float32,16>(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        while (i + 16L <= end) {
+            a = a + heap Vector<float32,16>(
+                x[q + (i + 0L) * s], x[q + (i + 1L) * s], x[q + (i + 2L) * s], x[q + (i + 3L) * s],
+                x[q + (i + 4L) * s], x[q + (i + 5L) * s], x[q + (i + 6L) * s], x[q + (i + 7L) * s],
+                x[q + (i + 8L) * s], x[q + (i + 9L) * s], x[q + (i + 10L) * s], x[q + (i + 11L) * s],
+                x[q + (i + 12L) * s], x[q + (i + 13L) * s], x[q + (i + 14L) * s], x[q + (i + 15L) * s]);
+            i = i + 16L;
+        }
+        out[(int64) b] = a[0] + a[5] + a[10] + a[15];
     }
     @Kernel public static void table(KernelBuffer<int32> out, uint32 off) {
         int32[] t = [10, 20, 30, 40];
@@ -415,6 +432,24 @@ public class B {
         }
         return r + B.count(whole, 128, 32, 64, 32) + 1000 * (B.count(whole, 128, 0, 32, 32) + B.count(whole, 128, 64, 128, 32));
     }
+    /** Rounds of sixteen reads `p0` apart from element `p1` on, out of 128 threes: 100 + the sum of four lanes, or what the refusal said. */
+    public static int32 stridedAt(uint32 p0, uint32 p1, int64 end) {
+        KernelBuffer<float32> x #= heap KernelBuffer<float32>(128);
+        float32[] h = heap float32[128];
+        for (int64 j = 0; j < 128; ++j) { h[j] = 3.0f; }
+        x.upload(h);
+        KernelBuffer<float32> out #= heap KernelBuffer<float32>(1);
+        KernelStream s #= KernelStream.current();
+        try {
+            strided.launch(s, grid: [1], block: [1])(out, x, p0, p1, end);
+            s.sync();
+            float32[] got = heap float32[1];
+            out.download(got);
+            return 100 + (int32) got[0];
+        } catch (XpuLaunchException e) {
+            return B.said(e, "argument 1", "512 bytes", "'strided'");
+        }
+    }
     public static int32 tableAt(uint32 off) {
         KernelBuffer<int32> out #= B.of(4, 0, 0);
         KernelStream s #= KernelStream.current();
@@ -592,6 +627,17 @@ TEST_F(XpuCpuBufferBounds, anAddressKeptAcrossABarrierIsChecked) {
     EXPECT_LE(r, kRefusedNamingAll + 16) << r;
 }
 
+// Sixteen strided elements a round are read with one gather.
+TEST_F(XpuCpuBufferBounds, aStridedGatherIsChecked) {
+    EXPECT_EQ(run("stridedAt", uint32_t(2), uint32_t(0), int64_t(64)), 100 + 4 * 12);
+    EXPECT_EQ(run("stridedAt", uint32_t(2), uint32_t(1), int64_t(48)), 100 + 3 * 12);
+    EXPECT_EQ(run("stridedAt", uint32_t(1), uint32_t(64), int64_t(64)), 100 + 4 * 12);
+    EXPECT_EQ(run("stridedAt", uint32_t(2), uint32_t(1), int64_t(64)), 100 + 4 * 12);
+    EXPECT_EQ(run("stridedAt", uint32_t(2), uint32_t(2), int64_t(64)), kRefusedNamingAll);
+    EXPECT_EQ(run("stridedAt", uint32_t(1), uint32_t(65), int64_t(64)), kRefusedNamingAll);
+    EXPECT_EQ(run("stridedAt", uint32_t(3), uint32_t(0), int64_t(64)), kRefusedNamingAll);
+}
+
 TEST_F(XpuCpuBufferBounds, aBlockOverTheDeclaredLimitRunsNothing) {
     EXPECT_EQ(run("heldAt", uint32_t(0), uint32_t(17)), -kRefusedNamingAll);
     EXPECT_EQ(run("heldAt", uint32_t(0), uint32_t(16)), 116);
@@ -619,6 +665,23 @@ TEST(XpuCpuBufferBoundsOff, withBoundsOffNothingIsChecked) {
     auto sliceFill = jit->lookup<int32_t (*)(uint32_t)>("sliceFill");
     EXPECT_EQ(sliceFill(0), 116);
     EXPECT_EQ(sliceFill(8), 100 + 8 + 8000);
+}
+
+// A gather whose addresses the optimizer put together lane by lane is checked a lane at a time, each against
+// its own buffer. The fault sends every gather that way.
+TEST(XpuCpuBufferBoundsByLane, aGatherIsCheckedALaneAtATime) {
+    setenv("CAJETA_XPU_FAULT", "bounds-by-lane", 1);
+    auto jit = built();
+    unsetenv("CAJETA_XPU_FAULT");
+    ASSERT_NE(jit, nullptr);
+    auto pickAt = jit->lookup<int32_t (*)(int32_t)>("pickAt");
+    auto stridedAt = jit->lookup<int32_t (*)(uint32_t, uint32_t, int64_t)>("stridedAt");
+    EXPECT_EQ(pickAt(1000), 115);
+    EXPECT_EQ(pickAt(16), kRefusedNamingAll);
+    EXPECT_EQ(pickAt(-1), kRefusedNamingAll);
+    EXPECT_EQ(pickAt(1000), 115);
+    EXPECT_EQ(stridedAt(2, 1, 64), 100 + 4 * 12);
+    EXPECT_EQ(stridedAt(2, 2, 64), kRefusedNamingAll);
 }
 
 TEST(XpuCpuBufferBoundsTrap, inTrapModeTheProgramStopsAtTheAccess) {
