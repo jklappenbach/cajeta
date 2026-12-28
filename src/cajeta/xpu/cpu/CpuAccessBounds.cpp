@@ -289,9 +289,11 @@ private:
 // `fork`: where branches or a choice join the owners `at` may rest on, when it rests on no single one.
 // `kept`: the read of a per-item slot that gives back the address `at` rests on, when it rests on one.
 // `lanes`: `at` is a vector of addresses put together lane by lane, each lane with an owner of its own.
+// `fixed`: the constant part of `at`, once it is placed within its group.
 struct Access {
     Instruction* in; Value* at; uint64_t bytes; Value* mask;
     Value* fork = nullptr; Instruction* kept = nullptr; bool lanes = false;
+    int64_t fixed = 0;
 };
 
 class AccessBounds {
@@ -338,7 +340,10 @@ public:
             llvm::erase_if(groups, [&](const Group& g) {
                 const bool shown = inside(g, ranges);
                 if (told && !shown && g.root.value && ownBytes(owner(g.first.at))) {
-                    errs() << "[access-bounds-left] " << *g.first.in << "\n";
+                    errs() << "[access-bounds-left] " << *g.first.in << "\n    of " << *ownBytes(owner(g.first.at))
+                           << " bytes, from " << g.low << " to " << g.high << ", by " << g.scale << ", form " << (int) g.root.form
+                           << ", lane " << g.root.lane << (g.ptr->stripPointerCasts() == owner(g.first.at) ? "" : ", not from its start")
+                           << "\n";
                     ranges.tell(g.root.value, 1, 7);
                 }
                 return shown;
@@ -351,8 +356,8 @@ public:
         if (record) {
             // Only a place in the entry block for what the checks work out once.
             lengths = b.CreateIntrinsic(Intrinsic::donothing, {});
-            faultWord = b.CreateAlloca(b.getInt32Ty(), nullptr, "bounds.fault");
-            b.CreateStore(b.getInt32(0), faultWord);
+            faultWord = b.CreateAlloca(b.getInt1Ty(), nullptr, "bounds.fault");
+            b.CreateStore(b.getFalse(), faultWord);
             sink = b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), record, 64, "bounds.sink");
         } else {
             FunctionCallee where = m.getOrInsertFunction("__cajeta_xpu_cpu_block_lengths", b.getPtrTy());
@@ -653,13 +658,15 @@ private:
                 APInt span = APIntOps::smax(g.high, end) - APIntOps::smin(g.low, at);
                 apart = span.isNegative() || span.ugt(APInt(64, uint64_t(1) << 40));
             }
+            Access placed = a;
+            placed.fixed = at.getSExtValue();
             if (fresh || apart) {
                 it->second = out.size();
-                out.push_back({a, ptr, root, scale, at, end, laned ? uint64_t(1) << root.lane : 0});
+                out.push_back({placed, ptr, root, scale, at, end, laned ? uint64_t(1) << root.lane : 0});
                 continue;
             }
             Group& g = out[it->second];
-            g.rest.push_back(a);
+            g.rest.push_back(placed);
             g.low = APIntOps::smin(g.low, at);
             g.high = APIntOps::smax(g.high, end);
             if (laned) g.lanes |= uint64_t(1) << root.lane;
@@ -1001,7 +1008,7 @@ private:
             // On a device a run past an end is one of no bytes.
             if (auto* c = dyn_cast<ConstantInt>(bad); c && c->isZero()) return;
             IRBuilder<> at(r.in);
-            keepFault(at, bad, number, off);
+            keepFault(at, bad);
             r.in->setArgOperand(2, at.CreateSelect(bad, Constant::getNullValue(r.count->getType()), r.count));
             return;
         }
@@ -1192,6 +1199,7 @@ private:
         } else {
             bad = b.CreateICmpUGE(off, most, "past");
         }
+        if (record && !each && moveGroup(g, bad, base, most, b)) return;
         // Of several lanes, the lowest place past the end is the one reported.
         stopAccesses(bad, each, a, g.rest, b.getInt32(numberOf(base)), [&](IRBuilder<>& at) -> Value* {
             if (!each) return off;
@@ -1227,15 +1235,27 @@ private:
     }
 
 
-    // Where a device access of `a` goes when it would pass an end: the sink for a buffer's, the start of its own
-    // array for one into that; null when neither holds it.
-    Value* safePlace(const Access& a) {
-        const unsigned space = a.at->getType()->getPointerAddressSpace();
-        if (space == record->getType()->getPointerAddressSpace()) return a.bytes <= kSinkBytes ? sink : nullptr;
-        Value* base = a.fork || a.kept || a.lanes ? nullptr : owner(a.at);
-        auto bytes = base ? ownBytes(base) : std::nullopt;
-        return bytes && *bytes >= a.bytes && base->getType()->getPointerAddressSpace() == space ? base : nullptr;
+    // Spare bytes in address space `space` that hold `bytes`, where an access that would pass an end is sent:
+    // after the fault record for a buffer's, and for the kernel's own memory a small array of its own, so
+    // that a write lands in nothing the program reads. Null when `bytes` is more than they hold.
+    Value* sinkFor(unsigned space, uint64_t bytes) {
+        if (space == record->getType()->getPointerAddressSpace()) return bytes <= kSinkBytes ? sink : nullptr;
+        if (bytes > kOwnSinkBytes) return nullptr;
+        Value*& mine = ownSinks[space];
+        if (mine) return mine;
+        Type* spare = ArrayType::get(Type::getInt8Ty(f.getContext()), kOwnSinkBytes);
+        if (space == dl.getAllocaAddrSpace()) {
+            auto* slot = new AllocaInst(spare, space, "bounds.sink.own", f.getEntryBlock().getFirstInsertionPt());
+            slot->setAlignment(Align(16));
+            return mine = slot;
+        }
+        auto* gv = new GlobalVariable(*f.getParent(), spare, false, GlobalValue::InternalLinkage, UndefValue::get(spare),
+                                      f.getName() + "_bounds_sink", nullptr, GlobalValue::NotThreadLocal, space);
+        gv->setAlignment(Align(16));
+        return mine = gv;
     }
+
+    Value* safePlace(const Access& a) { return sinkFor(a.at->getType()->getPointerAddressSpace(), a.bytes); }
 
     static int maskOperand(const Instruction* in) {
         auto* ii = dyn_cast<IntrinsicInst>(in);
@@ -1247,17 +1267,10 @@ private:
         }
     }
 
-    // The argument's number plus 2 above bit 24 and the place below, which stops at the most 24 bits hold.
-    Value* faultCode(IRBuilder<>& b, Value* arg, Value* at) {
-        Value* place = b.CreateTrunc(b.CreateBinaryIntrinsic(Intrinsic::umin, at, b.getInt64(0xFFFFFF)), b.getInt32Ty());
-        return b.CreateOr(b.CreateShl(b.CreateAdd(arg, b.getInt32(2)), 24), place);
-    }
-
-    // Keeps the lane's first access past an end, in one 32-bit word.
-    void keepFault(IRBuilder<>& b, Value* bad, Value* arg, Value* at) {
-        Value* old = b.CreateLoad(b.getInt32Ty(), faultWord);
-        b.CreateStore(b.CreateSelect(b.CreateAnd(bad, b.CreateICmpEQ(old, b.getInt32(0))), faultCode(b, arg, at), old),
-                      faultWord);
+    // Keeps that a lane would have passed an end. One bit is a mask register on a device, where a word a lane
+    // would take one of the registers its tiles are tuned to.
+    void keepFault(IRBuilder<>& b, Value* bad) {
+        b.CreateStore(b.CreateOr(b.CreateLoad(b.getInt1Ty(), faultWord), bad), faultWord);
     }
 
     // A check's accesses when it fails: on the cpu the block reports and returns. On a device the lane goes on
@@ -1274,7 +1287,7 @@ private:
         };
         if (!llvm::all_of(all, held)) return stopWhen(bad, first.in, arg, shown);
         IRBuilder<> b(first.in);
-        keepFault(b, bad, arg, shown(b));
+        keepFault(b, bad);
         for (const Access* a : all) {
             b.SetInsertPoint(a->in);
             if (int at = maskOperand(a->in); at >= 0) {
@@ -1290,6 +1303,69 @@ private:
         }
     }
 
+    // On a device, a group of plain reads and writes a constant apart is sent away together, at the check, so
+    // that the check's result is not kept to the last of them. Where the group's index is one 32-bit value it
+    // is that value which is chosen, the lane's own or one that lands the group at the start of its owner, and
+    // the base is the owner or, for a buffer too short for the group, the sink. Otherwise the address the
+    // group shares is chosen, theirs or a safe one. False where the group is of neither kind.
+    bool moveGroup(const Group& g, Value* bad, Value* base, Value* most, IRBuilder<>& b) {
+        if (auto* c = dyn_cast<ConstantInt>(bad); c && c->isZero()) return true;
+        if (g.root.lane >= 0 || (g.root.value && g.root.value->getType()->isVectorTy())) return false;
+        const APInt span = g.high - g.low;
+        const unsigned space = g.ptr->getType()->getPointerAddressSpace();
+        const bool buffer = space == record->getType()->getPointerAddressSpace();
+        SmallVector<const Access*, 8> all{&g.first};
+        for (const Access& a : g.rest) all.push_back(&a);
+        auto plain = [](const Access* a) {
+            return (isa<LoadInst>(a->in) || isa<StoreInst>(a->in)) && !a->at->getType()->isVectorTy();
+        };
+        if (!llvm::all_of(all, plain) || span.ugt(kSinkBytes)) return false;
+        // Only reads may be sent to the start of what they read: a write there would change the program's data.
+        const bool reads = llvm::all_of(all, [](const Access* a) { return isa<LoadInst>(a->in); });
+        auto ownedBytes = ownBytes(base);
+        const bool fitsOwn = buffer || (ownedBytes && span.ule(*ownedBytes));
+        Type* index = dl.getIndexType(g.ptr->getType());
+        const unsigned w = index->getIntegerBitWidth();
+        auto widened = [&](Value* part) {
+            if (part->getType() == index) return part;
+            return g.root.form == Form::Unsigned ? b.CreateZExt(part, index) : b.CreateSExtOrTrunc(part, index);
+        };
+        auto retarget = [&](const Access* a, Value* at) {
+            for (Use& u : a->in->operands())
+                if (u.get() == a->at) u.set(at);
+        };
+        // The index that lands the group's lowest constant on its owner's first byte.
+        Value* part = g.root.value;
+        bool narrow = reads && fitsOwn && part && part->getType()->isIntegerTy(32) && g.root.form != Form::Wide
+            && !g.scale.isZero() && g.ptr->stripPointerCasts() == base && (-g.low).srem(g.scale).isZero();
+        if (narrow) {
+            const APInt home = (-g.low).sdiv(g.scale);
+            narrow = g.root.form == Form::Signed ? home.isSignedIntN(32) : !home.isNegative() && home.isIntN(32);
+        }
+        Value* safe = narrow ? nullptr : sinkFor(space, span.getZExtValue());
+        if (!narrow && !safe) return false;
+        keepFault(b, bad);
+        if (narrow) {
+            Value* home = b.getInt32((uint32_t) (-g.low).sdiv(g.scale).getSExtValue());
+            Value* chosen = b.CreateSelect(bad, home, part, "bounds.index");
+            // A buffer with no room for the group at all: every lane is sent away, and to the sink.
+            Value* from = g.ptr;
+            if (buffer) from = b.CreateSelect(b.CreateICmpNE(most, b.getInt64(0)), g.ptr, sink, "bounds.base");
+            Value* scaled = b.CreateMul(widened(chosen), ConstantInt::get(index, g.scale.sextOrTrunc(w)));
+            for (const Access* a : all)
+                retarget(a, b.CreateGEP(b.getInt8Ty(), from, b.CreateAdd(scaled, ConstantInt::get(index, a->fixed, /*IsSigned=*/true))));
+            return true;
+        }
+        Value* shared = g.ptr;
+        if (part) shared = b.CreateGEP(b.getInt8Ty(), g.ptr, b.CreateMul(widened(part), ConstantInt::get(index, g.scale.sextOrTrunc(w))));
+        // The safe address is such that the group's lowest constant lands on its first byte.
+        Value* away = b.CreateGEP(b.getInt8Ty(), safe, ConstantInt::get(index, (-g.low).sextOrTrunc(w)));
+        Value* chosen = b.CreateSelect(bad, away, shared, "bounds.at");
+        for (const Access* a : all)
+            retarget(a, b.CreateGEP(b.getInt8Ty(), chosen, ConstantInt::get(index, a->fixed, /*IsSigned=*/true)));
+        return true;
+    }
+
     // At each return of a device kernel: a lane that kept an access past an end takes the record if it is free.
     void reportAtReturns() {
         SmallVector<ReturnInst*, 4> rets;
@@ -1297,16 +1373,12 @@ private:
             if (auto* ret = dyn_cast<ReturnInst>(bb.getTerminator())) rets.push_back(ret);
         for (ReturnInst* ret : rets) {
             IRBuilder<> b(ret);
-            Value* kept = b.CreateLoad(b.getInt32Ty(), faultWord);
-            Instruction* tell = SplitBlockAndInsertIfThen(b.CreateICmpNE(kept, b.getInt32(0)), ret, /*Unreachable=*/false,
+            Value* kept = b.CreateLoad(b.getInt1Ty(), faultWord);
+            Instruction* tell = SplitBlockAndInsertIfThen(kept, ret, /*Unreachable=*/false,
                                                           MDBuilder(f.getContext()).createUnlikelyBranchWeights());
             b.SetInsertPoint(tell);
-            auto* take = b.CreateAtomicCmpXchg(record, b.getInt64(0), tag, MaybeAlign(8), AtomicOrdering::Monotonic,
-                                               AtomicOrdering::Monotonic);
-            Instruction* mine = SplitBlockAndInsertIfThen(b.CreateExtractValue(take, 1), tell, /*Unreachable=*/false);
-            IRBuilder<> w(mine);
-            w.CreateStore(w.CreateZExt(kept, w.getInt64Ty()), w.CreateConstInBoundsGEP1_64(w.getInt64Ty(), record, 1),
-                          /*isVolatile=*/true);
+            b.CreateAtomicCmpXchg(record, b.getInt64(0), tag, MaybeAlign(8), AtomicOrdering::Monotonic,
+                                  AtomicOrdering::Monotonic);
         }
     }
 
@@ -1318,18 +1390,10 @@ private:
         IRBuilder<> b(stop);
         if (record) {
             // The first fault of the process takes the record; this work item ends here either way.
-            Value* at = shown(b);
             auto* take = b.CreateAtomicCmpXchg(record, b.getInt64(0), tag, MaybeAlign(8), AtomicOrdering::Monotonic,
                                                AtomicOrdering::Monotonic);
             take->setMetadata("cajeta.bounds.stop", MDNode::get(f.getContext(), {}));
-            BasicBlock* first = BasicBlock::Create(f.getContext(), "bounds.first", &f, stop->getParent()->getNextNode());
-            BasicBlock* out = BasicBlock::Create(f.getContext(), "bounds.out", &f, first->getNextNode());
-            b.CreateCondBr(b.CreateExtractValue(take, 1), first, out);
-            IRBuilder<> w(first);
-            w.CreateStore(w.CreateZExt(faultCode(w, arg, at), w.getInt64Ty()),
-                          w.CreateConstInBoundsGEP1_64(w.getInt64Ty(), record, 1), /*isVolatile=*/true);
-            w.CreateBr(out);
-            ReturnInst::Create(f.getContext(), out);
+            b.CreateRetVoid();
         } else if (trap) {
             b.CreateIntrinsic(Intrinsic::trap, {});
             b.CreateUnreachable();
@@ -1353,10 +1417,12 @@ private:
     SmallVector<Value*, 16> deviceLengths;
     Value *record = nullptr, *tag = nullptr;
     // On a device a lane that would pass an end goes on: its access is sent to `sink`, spare bytes after the
-    // record, and the first such access of the lane is kept in `faultWord` and written to the record at the end.
+    // record, and that it happened is kept in `faultWord`, one bit a lane, and told to the record at the end.
     Value* sink = nullptr;
     AllocaInst* faultWord = nullptr;
     static constexpr uint64_t kSinkBytes = 2048;
+    static constexpr uint64_t kOwnSinkBytes = 256;
+    std::map<unsigned, Value*> ownSinks;
     SmallVector<Run, 4> runs;
     std::map<Value*, Held> helds;
     std::map<AllocaInst*, SmallVector<Value*, 2>> slotOwners;

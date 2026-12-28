@@ -163,8 +163,8 @@ pass, so a launch with a larger block raises and runs nothing. The GPU
 backends do not check by default. On amdgpu, building with
 `CAJETA_XPU_GPU_CHECKS=1` in the environment checks every access the
 same way: an access past an end is not made, the kernel goes on, and
-the next `KernelStream.sync()` raises naming the kernel and the
-argument.
+the next `KernelStream.sync()` raises naming the kernel. The cpu
+backend names the argument and the place as well.
 
 - Debug default: `on`. It is the most user-visible source of "why
   did my program crash?", so keep it loud.

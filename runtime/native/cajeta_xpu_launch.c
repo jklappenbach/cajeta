@@ -743,12 +743,10 @@ static void caj_hip_bounds_poll(void) {
             break;
         }
     pthread_mutex_unlock(&g_xpu_cuda_lock);
-    // The second word: the argument's number plus 2 above bit 24, and the place below, which stops at 2^24 - 1.
-    const int64_t arg = (int64_t) ((uint64_t) got[1] >> 24) - 2;
-    const int64_t at = (int64_t) ((uint64_t) got[1] & 0xFFFFFF);
-    caj_device_bounds_raise(name, CAJ_XPU_HIP, arg, at);
-    fprintf(stderr, "cajeta.xpu: kernel '%s' on hip would have passed the end of %s at byte %lld; the access was "
-            "not made\n", name, arg < 0 ? "its own memory" : "a buffer argument", (long long) at);
+    // A device kernel says only that it would have passed an end, not of what: -3.
+    caj_device_bounds_raise(name, CAJ_XPU_HIP, -3, 0);
+    fprintf(stderr, "cajeta.xpu: kernel '%s' on hip would have passed the end of a buffer or of its own memory; the "
+            "access was not made\n", name);
 }
 
 static void cajeta_xpu_launch_hip(const char* kernelName,

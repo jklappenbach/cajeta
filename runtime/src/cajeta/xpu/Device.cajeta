@@ -625,17 +625,17 @@ public final class Device {
                 + "allows; it was not submitted";
         }
         if (reason == 13) {
-            if (Device.nativeLastLaunchDetail(0) == -2) {
+            if (Device.nativeLastLaunchDetail(0) == -3) {
+                why = "an access would pass the end of a buffer argument or of one of the kernel's own shared or local "
+                    + "arrays; it was not made, and the results of the launches since the last sync are incomplete. "
+                    + "The cpu backend names the argument and the place";
+            } else if (Device.nativeLastLaunchDetail(0) == -2) {
                 why = "the block holds " + Device.nativeLastLaunchDetail(2) + " work items, more than the kernel "
                     + "declares with @Occupancy(maxThreads) or its launch sites pass; nothing ran";
             } else if (Device.nativeLastLaunchDetail(0) < 0) {
                 why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2)
                     + " of one of the kernel's own shared or local arrays would pass its end; it was not made, "
                     + "and the launch's results are incomplete";
-            } else if (Device.nativeLastLaunchDetail(1) < 0) {
-                why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2) + " of argument "
-                    + Device.nativeLastLaunchDetail(0) + " would pass the end of that buffer; it was not made, "
-                    + "and the results of the launches since the last sync are incomplete";
             } else {
                 why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2) + " of argument "
                     + Device.nativeLastLaunchDetail(0) + " would pass the end of that buffer, "

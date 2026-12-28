@@ -1,6 +1,6 @@
 //
 // XpuHipBufferBoundsTests — a hip kernel cannot read or write past a buffer (open-defects D-22). The access is
-// not made, and the next sync raises XpuLaunchException naming the kernel, the argument and the place. Every
+// not made, and the next sync raises XpuLaunchException naming the kernel. Every
 // overrun here is through a slice, so that what it would reach is inside a buffer the test owns. The device
 // checks are asked for with CAJETA_XPU_GPU_CHECKS until they are the default.
 //
@@ -49,6 +49,17 @@ public class B {
         Barrier.workgroup();
         out[(int64) t] = s[(int64) (t + off)] + pad[(int64) t];
     }
+    @Kernel public static void kept(KernelBuffer<int32> out, uint32 off) {
+        Shared<int32> s = shared int32[16];
+        Shared<int32> pad = shared int32[64];
+        uint32 t = KernelThread.x();
+        pad[(int64) t] = 0;
+        s[(int64) t] = 100;
+        Barrier.workgroup();
+        s[(int64) (t + off)] = (int32) t + 1;
+        Barrier.workgroup();
+        out[(int64) t] = s[(int64) t] + pad[(int64) t];
+    }
 
     /** 1, plus 2, 4 and 8 for each of the three texts the message holds. */
     static int32 said(XpuLaunchException e, String a, String b, String c) {
@@ -85,7 +96,7 @@ public class B {
             fill.launch(s, grid: [1], block: [16])(part, off);
             s.sync();
         } catch (XpuLaunchException e) {
-            r = B.said(e, "argument 0", "on backend 'hip'", "'fill'");
+            r = B.said(e, "would pass the end", "on backend 'hip'", "'fill'");
         }
         return r + B.count(whole, 64, 16, 32, 7) + 1000 * (B.count(whole, 64, 0, 16, 7) + B.count(whole, 64, 32, 64, 7));
     }
@@ -100,7 +111,7 @@ public class B {
             s.sync();
             return 100 + B.count(out, 16, 0, 16, 9);
         } catch (XpuLaunchException e) {
-            return B.said(e, "argument 1", "would pass the end", "'take'");
+            return B.said(e, "would pass the end", "it was not made", "'take'");
         }
     }
     /** A loop of `n` writes through a slice of 16: 100 + the -1s inside it + 1000 for each outside. */
@@ -113,9 +124,25 @@ public class B {
             wipe.launch(s, grid: [1], block: [1])(part, n);
             s.sync();
         } catch (XpuLaunchException e) {
-            r = B.said(e, "argument 0", "would pass the end", "'wipe'");
+            r = B.said(e, "would pass the end", "it was not made", "'wipe'");
         }
         return r + B.count(whole, 64, 16, 32, 0 - 1) + 1000 * (B.count(whole, 64, 0, 16, 0 - 1) + B.count(whole, 64, 32, 64, 0 - 1));
+    }
+    /** What the refusal said, plus 1000 when the first element of the shared array is not the 100 it was given. */
+    public static int32 keptAt(uint32 off) {
+        KernelBuffer<int32> out #= B.of(16, 0, 0);
+        KernelStream s #= KernelStream.current();
+        int32 r = 100;
+        try {
+            kept.launch(s, grid: [1], block: [16])(out, off);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            r = B.said(e, "would pass the end", "it was not made", "'kept'");
+        }
+        int32[] h = heap int32[16];
+        out.download(h);
+        if (h[0] != 100) { r = r + 1000; }
+        return r;
     }
     /** 100 + the last value read back through the kernel's shared array, or what the refusal said. */
     public static int32 scratchAt(uint32 off) {
@@ -128,7 +155,7 @@ public class B {
             out.download(h);
             return 100 + h[15];
         } catch (XpuLaunchException e) {
-            return B.said(e, "own shared or local arrays", "would pass its end", "'scratch'");
+            return B.said(e, "would pass the end", "it was not made", "'scratch'");
         }
     }
 }
@@ -168,7 +195,7 @@ TEST(XpuHipBufferBounds, aWriteThroughASliceIsCheckedAgainstTheSlicesEnd) {
     EXPECT_EQ(sliceFill(0), 116);
 }
 
-TEST(XpuHipBufferBounds, aReadPastTheSliceRaisesNamingItsArgument) {
+TEST(XpuHipBufferBounds, aReadPastTheSliceRaises) {
     CAJETA_SKIP_IF_NO_HIP();
     auto jit = built();
     ASSERT_NE(jit, nullptr);
@@ -198,6 +225,16 @@ TEST(XpuHipBufferBounds, aSharedArrayIsCheckedAgainstItsDeclaredSize) {
     EXPECT_EQ(scratchAt(0), 116);
     EXPECT_EQ(scratchAt(1), kRefusedNamingAll);
     EXPECT_EQ(scratchAt(0), 116);
+}
+
+// A write past a shared array goes to spare bytes, not to the array's own start.
+TEST(XpuHipBufferBounds, aWritePastASharedArrayDoesNotLandInIt) {
+    CAJETA_SKIP_IF_NO_HIP();
+    auto jit = built();
+    ASSERT_NE(jit, nullptr);
+    auto keptAt = jit->lookup<int32_t (*)(uint32_t)>("keptAt");
+    EXPECT_EQ(keptAt(0), 100 + 1000);   // every element is written over, the first by the first work item
+    EXPECT_EQ(keptAt(1), kRefusedNamingAll);
 }
 
 // The check must be shown not to fire as well: with bounds off the same launch writes past the slice.
