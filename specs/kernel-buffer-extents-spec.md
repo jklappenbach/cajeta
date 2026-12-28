@@ -171,6 +171,13 @@ today (4.2).
   extent is exact: the last element touched, plus one. (Julian 2026-12-28:
   "Exact, with subtraction"; not chosen: "offset + count * stride
   (Recommended)", "A form of its own".)
+- **5.3.1** When the count is zero, the extent as written is
+  `offset - stride + 1`. Below zero it is taken as zero (3.6). At zero or
+  above, which is an offset of at least the stride less one, it is held like
+  any other, so a launch that touches nothing can still be refused on a
+  buffer smaller than that. An extent does not know which of its names is the
+  count; a form that does is the "form of its own" Julian did not choose.
+  (Claude 2026-12-28, found building 3.6; told to Julian the same day.)
 - **5.4** When a size appears in the extent under one name and in the index
   under another that the kernel computed from it, the form is not shown. The
   proof matches the kernel's parameters, not values equal to them.
