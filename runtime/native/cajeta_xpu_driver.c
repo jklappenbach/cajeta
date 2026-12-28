@@ -1656,6 +1656,8 @@ struct cajeta_kparams {
     int boundsOwn[4];
     uint64_t boundsMask[4];
     int64_t boundsTag;
+    // The most work items a block of the checked kernel may hold, 0 for no such limit.
+    int boundsMost[4];
 };
 static struct caj_reg g_xpu_kparams = { {0}, sizeof(struct cajeta_kparams) };
 #define CAJ_KPARAMS(i) ((struct cajeta_kparams*) caj_reg_at(&g_xpu_kparams, (i)))
@@ -1700,7 +1702,8 @@ void __cajeta_xpu_register_kernel_params(const char* name, int32_t count,
 // A device kernel built with bounds checks takes, after its `own` parameters, the bytes of each parameter in
 // `mask`, the fault record's address and its tag. `own` 0 marks the kernel unchecked on that backend.
 static int64_t g_xpu_bounds_tags;
-void __cajeta_xpu_register_kernel_bounds(const char* name, int32_t backend, int32_t own, uint64_t mask) {
+void __cajeta_xpu_register_kernel_bounds(const char* name, int32_t backend, int32_t own, uint64_t mask,
+                                         int32_t most) {
     if (!name || backend < 0 || backend >= 4) return;
     pthread_mutex_lock(&g_xpu_cuda_lock);
     int idx = -1;
@@ -1718,6 +1721,7 @@ void __cajeta_xpu_register_kernel_bounds(const char* name, int32_t backend, int3
         struct cajeta_kparams* e = CAJ_KPARAMS(idx);
         e->boundsOwn[backend] = own;
         e->boundsMask[backend] = mask;
+        e->boundsMost[backend] = most;
         if (!e->boundsTag) e->boundsTag = ++g_xpu_bounds_tags;
     }
     g_xpu_registry_gen++;

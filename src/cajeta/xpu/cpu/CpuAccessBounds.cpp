@@ -34,6 +34,8 @@ using namespace llvm;
 
 namespace cajeta::xpu::cpu {
 
+unsigned deviceBlockItems(const Function& kernel);
+
 namespace {
 
 // What the values in a block can be, worked out when it is built: enough to show that an index into one of
@@ -169,6 +171,13 @@ private:
             switch (ii->getIntrinsicID()) {
                 case Intrinsic::masked_gather: case Intrinsic::masked_load:
                     return isa<UndefValue>(ii->getArgOperand(ii->arg_size() - 1)) ? held(ii, ii->getArgOperand(0), w, depth) : full;
+                // A work item's place in its block is under the block's size, which the kernel declares and the
+                // launch holds a checked kernel to.
+                case Intrinsic::amdgcn_workitem_id_x: case Intrinsic::amdgcn_workitem_id_y:
+                case Intrinsic::amdgcn_workitem_id_z: {
+                    const unsigned most = deviceBlockItems(*ii->getFunction());
+                    return most && w >= 11 ? both(ConstantRange(APInt(w, 0), APInt(w, most))) : out;
+                }
                 case Intrinsic::umin: return both(of(ii->getArgOperand(0), depth + 1).umin(of(ii->getArgOperand(1), depth + 1)));
                 case Intrinsic::umax: return both(of(ii->getArgOperand(0), depth + 1).umax(of(ii->getArgOperand(1), depth + 1)));
                 case Intrinsic::smin: return both(of(ii->getArgOperand(0), depth + 1).smin(of(ii->getArgOperand(1), depth + 1)));
@@ -1580,6 +1589,14 @@ private:
 unsigned showOwnArrays(Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems, bool trap) {
     static const bool note = std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE") != nullptr;
     return AccessBounds(wrapper, realArgs, blockSizes, mostItems, trap, /*ownMemory=*/true, note).showArrays();
+}
+
+unsigned deviceBlockItems(const Function& kernel) {
+    if (!kernel.hasFnAttribute("amdgpu-flat-work-group-size")) return 0;
+    StringRef range = kernel.getFnAttribute("amdgpu-flat-work-group-size").getValueAsString();
+    unsigned most = 0;
+    if (range.split(',').second.getAsInteger(10, most) || most > 1024) return 0;
+    return most;
 }
 
 uint64_t deviceLengthMask(const Function& kernel) {

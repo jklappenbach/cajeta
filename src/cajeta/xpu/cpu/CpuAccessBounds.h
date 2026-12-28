@@ -38,6 +38,10 @@ namespace cajeta::xpu::cpu {
     // module disagree about it, since the kernel would read its extra arguments from nothing.
     inline constexpr const char* kDeviceBoundsMark = "__cajeta_xpu_bounds_checked";
 
+    // The most work items a block of a device kernel holds, as the kernel says (`amdgpu-flat-work-group-size`),
+    // or 0. The checks' proofs rest on it, so the launch of a checked kernel is held to it.
+    unsigned deviceBlockItems(const llvm::Function& kernel);
+
     // A bit for each parameter of a device kernel that is a buffer and gets its bytes appended.
     uint64_t deviceLengthMask(const llvm::Function& kernel);
 

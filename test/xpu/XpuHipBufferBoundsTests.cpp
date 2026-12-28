@@ -23,6 +23,7 @@ import cajeta.lang.String;
 import cajeta.xpu.Barrier;
 import cajeta.xpu.Shared;
 import cajeta.xpu.Kernel;
+import cajeta.xpu.Occupancy;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelThread;
@@ -59,6 +60,14 @@ public class B {
         s[(int64) (t + off)] = (int32) t + 1;
         Barrier.workgroup();
         out[(int64) t] = s[(int64) t] + pad[(int64) t];
+    }
+    @Kernel @Occupancy(maxThreads = 16)
+    public static void ranked(KernelBuffer<int32> out) {
+        Shared<int32> s = shared int32[16];
+        uint32 t = KernelThread.x();
+        s[(int64) t] = (int32) t + 1;
+        Barrier.workgroup();
+        out[(int64) t] = s[(int64) (15 - t % 16)];
     }
 
     /** 1, plus 2, 4 and 8 for each of the three texts the message holds. */
@@ -143,6 +152,20 @@ public class B {
         out.download(h);
         if (h[0] != 100) { r = r + 1000; }
         return r;
+    }
+    /** A block of `n` of a kernel that declares 16: 100 + what the first work item read, or what the refusal said. */
+    public static int32 rankedOf(uint32 n) {
+        KernelBuffer<int32> out #= B.of(64, 0, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            ranked.launch(s, grid: [1], block: [n])(out);
+            s.sync();
+            int32[] h = heap int32[64];
+            out.download(h);
+            return 100 + h[0];
+        } catch (XpuLaunchException e) {
+            return B.said(e, "32 work items", "nothing ran", "'ranked'");
+        }
     }
     /** 100 + the last value read back through the kernel's shared array, or what the refusal said. */
     public static int32 scratchAt(uint32 off) {
@@ -235,6 +258,17 @@ TEST(XpuHipBufferBounds, aWritePastASharedArrayDoesNotLandInIt) {
     auto keptAt = jit->lookup<int32_t (*)(uint32_t)>("keptAt");
     EXPECT_EQ(keptAt(0), 100 + 1000);   // every element is written over, the first by the first work item
     EXPECT_EQ(keptAt(1), kRefusedNamingAll);
+}
+
+// What a kernel shows of its own arrays when it is built rests on its declared block, so a larger one is refused.
+TEST(XpuHipBufferBounds, aBlockOverTheDeclaredLimitRunsNothing) {
+    CAJETA_SKIP_IF_NO_HIP();
+    auto jit = built();
+    ASSERT_NE(jit, nullptr);
+    auto rankedOf = jit->lookup<int32_t (*)(uint32_t)>("rankedOf");
+    EXPECT_EQ(rankedOf(16), 116);
+    EXPECT_EQ(rankedOf(32), kRefusedNamingAll);
+    EXPECT_EQ(rankedOf(16), 116);
 }
 
 // The check must be shown not to fire as well: with bounds off the same launch writes past the slice.

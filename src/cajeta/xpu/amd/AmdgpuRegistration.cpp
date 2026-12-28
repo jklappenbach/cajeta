@@ -354,10 +354,12 @@ namespace amd {
             // A checked kernel takes its buffers' bytes, the fault record and its tag after its own parameters.
             {
                 llvm::FunctionCallee boundsFn = hostModule.getOrInsertFunction(
-                    "__cajeta_xpu_register_kernel_bounds", llvm::Type::getVoidTy(ctx), b.getPtrTy(), i32Ty, i32Ty, i64Ty);
+                    "__cajeta_xpu_register_kernel_bounds", llvm::Type::getVoidTy(ctx), b.getPtrTy(), i32Ty, i32Ty, i64Ty,
+                    i32Ty);
                 b.CreateCall(boundsFn, {nameStr, llvm::ConstantInt::get(i32Ty, 1) /*CAJ_XPU_HIP*/,
                                         llvm::ConstantInt::get(i32Ty, checked ? ownParams : 0),
-                                        llvm::ConstantInt::get(i64Ty, boundsMask)});
+                                        llvm::ConstantInt::get(i64Ty, boundsMask),
+                                        llvm::ConstantInt::get(i32Ty, cpu::deviceBlockItems(*kfn))});
             }
             for (size_t i = 0; i < kernelManifests.size(); ++i)
                 emitManifestRegistration(hostModule, b, nameStr, /*CAJ_XPU_HIP=*/1,

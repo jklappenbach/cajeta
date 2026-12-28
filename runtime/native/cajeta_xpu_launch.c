@@ -959,6 +959,12 @@ static void cajeta_xpu_launch_hip(const char* kernelName,
                 "launched\n", kernelName);
         launchOk = 0;
     }
+    // What the checked kernel showed of its own arrays when it was built rests on its block's size.
+    const int64_t items = (int64_t) blockX * blockY * blockZ;
+    if (launchOk && marked && kp->boundsMost[CAJ_XPU_HIP] > 0 && items > kp->boundsMost[CAJ_XPU_HIP]) {
+        caj_device_bounds_raise(kernelName, CAJ_XPU_HIP, -2, items);
+        launchOk = 0;
+    }
     if (launchOk && marked) {
         const int64_t* bytes = argvv == (void*) g_cpu_lengths_argv ? g_cpu_lengths_mine : NULL;
         g_cpu_lengths_argv = NULL;
