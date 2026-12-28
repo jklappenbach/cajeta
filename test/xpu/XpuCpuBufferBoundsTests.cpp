@@ -22,7 +22,10 @@ import cajeta.lang.String;
 import cajeta.error.RecoverableException;
 import cajeta.xpu.Barrier;
 import cajeta.xpu.Shared;
+import cajeta.xpu.GroupOp;
 import cajeta.xpu.Kernel;
+import cajeta.xpu.Wave;
+import cajeta.xpu.Workgroup;
 import cajeta.xpu.Occupancy;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
@@ -125,6 +128,19 @@ public class B {
         sa[(ar + 12) * 64 + ak] = (int32) t;
         Barrier.workgroup();
         out[(int64) t] = sa[(ar + 12) * 64 + ak];
+    }
+    @Kernel public static void split(KernelBuffer<int32> a, KernelBuffer<int32> b, KernelBuffer<int32> c, uint32 off) {
+        uint32 i = KernelThread.globalIdX();
+        uint32 w = i % 3;
+        if (w == 0) { a[(int64) (i + off)] = 7; }
+        else if (w == 1) { b[(int64) (i + off)] = 7; }
+        else { c[(int64) (i + off)] = 7; }
+    }
+    @Kernel @Wave(width = 32)
+    public static void summed(KernelBuffer<int32> out, KernelBuffer<int32> in, uint32 off) {
+        uint32 g = KernelThread.globalIdX();
+        int32 v = in[g];
+        out[g + off] = Workgroup.reduce(GroupOp.Add, v);
     }
     @Kernel public static void table(KernelBuffer<int32> out, uint32 off) {
         int32[] t = [10, 20, 30, 40];
@@ -367,6 +383,38 @@ public class B {
             return B.said(e, "own shared or local arrays", "would pass its end", "'skew'");
         }
     }
+    /** Three slices of 16 with 16 between them: 100 + the sevens inside them + 1000 for each between. */
+    public static int32 splitAt(uint32 off) {
+        KernelBuffer<int32> whole #= B.of(96, 0, 0);
+        KernelBuffer<int32> a #= whole.slice((uint64) 0, (uint64) 16);
+        KernelBuffer<int32> b #= whole.slice((uint64) 32, (uint64) 16);
+        KernelBuffer<int32> c #= whole.slice((uint64) 64, (uint64) 16);
+        KernelStream s #= KernelStream.current();
+        int32 r = 100;
+        try {
+            split.launch(s, grid: [1], block: [16])(a, b, c, off);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            r = B.said(e, "argument ", "64 bytes", "'split'");
+        }
+        int32 inside = B.count(whole, 96, 0, 16, 7) + B.count(whole, 96, 32, 48, 7) + B.count(whole, 96, 64, 80, 7);
+        return r + inside + 1000 * (B.count(whole, 96, 16, 32, 7) + B.count(whole, 96, 48, 64, 7) + B.count(whole, 96, 80, 96, 7));
+    }
+    /** Through a slice of elements 32 to 64 of 128: 100 + the sums of 32 ones inside it + 1000 for each outside. */
+    public static int32 summedAt(uint32 off) {
+        KernelBuffer<int32> whole #= B.of(128, 0, 0);
+        KernelBuffer<int32> part #= whole.slice((uint64) 32, (uint64) 32);
+        KernelBuffer<int32> in #= B.of(32, 1, 0);
+        KernelStream s #= KernelStream.current();
+        int32 r = 100;
+        try {
+            summed.launch(s, grid: [1], block: [32])(part, in, off);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            r = B.said(e, "argument 0", "128 bytes", "'summed'");
+        }
+        return r + B.count(whole, 128, 32, 64, 32) + 1000 * (B.count(whole, 128, 0, 32, 32) + B.count(whole, 128, 64, 128, 32));
+    }
     public static int32 tableAt(uint32 off) {
         KernelBuffer<int32> out #= B.of(4, 0, 0);
         KernelStream s #= KernelStream.current();
@@ -525,6 +573,23 @@ TEST_F(XpuCpuBufferBounds, anIndexThatIsNotARemainderIsStillChecked) {
     EXPECT_EQ(run("skewAt", uint32_t(1), uint32_t(64)), 100 + 63);
     EXPECT_EQ(run("skewAt", uint32_t(1), uint32_t(256)), kRefusedNamingAll);
     EXPECT_EQ(run("skewAt", uint32_t(5), uint32_t(64)), kRefusedNamingAll);
+}
+
+// Stores to one of several buffers are joined into one store after the branches; it is checked against the
+// buffer its work item took.
+TEST_F(XpuCpuBufferBounds, aStoreToOneOfSeveralBuffersIsCheckedAgainstTheOneTaken) {
+    EXPECT_EQ(run("splitAt", uint32_t(0)), 116);
+    const int32_t r = run("splitAt", uint32_t(8));
+    EXPECT_GE(r, kRefusedNamingAll) << r;
+    EXPECT_LE(r, kRefusedNamingAll + 8) << r;
+}
+
+// `out[i] = Workgroup.reduce(...)` works out the element's address before the barrier and stores after it.
+TEST_F(XpuCpuBufferBounds, anAddressKeptAcrossABarrierIsChecked) {
+    EXPECT_EQ(run("summedAt", uint32_t(0)), 132);
+    const int32_t r = run("summedAt", uint32_t(16));
+    EXPECT_GE(r, kRefusedNamingAll) << r;
+    EXPECT_LE(r, kRefusedNamingAll + 16) << r;
 }
 
 TEST_F(XpuCpuBufferBounds, aBlockOverTheDeclaredLimitRunsNothing) {

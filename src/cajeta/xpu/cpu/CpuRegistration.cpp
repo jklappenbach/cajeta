@@ -2844,8 +2844,12 @@ void foldWaveVariants(llvm::Function& f) {
                                                          mode == BoundsCheck::Trap,
                                                          std::getenv("CAJETA_XPU_CPU_NO_OWN_CHECKS") == nullptr);
                     proveBlockBounds(*wrapper, hostTm.get());
-                    if (loose && std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE"))
-                        fprintf(stderr, "[access-bounds] %s: %u accesses unchecked\n", entryName.c_str(), loose);
+                    if (loose)
+                        fprintf(stderr, "cajeta: warning: [xpu-kernel-unchecked] %s: %u memory access%s on the cpu rest%s on "
+                                "nothing whose size is known here and %s not bounds-checked "
+                                "(CAJETA_XPU_CPU_BOUNDS_NOTE=1 prints each)\n",
+                                entryName.c_str(), loose, loose == 1 ? "" : "es", loose == 1 ? "s" : "",
+                                loose == 1 ? "is" : "are");
                 }
             }
             // --- Uniform launcher thunk → the per-block wrapper -------------

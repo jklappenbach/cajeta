@@ -283,8 +283,9 @@ private:
 };
 
 // Memory an instruction touches: `bytes` at `at`, or at each lane of it whose `mask` is set.
-// `fork`: the choice between two arguments that `at` rests on, when it rests on no single one.
-struct Access { Instruction* in; Value* at; uint64_t bytes; Value* mask; SelectInst* fork = nullptr; };
+// `fork`: where branches or a choice join the owners `at` may rest on, when it rests on no single one.
+// `kept`: the read of a per-item slot that gives back the address `at` rests on, when it rests on one.
+struct Access { Instruction* in; Value* at; uint64_t bytes; Value* mask; Value* fork = nullptr; Instruction* kept = nullptr; };
 
 class AccessBounds {
 public:
@@ -383,7 +384,7 @@ public:
         const bool told = why && f.getName().contains(why);
         std::map<AllocaInst*, bool> arrays;
         for (const Group& g : grouped(all)) {
-            auto* slot = dyn_cast_or_null<AllocaInst>(g.first.fork ? nullptr : owner(g.first.at));
+            auto* slot = dyn_cast_or_null<AllocaInst>(g.first.fork || g.first.kept ? nullptr : owner(g.first.at));
             if (!slot || itemSlots(slot) || !ownBytes(slot)) continue;
             auto [it, fresh] = arrays.try_emplace(slot, reachedOnlyByAccesses(slot));
             if (!it->second) continue;
@@ -466,7 +467,7 @@ public:
     // Whether every access of `g` is shown to stay inside the kernel's own array it points into.
     bool inside(const Group& g, Ranges& ranges) {
         const Access& a = g.first;
-        if (a.fork || a.at->getType()->isVectorTy()) return false;
+        if (a.fork || a.kept || a.at->getType()->isVectorTy()) return false;
         Value* base = owner(a.at);
         auto size = ownBytes(base);
         if (!size || g.ptr->stripPointerCasts() != base) return false;
@@ -590,7 +591,7 @@ private:
             APInt at(64, 0), scale(64, 0);
             Value* ptr = a.at;
             Root root;
-            if (!a.at->getType()->isVectorTy()) {
+            if (!a.at->getType()->isVectorTy() && !a.kept) {
                 auto bytes = ownBytes(owner(a.at));
                 place(a.at, bytes && *bytes < (uint64_t(1) << 31), ptr, root, scale, at);
             }
@@ -601,7 +602,7 @@ private:
             auto [it, fresh] = open.try_emplace({ptr, root.value, scale.getZExtValue(),
                                                  (int) root.form * 2 + (laned ? 1 : 0),
                                                  laned ? at.getSExtValue() * 64 + (int64_t) a.bytes : 0}, out.size());
-            bool apart = a.fork || a.at->getType()->isVectorTy() || (!fresh && between(out[it->second].first.in, a.in));
+            bool apart = a.fork || a.kept || a.at->getType()->isVectorTy() || (!fresh && between(out[it->second].first.in, a.in));
             // A stretch stays far below 2^63 bytes, so that its ends cannot meet around the top.
             if (!fresh && !apart) {
                 const Group& g = out[it->second];
@@ -654,8 +655,10 @@ private:
                 case Intrinsic::experimental_memset_pattern:
                     addRun({ii, ii->getArgOperand(0), ii->getArgOperand(2), size(ii->getArgOperand(1)->getType())});
                     return;
-                default: return;
+                default: handed(*ii); return;
             }
+        } else if (auto* call = dyn_cast<CallBase>(&in)) {
+            handed(*call);
         }
         if (a.at) add(a, all);
     }
@@ -663,7 +666,19 @@ private:
     // A masked access touches each lane alone, so it is checked as a gather of consecutive places.
     void masked(IntrinsicInst* ii, unsigned ptr, unsigned mask, Type* type, SmallVectorImpl<Access>& all) {
         Value* base = ii->getArgOperand(ptr);
-        if (!owner(base)) { note(base); return; }
+        if (!owner(base)) {
+            auto* lanes = cast<FixedVectorType>(type);
+            const uint64_t each = dl.getTypeStoreSize(lanes->getElementType()).getFixedValue();
+            if (Value* fork = forkOf(base)) { all.push_back({ii, base, each, ii->getArgOperand(mask), fork}); return; }
+            Instruction* kept = keptOf(base);
+            if (!kept) { note(base); return; }
+            IRBuilder<> b(ii);
+            SmallVector<Constant*, 16> steps;
+            for (unsigned k = 0; k < lanes->getNumElements(); ++k) steps.push_back(b.getInt64(k));
+            all.push_back({ii, b.CreateGEP(lanes->getElementType(), base, ConstantVector::get(steps)), each,
+                           ii->getArgOperand(mask), nullptr, kept});
+            return;
+        }
         if (itemSlots(owner(base))) return;
         IRBuilder<> b(ii);
         auto* vt = cast<FixedVectorType>(type);
@@ -671,6 +686,18 @@ private:
         for (unsigned k = 0; k < vt->getNumElements(); ++k) lanes.push_back(b.getInt64(k));
         Value* each = b.CreateGEP(vt->getElementType(), base, ConstantVector::get(lanes));
         all.push_back({ii, each, dl.getTypeStoreSize(vt->getElementType()).getFixedValue(), ii->getArgOperand(mask)});
+    }
+
+    // Notes a call that is given the address of a buffer or of an own array: what it reaches is not checked here.
+    void handed(CallBase& call) {
+        if (!noted) return;
+        if (auto* ii = dyn_cast<IntrinsicInst>(&call); ii && (ii->isLifetimeStartOrEnd() || ii->getIntrinsicID() == Intrinsic::prefetch)) return;
+        for (Value* arg : call.args())
+            if (arg->getType()->isPtrOrPtrVectorTy() && owner(arg)) {
+                Function* to = call.getCalledFunction();
+                errs() << "[access-bounds-handed] " << f.getName() << ": " << (to ? to->getName() : "an indirect call") << "\n";
+                return;
+            }
     }
 
     // A fill or copy whose length is known only when it runs: `count` elements of `each` bytes at `at`.
@@ -683,11 +710,153 @@ private:
         runs.push_back(r);
     }
 
-    // The choice between two owners that `at` rests on, when it rests on no single one.
-    SelectInst* forkOf(Value* at) {
-        auto* fork = dyn_cast<SelectInst>(const_cast<Value*>(getUnderlyingObject(at, 20)));
-        if (!fork || at->getType()->isVectorTy() || fork->getType()->isVectorTy()) return nullptr;
-        return owner(fork->getTrueValue()) && owner(fork->getFalseValue()) ? fork : nullptr;
+    // The pointer a walk back through offsets and casts ends at.
+    static Value* rootOf(Value* at) {
+        Value* p = at;
+        for (unsigned hops = 0; hops < 64; ++hops) {
+            auto* op = dyn_cast<Operator>(p);
+            if (auto* gep = dyn_cast<GEPOperator>(p)) p = gep->getPointerOperand();
+            else if (op && (op->getOpcode() == Instruction::AddrSpaceCast || op->getOpcode() == Instruction::BitCast)) p = op->getOperand(0);
+            else break;
+        }
+        return p;
+    }
+
+    // The pointers a join of branches or a choice takes its value from; none for anything else.
+    static SmallVector<Value*, 4> joined(Value* join) {
+        SmallVector<Value*, 4> from;
+        if (auto* phi = dyn_cast<PHINode>(join)) from.append(phi->incoming_values().begin(), phi->incoming_values().end());
+        else if (auto* sel = dyn_cast<SelectInst>(join)) from = {sel->getTrueValue(), sel->getFalseValue()};
+        return from;
+    }
+
+    // Whether `at` rests on owners alone, through joins of branches and choices.
+    bool restsOnOwners(Value* at, SmallPtrSetImpl<Value*>& seen, unsigned depth) {
+        if (at->getType()->isVectorTy() || depth > 16) return false;
+        if (owner(at)) return true;
+        Value* join = rootOf(at);
+        SmallVector<Value*, 4> from = joined(join);
+        if (from.empty() || join->getType()->isVectorTy()) return false;
+        if (!seen.insert(join).second) return true;
+        return llvm::all_of(from, [&](Value* v) { return restsOnOwners(v, seen, depth + 1); });
+    }
+
+    // The join that `at` rests on when it rests on no single owner and every way into the join is an owner's.
+    Value* forkOf(Value* at) {
+        SmallPtrSet<Value*, 8> seen;
+        return !owner(at) && restsOnOwners(at, seen, 0) ? rootOf(at) : nullptr;
+    }
+
+    // The per-item slot of addresses that the read `in` reads, if it reads one.
+    AllocaInst* addressSlot(Instruction* in) {
+        Value* from = nullptr;
+        if (auto* ld = dyn_cast<LoadInst>(in)) from = ld->getPointerOperand();
+        else if (auto* ii = dyn_cast<IntrinsicInst>(in)) {
+            if (ii->getIntrinsicID() == Intrinsic::masked_load || ii->getIntrinsicID() == Intrinsic::masked_gather)
+                from = ii->getArgOperand(0);
+        }
+        if (!from || !in->getType()->isPtrOrPtrVectorTy()) return nullptr;
+        auto* slot = dyn_cast_or_null<AllocaInst>(owner(from));
+        return slot && slot->getMetadata("cajeta.xpu.item_slots") ? slot : nullptr;
+    }
+
+    // The owners of the addresses stored to a per-item slot; none when one of them has no single owner.
+    const SmallVector<Value*, 2>& storedOwners(AllocaInst* slot) {
+        auto [it, fresh] = slotOwners.try_emplace(slot);
+        if (!fresh) return it->second;
+        SmallVector<Value*, 2> found;
+        for (Instruction& in : instructions(f)) {
+            Value *to = nullptr, *what = nullptr;
+            if (auto* st = dyn_cast<StoreInst>(&in)) { to = st->getPointerOperand(); what = st->getValueOperand(); }
+            else if (auto* ii = dyn_cast<IntrinsicInst>(&in)) {
+                if (ii->getIntrinsicID() == Intrinsic::masked_store || ii->getIntrinsicID() == Intrinsic::masked_scatter) {
+                    to = ii->getArgOperand(1);
+                    what = ii->getArgOperand(0);
+                }
+            }
+            if (!to || !what->getType()->isPtrOrPtrVectorTy() || owner(to) != slot) continue;
+            Value* base = owner(what);
+            if (!base) return it->second;
+            if (!llvm::is_contained(found, base)) found.push_back(base);
+        }
+        return it->second = found;
+    }
+
+    // The read that gives back the address `at` rests on, when the address was kept in a per-item slot and
+    // every address stored there has an owner.
+    Instruction* keptOf(Value* at) {
+        auto* read = dyn_cast<Instruction>(rootOf(at));
+        AllocaInst* slot = read ? addressSlot(read) : nullptr;
+        return slot && !storedOwners(slot).empty() ? read : nullptr;
+    }
+
+    // An access at an address read back from a per-item slot: it has to be inside one of the owners whose
+    // addresses are stored there, whatever the slot holds.
+    void checkKept(const Access& a) {
+        const SmallVector<Value*, 2>& owners = storedOwners(addressSlot(a.kept));
+        SmallVector<Value*, 2> rooms;
+        for (Value* base : owners) rooms.push_back(limit(base, a.bytes));
+        IRBuilder<> b(a.in);
+        auto* vt = dyn_cast<VectorType>(a.at->getType());
+        Type* i64 = b.getInt64Ty();
+        auto wide = [&](Value* v) { return vt ? b.CreateVectorSplat(vt->getElementCount(), v) : v; };
+        Value* where = b.CreatePtrToInt(a.at, vt ? (Type*) VectorType::get(i64, vt->getElementCount()) : i64);
+        Value *bad = nullptr, *off = nullptr;
+        for (unsigned k = 0; k < owners.size(); ++k) {
+            Value* from = b.CreateSub(where, wide(b.CreatePtrToInt(owners[k], i64)));
+            Value* past = b.CreateICmpUGE(from, wide(rooms[k]));
+            bad = bad ? b.CreateAnd(bad, past) : past;
+            if (!off) off = from;
+        }
+        Value* each = nullptr;
+        if (vt) {
+            each = a.mask ? b.CreateAnd(bad, a.mask) : bad;
+            bad = b.CreateOrReduce(each);
+        }
+        stopWhen(bad, a.in, b.getInt32(numberOf(owners[0])), [&](IRBuilder<>& at) -> Value* {
+            if (!each) return off;
+            return at.CreateUnaryIntrinsic(Intrinsic::vector_reduce_umin,
+                                           at.CreateSelect(each, off, Constant::getAllOnesValue(off->getType())));
+        });
+    }
+
+    // The owner a pointer rests on when it runs: its address, one more than its bytes, and its number.
+    struct Held { Value* base; Value* past; Value* number; };
+
+    Held heldOf(Value* at) {
+        Type* i64 = Type::getInt64Ty(f.getContext());
+        Type* i32 = Type::getInt32Ty(f.getContext());
+        if (Value* base = owner(at)) {
+            auto [it, fresh] = helds.try_emplace(base);
+            if (fresh) {
+                Value* past = limit(base, 0);
+                auto* slot = dyn_cast<AllocaInst>(base);
+                IRBuilder<> b(slot ? slot->getNextNode() : cast<Instruction>(lengths)->getNextNode());
+                it->second = {b.CreatePtrToInt(base, i64), past, b.getInt32(numberOf(base))};
+            }
+            return it->second;
+        }
+        Value* join = rootOf(at);
+        if (auto it = helds.find(join); it != helds.end()) return it->second;
+        if (auto* phi = dyn_cast<PHINode>(join)) {
+            IRBuilder<> b(phi);
+            const unsigned n = phi->getNumIncomingValues();
+            PHINode *base = b.CreatePHI(i64, n), *past = b.CreatePHI(i64, n), *number = b.CreatePHI(i32, n);
+            helds[join] = {base, past, number};
+            for (unsigned k = 0; k < n; ++k) {
+                Held h = heldOf(phi->getIncomingValue(k));
+                base->addIncoming(h.base, phi->getIncomingBlock(k));
+                past->addIncoming(h.past, phi->getIncomingBlock(k));
+                number->addIncoming(h.number, phi->getIncomingBlock(k));
+            }
+            return helds[join];
+        }
+        auto* sel = cast<SelectInst>(join);
+        Held yes = heldOf(sel->getTrueValue()), no = heldOf(sel->getFalseValue());
+        IRBuilder<> b(sel->getNextNode());
+        Value* which = sel->getCondition();
+        return helds[join] = {b.CreateSelect(which, yes.base, no.base), b.CreateSelect(which, yes.past, no.past),
+                              b.CreateSelect(which, yes.number, no.number)};
     }
 
     // The whole run is inside its owner, or none of it is made.
@@ -700,15 +869,11 @@ private:
             past = limit(base, 0);
             number = b.getInt32(numberOf(base));
         } else {
-            SelectInst* fork = forkOf(r.at);
-            Value *yes = owner(fork->getTrueValue()), *no = owner(fork->getFalseValue());
-            Value *pastYes = limit(yes, 0), *pastNo = limit(no, 0);
+            Held h = heldOf(r.at);
             b.SetInsertPoint(r.in);
-            Value* which = fork->getCondition();
-            off = b.CreateSub(b.CreatePtrToInt(r.at, i64),
-                              b.CreateSelect(which, b.CreatePtrToInt(yes, i64), b.CreatePtrToInt(no, i64)));
-            past = b.CreateSelect(which, pastYes, pastNo);
-            number = b.CreateSelect(which, b.getInt32(numberOf(yes)), b.getInt32(numberOf(no)));
+            off = b.CreateSub(b.CreatePtrToInt(r.at, i64), h.base);
+            past = h.past;
+            number = h.number;
         }
         // `past` is one more than the owner's bytes.
         Value* bytes = b.CreateZExtOrTrunc(r.count, i64);
@@ -727,8 +892,13 @@ private:
             if (!itemSlots(base)) all.push_back(a);
             return;
         }
-        if (SelectInst* fork = forkOf(a.at)) {
+        if (Value* fork = forkOf(a.at)) {
             a.fork = fork;
+            all.push_back(a);
+            return;
+        }
+        if (Instruction* kept = keptOf(a.at)) {
+            a.kept = kept;
             all.push_back(a);
             return;
         }
@@ -844,6 +1014,7 @@ private:
     void check(const Group& g) {
         const Access& a = g.first;
         if (a.fork) return checkFork(a);
+        if (a.kept) return checkKept(a);
         Value* base = owner(a.at);
         const bool one = a.at->getType()->isVectorTy();
         Value* most = limit(base, one ? a.bytes : (g.high - g.low).getZExtValue());
@@ -884,18 +1055,32 @@ private:
         });
     }
 
-    // An access through a choice between two arguments, against the one chosen.
+    // An access through a join of owners, against the one it rests on when it runs. With a mask it is that many
+    // consecutive elements of `bytes` each, of which the masked ones are made.
     void checkFork(const Access& a) {
-        Value *yes = owner(a.fork->getTrueValue()), *no = owner(a.fork->getFalseValue());
-        Value *roomYes = limit(yes, a.bytes), *roomNo = limit(no, a.bytes);
+        if (noted) errs() << "[access-bounds] " << f.getName() << ": checked through a join" << *a.in << "\n";
+        Held h = heldOf(a.at);
         IRBuilder<> b(a.in);
-        Value* which = a.fork->getCondition();
-        Value* off = b.CreateSub(b.CreatePtrToInt(a.at, b.getInt64Ty()),
-                                 b.CreateSelect(which, b.CreatePtrToInt(yes, b.getInt64Ty()), b.CreatePtrToInt(no, b.getInt64Ty())));
-        Value* bad = b.CreateICmpUGE(off, b.CreateSelect(which, roomYes, roomNo), "past");
-        stopWhen(bad, a.in, b.CreateSelect(which, b.getInt32(numberOf(yes)), b.getInt32(numberOf(no))),
-                 [&](IRBuilder<>&) { return off; });
+        Type* i64 = b.getInt64Ty();
+        Value* off = b.CreateSub(b.CreatePtrToInt(a.at, i64), h.base);
+        if (!a.mask) {
+            Value* bad = b.CreateOr(b.CreateICmpUGE(off, h.past),
+                                    b.CreateICmpUGT(b.getInt64(a.bytes), b.CreateSub(b.CreateSub(h.past, b.getInt64(1)), off)), "past");
+            stopWhen(bad, a.in, h.number, [&](IRBuilder<>&) { return off; });
+            return;
+        }
+        auto* vt = cast<FixedVectorType>(a.mask->getType());
+        SmallVector<Constant*, 16> steps;
+        for (unsigned k = 0; k < vt->getNumElements(); ++k) steps.push_back(b.getInt64(k * a.bytes));
+        Value* each = b.CreateAdd(b.CreateVectorSplat(vt->getElementCount(), off), ConstantVector::get(steps));
+        Value* room = b.CreateBinaryIntrinsic(Intrinsic::usub_sat, h.past, b.getInt64(a.bytes));
+        Value* over = b.CreateAnd(b.CreateICmpUGE(each, b.CreateVectorSplat(vt->getElementCount(), room)), a.mask);
+        stopWhen(b.CreateOrReduce(over), a.in, h.number, [&](IRBuilder<>& at) -> Value* {
+            return at.CreateUnaryIntrinsic(Intrinsic::vector_reduce_umin,
+                                           at.CreateSelect(over, each, Constant::getAllOnesValue(each->getType())));
+        });
     }
+
 
     // Before `in`: when `bad`, the access is reported as argument `arg`'s at `shown`'s place and the block returns.
     void stopWhen(Value* bad, Instruction* in, Value* arg, function_ref<Value*(IRBuilder<>&)> shown) {
@@ -923,6 +1108,8 @@ private:
     Value* lengths = nullptr;
     unsigned unnamed = 0;
     SmallVector<Run, 4> runs;
+    std::map<Value*, Held> helds;
+    std::map<AllocaInst*, SmallVector<Value*, 2>> slotOwners;
     std::map<std::pair<Value*, uint64_t>, Value*> limits;
 };
 
