@@ -636,6 +636,10 @@ public final class Device {
                 why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2)
                     + " of one of the kernel's own shared or local arrays would pass its end; it was not made, "
                     + "and the launch's results are incomplete";
+            } else if (Device.nativeLastLaunchDetail(1) == 9223372036854775807L) {
+                why = "an access through argument " + Device.nativeLastLaunchDetail(0) + ", an array of buffers, "
+                    + "would pass the array's count or the end of the buffer it is in, at byte "
+                    + Device.nativeLastLaunchDetail(2) + "; it was not made, and the launch's results are incomplete";
             } else {
                 why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2) + " of argument "
                     + Device.nativeLastLaunchDetail(0) + " would pass the end of that buffer, "

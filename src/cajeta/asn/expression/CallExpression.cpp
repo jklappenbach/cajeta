@@ -461,11 +461,12 @@ namespace cajeta {
 
             llvm::Value* slot;
             if (isBufferArray) {
-                // Descriptor-array slot: a fixed [kMaxBindlessBuffers+1 x i64]
-                // holding [count, h0 … h(count-1)], filled by an emitted loop.
+                // Descriptor-array slot: [count, h0 … h15, bytes0 … bytes15], the handles
+                // and each buffer's bytes filled by an emitted loop. The bytes are what a
+                // kernel's bounds checks hold an element's accesses to.
                 const unsigned kMaxBindlessBuffers = 16;
                 llvm::Type* arrSlotTy =
-                    llvm::ArrayType::get(i64Ty, kMaxBindlessBuffers + 1);
+                    llvm::ArrayType::get(i64Ty, 2 * kMaxBindlessBuffers + 1);
                 slot = module->createEntryAlloca(arrSlotTy, "arg.bufarray");
                 llvm::Type* headerTy = arrTy->getLlvmType();
                 auto& bprops = bufElemKlass->getProperties();
@@ -528,6 +529,22 @@ namespace cajeta {
                     bCur, llvm::ConstantInt::get(i64Ty, 1), "bufarr.slotidx");
                 builder->CreateStore(handle, builder->CreateInBoundsGEP(
                     arrSlotTy, slot, {zero, oneB}, "bufarr.h.slot"));
+                {
+                    llvm::Value* elemBytes = llvm::ConstantInt::get(i64Ty, INT64_MAX);
+                    auto cit = bprops.find("elementCount");
+                    llvm::Type* elem = bufElemKlass->getTypeArguments().empty()
+                        ? nullptr : bufElemKlass->getTypeArguments()[0]->getLlvmType();
+                    if (cit != bprops.end() && elem && elem->isSized()) {
+                        llvm::Value* n = builder->CreateLoad(i64Ty, builder->CreateStructGEP(
+                            bufTy, bufObj, (unsigned) bufElemKlass->getFieldLlvmIndex(cit->second),
+                            "bufarr.count.ptr"), "bufarr.elems");
+                        elemBytes = builder->CreateMul(n, llvm::ConstantInt::get(i64Ty,
+                            module->getLlvmModule()->getDataLayout().getTypeAllocSize(elem)), "bufarr.bytes");
+                    }
+                    builder->CreateStore(elemBytes, builder->CreateInBoundsGEP(arrSlotTy, slot,
+                        {zero, builder->CreateAdd(oneB, llvm::ConstantInt::get(i64Ty, kMaxBindlessBuffers))},
+                        "bufarr.bytes.slot"));
+                }
                 builder->CreateStore(
                     builder->CreateAdd(bCur,
                                        llvm::ConstantInt::get(i64Ty, 1)),

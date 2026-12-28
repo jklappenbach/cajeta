@@ -2840,9 +2840,18 @@ void foldWaveVariants(llvm::Function& f) {
                 if (auto owner = method->getModule()) mode = owner->getFlags().bounds;
                 if (mode != BoundsCheck::Off && !std::getenv("CAJETA_XPU_CPU_NO_CHECKS")) {
                     settleFunction(*wrapper, hostTm.get());
+                    uint64_t arrayArgs = 0, wordArgs = 0;
+                    {
+                        auto kinds = collectKernelParamInfo(method, ctx, hostModule.getDataLayout());
+                        for (size_t i = 0; i < kinds.size() && i < 64; ++i) {
+                            if (kinds[i].kind == KernelParamInfo::BufferArray) arrayArgs |= uint64_t(1) << i;
+                            if (kinds[i].kind == KernelParamInfo::AccelStruct) wordArgs |= uint64_t(1) << i;
+                        }
+                    }
                     unsigned loose = checkBufferAccesses(*wrapper, nReal, nReal + 3, mostItemsOf(*method),
                                                          mode == BoundsCheck::Trap,
-                                                         std::getenv("CAJETA_XPU_CPU_NO_OWN_CHECKS") == nullptr);
+                                                         std::getenv("CAJETA_XPU_CPU_NO_OWN_CHECKS") == nullptr,
+                                                         arrayArgs, wordArgs);
                     proveBlockBounds(*wrapper, hostTm.get());
                     if (loose)
                         fprintf(stderr, "cajeta: warning: [xpu-kernel-unchecked] %s: %u memory access%s on the cpu rest%s on "

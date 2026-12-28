@@ -20,8 +20,11 @@ namespace cajeta::xpu::cpu {
     // `blockSizes` is the first of the block's three size arguments and `mostItems` the most work items the
     // kernel declares for a block, 0 for none. With a limit, an access to the kernel's own arrays that is
     // shown to stay inside when the kernel is built gets no check, and a block over the limit runs nothing.
+    // `arrayArgs` has a bit for each argument that is an array of buffers (a count, sixteen addresses, each
+    // buffer's bytes), `wordArgs` one for each that is the address of a block in a word, with the block's
+    // bytes in the launch's lengths.
     unsigned checkBufferAccesses(llvm::Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems,
-                                 bool trap, bool ownMemory);
+                                 bool trap, bool ownMemory, uint64_t arrayArgs = 0, uint64_t wordArgs = 0);
 
     // A device kernel, after it is optimized. It is replaced by one that takes, after its own parameters, the
     // bytes of each buffer (the parameters deviceLengthMask names, in order), the address of the process's

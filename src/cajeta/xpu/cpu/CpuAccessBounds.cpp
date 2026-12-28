@@ -294,6 +294,8 @@ struct Access {
     Instruction* in; Value* at; uint64_t bytes; Value* mask;
     Value* fork = nullptr; Instruction* kept = nullptr; bool lanes = false;
     int64_t fixed = 0;
+    // The read of a buffer's address out of an array of buffers that `at` rests on, when it rests on one.
+    Instruction* handle = nullptr;
 };
 
 class AccessBounds {
@@ -308,6 +310,11 @@ public:
         deviceLengths.assign(lengths.begin(), lengths.end());
         record = faultRecord;
         tag = kernelTag;
+    }
+
+    void withHandles(uint64_t arrays, uint64_t words) {
+        arrayArgs = arrays;
+        wordArgs = words;
     }
 
 private:
@@ -384,8 +391,12 @@ public:
     // is passed over when anything but a load, a store or a fill of fixed length reaches it.
     unsigned showArrays() {
         SmallVector<Access, 64> all;
+        // What this pass cannot name is said by the checks themselves, later.
+        const bool said = noted;
+        noted = false;
         for (Instruction& in : instructions(f))
             if (!isa<IntrinsicInst>(in) || !isMaskedLoadOrStore(cast<IntrinsicInst>(&in))) collect(in, all);
+        noted = said;
         // The block's sizes are held to the limit for the proof alone: the loops reach the vectorizer as they
         // were, and checkBufferAccesses puts in the test that makes the limit true.
         SmallVector<std::pair<Instruction*, Argument*>, 3> heldSizes;
@@ -418,7 +429,7 @@ public:
         const bool told = why && f.getName().contains(why);
         std::map<AllocaInst*, bool> arrays;
         for (const Group& g : grouped(all)) {
-            auto* slot = dyn_cast_or_null<AllocaInst>(g.first.fork || g.first.kept ? nullptr : owner(g.first.at));
+            auto* slot = dyn_cast_or_null<AllocaInst>(g.first.fork || g.first.kept || g.first.handle ? nullptr : owner(g.first.at));
             if (!slot || itemSlots(slot) || !ownBytes(slot)) continue;
             auto [it, fresh] = arrays.try_emplace(slot, reachedOnlyByAccesses(slot));
             if (!it->second) continue;
@@ -501,7 +512,7 @@ public:
     // Whether every access of `g` is shown to stay inside the kernel's own array it points into.
     bool inside(const Group& g, Ranges& ranges) {
         const Access& a = g.first;
-        if (a.fork || a.kept || a.lanes || a.at->getType()->isVectorTy()) return false;
+        if (a.fork || a.kept || a.lanes || a.handle || a.at->getType()->isVectorTy()) return false;
         Value* base = owner(a.at);
         auto size = ownBytes(base);
         if (!size) return false;
@@ -688,7 +699,7 @@ private:
             APInt at(64, 0), scale(64, 0);
             Value* ptr = a.at;
             Root root;
-            if (!a.at->getType()->isVectorTy() && !a.kept) {
+            if (!a.at->getType()->isVectorTy() && !a.kept && !a.handle) {
                 auto bytes = ownBytes(owner(a.at));
                 place(a.at, bytes && *bytes < (uint64_t(1) << 31), ptr, root, scale, at);
             }
@@ -699,7 +710,7 @@ private:
             auto [it, fresh] = open.try_emplace({ptr, root.value, scale.getZExtValue(),
                                                  (int) root.form * 2 + (laned ? 1 : 0),
                                                  laned ? at.getSExtValue() * 64 + (int64_t) a.bytes : 0}, out.size());
-            bool apart = a.fork || a.kept || a.at->getType()->isVectorTy() || (!fresh && between(out[it->second].first.in, a.in));
+            bool apart = a.fork || a.kept || a.handle || a.at->getType()->isVectorTy() || (!fresh && between(out[it->second].first.in, a.in));
             // A stretch stays far below 2^63 bytes, so that its ends cannot meet around the top.
             if (!fresh && !apart) {
                 const Group& g = out[it->second];
@@ -815,7 +826,9 @@ private:
         Value* p = at;
         for (unsigned hops = 0; hops < 64; ++hops) {
             auto* op = dyn_cast<Operator>(p);
-            if (auto* gep = dyn_cast<GEPOperator>(p)) p = gep->getPointerOperand();
+            Value* same = p->getType()->isVectorTy() ? const_cast<Value*>(getSplatValue(p)) : nullptr;
+            if (same) p = same;
+            else if (auto* gep = dyn_cast<GEPOperator>(p)) p = gep->getPointerOperand();
             else if (auto* held = dyn_cast<FreezeInst>(p)) p = held->getOperand(0);
             else if (op && (op->getOpcode() == Instruction::AddrSpaceCast || op->getOpcode() == Instruction::BitCast)) p = op->getOperand(0);
             else break;
@@ -904,7 +917,7 @@ private:
         Value* where = b.CreatePtrToInt(a.at, vt ? (Type*) VectorType::get(i64, vt->getElementCount()) : i64);
         Value *bad = nullptr, *off = nullptr;
         for (unsigned k = 0; k < owners.size(); ++k) {
-            Value* from = b.CreateSub(where, wide(b.CreatePtrToInt(owners[k], i64)));
+            Value* from = b.CreateSub(where, wide(addressOf(owners[k], b)));
             Value* past = b.CreateICmpUGE(from, wide(rooms[k]));
             bad = bad ? b.CreateAnd(bad, past) : past;
             if (!off) off = from;
@@ -973,7 +986,7 @@ private:
         Value *bases = PoisonValue::get(wide), *room = PoisonValue::get(wide);
         SmallVector<Constant*, 16> numbers;
         for (unsigned k = 0; k < owners.size(); ++k) {
-            bases = b.CreateInsertElement(bases, b.CreatePtrToInt(owners[k], i64), k);
+            bases = b.CreateInsertElement(bases, addressOf(owners[k], b), k);
             room = b.CreateInsertElement(room, rooms[k], k);
             numbers.push_back(b.getInt32(numberOf(owners[k])));
         }
@@ -988,6 +1001,63 @@ private:
         stopAccesses(bad, each, a, {}, number, [&](IRBuilder<>& at) -> Value* { return at.CreateExtractElement(off, first); });
     }
 
+    // The read that gives the address `at` rests on, when it is one buffer's out of an array of buffers: the
+    // array holds its count, sixteen addresses and then each buffer's bytes.
+    Instruction* handleOf(Value* at) {
+        auto* made = dyn_cast<IntToPtrInst>(rootOf(at));
+        Value* word = made ? made->getOperand(0) : nullptr;
+        // One buffer's address spread over the lanes is that address.
+        if (word && word->getType()->isVectorTy())
+            if (Value* same = const_cast<Value*>(getSplatValue(word))) word = same;
+        auto* read = dyn_cast_or_null<Instruction>(word);
+        if (!read) return nullptr;
+        Value* from = nullptr;
+        if (auto* ld = dyn_cast<LoadInst>(read)) from = ld->getPointerOperand();
+        else if (auto* ii = dyn_cast<IntrinsicInst>(read); ii && ii->getIntrinsicID() == Intrinsic::masked_gather)
+            from = ii->getArgOperand(0);
+        auto* arg = from ? dyn_cast_or_null<Argument>(owner(from)) : nullptr;
+        if (!arg || arg->getArgNo() >= 64 || !((arrayArgs >> arg->getArgNo()) & 1)) return nullptr;
+        return read->getType()->getScalarType()->isIntegerTy(64) ? read : nullptr;
+    }
+
+    // An access into one buffer of an array of buffers, against that buffer's bytes, which the array holds
+    // sixteen words after its address.
+    void checkHandle(const Access& a) {
+        IRBuilder<> b(a.in);
+        Type* i64 = b.getInt64Ty();
+        Value* bytes = nullptr;
+        Value* number = nullptr;
+        if (auto* ld = dyn_cast<LoadInst>(a.handle)) {
+            Value* at = b.CreateConstGEP1_64(b.getInt8Ty(), ld->getPointerOperand(), 8 * kArrayBuffers);
+            bytes = b.CreateLoad(ld->getType(), at, "buffer.bytes");
+            number = b.getInt32(numberOf(owner(ld->getPointerOperand())));
+        } else {
+            auto* ii = cast<IntrinsicInst>(a.handle);
+            Value* at = b.CreateGEP(b.getInt8Ty(), ii->getArgOperand(0), b.getInt64(8 * kArrayBuffers));
+            bytes = b.CreateMaskedGather(ii->getType(), at, Align(8), ii->getArgOperand(1), PoisonValue::get(ii->getType()));
+            number = b.getInt32(numberOf(owner(ii->getArgOperand(0))));
+        }
+        auto* vt = dyn_cast<VectorType>(a.at->getType());
+        Type* wide = vt ? (Type*) VectorType::get(i64, vt->getElementCount()) : i64;
+        auto lanes = [&](Value* v) {
+            return vt && !v->getType()->isVectorTy() ? b.CreateVectorSplat(vt->getElementCount(), v) : v;
+        };
+        Value* off = b.CreateSub(b.CreatePtrToInt(a.at, wide), lanes(a.handle));
+        Value* room = b.CreateBinaryIntrinsic(Intrinsic::usub_sat, lanes(bytes),
+                                              lanes(b.getInt64(a.bytes ? a.bytes - 1 : 0)));
+        Value* each = b.CreateICmpUGE(off, room);
+        Value* bad = each;
+        if (vt) {
+            if (a.mask) each = b.CreateAnd(each, a.mask);
+            bad = b.CreateOrReduce(each);
+        }
+        stopWhen(bad, a.in, number, [&](IRBuilder<>& at) -> Value* {
+            if (!vt) return off;
+            return at.CreateUnaryIntrinsic(Intrinsic::vector_reduce_umin,
+                                           at.CreateSelect(each, off, Constant::getAllOnesValue(off->getType())));
+        });
+    }
+
     // The owner a pointer rests on when it runs: its address, one more than its bytes, and its number.
     struct Held { Value* base; Value* past; Value* number; };
 
@@ -1000,7 +1070,7 @@ private:
                 Value* past = limit(base, 0);
                 auto* slot = dyn_cast<AllocaInst>(base);
                 IRBuilder<> b(slot ? slot->getNextNode() : cast<Instruction>(lengths)->getNextNode());
-                it->second = {b.CreatePtrToInt(base, i64), past, b.getInt32(numberOf(base))};
+                it->second = {addressOf(base, b), past, b.getInt32(numberOf(base))};
             }
             return it->second;
         }
@@ -1086,6 +1156,11 @@ private:
             all.push_back(a);
             return;
         }
+        if (Instruction* handle = handleOf(a.at)) {
+            a.handle = handle;
+            all.push_back(a);
+            return;
+        }
         note(a.at);
     }
     // Memory that needs no check: the fission's own slots, one of a scalar a work item, which it reaches by the
@@ -1122,6 +1197,11 @@ private:
             if (isa<Argument>(p) || isa<AllocaInst>(p) || isa<GlobalVariable>(p)) return nullptr;
             if (auto* gep = dyn_cast<GEPOperator>(p)) { p = gep->getPointerOperand(); continue; }
             if (auto* held = dyn_cast<FreezeInst>(p)) { p = held->getOperand(0); continue; }
+            // A software acceleration structure reaches the kernel as the address of its block, in a word.
+            if (auto* made = dyn_cast<IntToPtrInst>(p)) {
+                auto* arg = dyn_cast<Argument>(made->getOperand(0));
+                return arg && arg->getArgNo() < 64 && ((wordArgs >> arg->getArgNo()) & 1) ? arg : nullptr;
+            }
             if (auto* op = dyn_cast<Operator>(p); op && (op->getOpcode() == Instruction::AddrSpaceCast
                                                          || op->getOpcode() == Instruction::BitCast)) {
                 p = op->getOperand(0);
@@ -1151,6 +1231,11 @@ private:
     }
 
     // The bytes from `base` to `at`: summed over the steps where they are plain, so a loop's counter shows.
+    // An owner's address as a word: an argument that is the word already is taken as it is.
+    static Value* addressOf(Value* base, IRBuilder<>& b) {
+        return base->getType()->isIntegerTy() ? base : b.CreatePtrToInt(base, b.getInt64Ty());
+    }
+
     Value* offsetOf(Value* at, Value* base, IRBuilder<>& b) {
         Type* i64 = at->getType()->isVectorTy()
             ? (Type*) VectorType::get(b.getInt64Ty(), cast<VectorType>(at->getType())->getElementCount()) : b.getInt64Ty();
@@ -1173,7 +1258,7 @@ private:
             if (Value* same = p->getType()->isVectorTy() ? const_cast<Value*>(getSplatValue(p)) : nullptr) p = same;
         }
         if (p == base) return sum;
-        Value* from = b.CreatePtrToInt(base, b.getInt64Ty());   // any address space
+        Value* from = addressOf(base, b);
         Value* there = b.CreatePtrToInt(at, i64);
         if (i64->isVectorTy()) from = b.CreateVectorSplat(cast<VectorType>(i64)->getElementCount(), from);
         return b.CreateSub(there, from);
@@ -1187,6 +1272,12 @@ private:
         IRBuilder<> b(cast<Instruction>(lengths)->getNextNode());
         if (auto* arg = dyn_cast<Argument>(base); arg && record) {
             length = deviceLengths[arg->getArgNo()];
+        } else if (arg && arg->getArgNo() < 64 && ((arrayArgs >> arg->getArgNo()) & 1)) {
+            // An array of buffers: its count, then that many addresses, are what a kernel may read of it.
+            Value* count = b.CreateLoad(b.getInt64Ty(), arg, "buffers");
+            cast<Instruction>(count)->setMetadata(LLVMContext::MD_invariant_load, MDNode::get(b.getContext(), {}));
+            count = b.CreateBinaryIntrinsic(Intrinsic::umin, count, b.getInt64(kArrayBuffers));
+            length = b.CreateMul(b.CreateAdd(count, b.getInt64(1)), b.getInt64(8), "buffers.bytes");
         } else if (arg) {
             length = b.CreateLoad(b.getInt64Ty(), b.CreateConstInBoundsGEP1_32(b.getInt64Ty(), lengths, arg->getArgNo()), "length");
             cast<Instruction>(length)->setMetadata(LLVMContext::MD_invariant_load, MDNode::get(b.getContext(), {}));
@@ -1215,6 +1306,7 @@ private:
         if (a.fork) return checkFork(a);
         if (a.kept) return checkKept(a);
         if (a.lanes) return checkLanes(a);
+        if (a.handle) return checkHandle(a);
         Value* base = owner(a.at);
         const bool one = a.at->getType()->isVectorTy();
         Value* most = limit(base, one ? a.bytes : (g.high - g.low).getZExtValue());
@@ -1463,6 +1555,9 @@ private:
     const DataLayout& dl;
     Value* lengths = nullptr;
     unsigned unnamed = 0;
+    // The arguments that are arrays of buffers, and those that are a block's address in a word.
+    uint64_t arrayArgs = 0, wordArgs = 0;
+    static constexpr uint64_t kArrayBuffers = 16;
     // On a device: each buffer argument's bytes by its number, the fault record and the kernel's tag.
     SmallVector<Value*, 16> deviceLengths;
     Value *record = nullptr, *tag = nullptr;
@@ -1538,9 +1633,11 @@ Function* checkDeviceKernel(Function& kernel, unsigned& unnamed) {
 }
 
 unsigned checkBufferAccesses(Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems,
-                             bool trap, bool ownMemory) {
+                             bool trap, bool ownMemory, uint64_t arrayArgs, uint64_t wordArgs) {
     static const bool note = std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE") != nullptr;
-    return AccessBounds(wrapper, realArgs, blockSizes, mostItems, trap, ownMemory, note).run();
+    AccessBounds bounds(wrapper, realArgs, blockSizes, mostItems, trap, ownMemory, note);
+    bounds.withHandles(arrayArgs, wordArgs);
+    return bounds.run();
 }
 
 } // namespace cajeta::xpu::cpu

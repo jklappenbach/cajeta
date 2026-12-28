@@ -1530,6 +1530,9 @@ void __cajeta_xpu_vk_prof_flush(void) { cajeta_xpu_vk_flush(); }
 // Reads the hip fault record after a synchronize and raises what a checked kernel left there.
 static void caj_hip_bounds_poll(void);
 
+// The bytes of a software acceleration structure's block, or INT64_MAX for another kind's handle.
+static int64_t caj_accel_software_bytes(int64_t handle, int32_t impl);
+
 static void cajeta_xpu_sync_active(void) {
     switch (cajeta_xpu_active_backend()) {
         case CAJ_XPU_CUDA: g_xpu_cuda.cuCtxSynchronize();
@@ -2449,6 +2452,14 @@ static void cajeta_xpu_launch_cpu(const char* name,
     struct caj_cpu_bounds_fault past = {0, 0, 0};
     const int64_t* lengths = argv && g_cpu_lengths_argv == argv ? g_cpu_lengths_mine : NULL;
     g_cpu_lengths_argv = NULL;
+    // A software acceleration structure is one block of words, which its header sizes: the launch site
+    // has no length for it, so it is filled in here, in the launch's own record.
+    if (lengths && kp)
+        for (int i = 0; i < kp->count; ++i) {
+            if (kp->kind[i] != CAJETA_KP_ACCEL) continue;
+            const int64_t* slot = (const int64_t*) ((void**) argv)[i];
+            if (slot) ((int64_t*) lengths)[i] = caj_accel_software_bytes(slot[0], ((const int32_t*) slot)[3]);
+        }
     __atomic_fetch_add(lengths ? &g_cpu_launches_checked : &g_cpu_launches_unchecked, (int64_t) 1, __ATOMIC_RELAXED);
     const int32_t twinsBefore = __cajeta_xpu_cpu_scalar_twin_hits();
     __atomic_store_n(&g_cpu_align_fault[0], (int64_t) 0, __ATOMIC_RELAXED);

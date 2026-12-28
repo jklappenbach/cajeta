@@ -151,6 +151,12 @@ static const CajetaNounProvider caj_cpu_noun_provider = {
     caj_cpu_accel_free,
 };
 
+// On the cpu a software structure's handle is its host block, which its own header sizes.
+static int64_t caj_accel_software_bytes(int64_t handle, int32_t impl) {
+    if (impl != CAJ_AS_IMPL_SOFTWARE_BVH || !handle) return INT64_MAX;
+    return (int64_t) caj_bvh_block_words((const float*) (intptr_t) handle) * 4;
+}
+
 // Vulkan provider — native BLAS, or a software BVH in a storage buffer the "$sw" twin reads.
 static int64_t caj_vk_accel_build_aabbs(const float* boxes, uint32_t count,
                                         int32_t pref, CajetaAsImpl* out_impl) {

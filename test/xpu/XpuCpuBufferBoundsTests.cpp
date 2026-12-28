@@ -159,6 +159,10 @@ public class B {
         }
         out[(int64) b] = a[0] + a[5] + a[10] + a[15];
     }
+    @Kernel public static void several(KernelBuffer<int32>[] bufs, KernelBuffer<int32> out, uint32 which, uint32 off) {
+        uint32 i = KernelThread.globalIdX();
+        out[(int64) i] = bufs[which][i + off];
+    }
     @Kernel public static void table(KernelBuffer<int32> out, uint32 off) {
         int32[] t = [10, 20, 30, 40];
         uint32 i = KernelThread.globalIdX();
@@ -450,6 +454,25 @@ public class B {
             return B.said(e, "argument 1", "512 bytes", "'strided'");
         }
     }
+    /** Three buffers of 16, of tens, twenties and thirties: 100 + how many of `which`'s values came back. */
+    public static int32 severalAt(uint32 which, uint32 off) {
+        KernelBuffer<int32>[] bufs = heap KernelBuffer<int32>[3];
+        for (uint32 b = 0; b < 3; b = b + 1) {
+            int32[] h = heap int32[16];
+            for (int64 j = 0; j < 16; ++j) { h[j] = (int32) (b + 1) * 10; }
+            bufs[b] = heap KernelBuffer<int32>((uint64) 16);
+            bufs[b].upload(h);
+        }
+        KernelBuffer<int32> out #= B.of(16, 0, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            several.launch(s, grid: [1], block: [16])(bufs, out, which, off);
+            s.sync();
+            return 100 + B.count(out, 16, 0, 16, (int32) (which + 1) * 10);
+        } catch (XpuLaunchException e) {
+            return B.said(e, "argument 0", "would pass", "'several'");
+        }
+    }
     public static int32 tableAt(uint32 off) {
         KernelBuffer<int32> out #= B.of(4, 0, 0);
         KernelStream s #= KernelStream.current();
@@ -636,6 +659,15 @@ TEST_F(XpuCpuBufferBounds, aStridedGatherIsChecked) {
     EXPECT_EQ(run("stridedAt", uint32_t(2), uint32_t(2), int64_t(64)), kRefusedNamingAll);
     EXPECT_EQ(run("stridedAt", uint32_t(1), uint32_t(65), int64_t(64)), kRefusedNamingAll);
     EXPECT_EQ(run("stridedAt", uint32_t(3), uint32_t(0), int64_t(64)), kRefusedNamingAll);
+}
+
+// An array of buffers: which buffer is held to the array's count, and an access to the buffer's own bytes.
+TEST_F(XpuCpuBufferBounds, anArrayOfBuffersIsCheckedByItsCountAndEachBuffersBytes) {
+    EXPECT_EQ(run("severalAt", uint32_t(0), uint32_t(0)), 116);
+    EXPECT_EQ(run("severalAt", uint32_t(2), uint32_t(0)), 116);
+    EXPECT_EQ(run("severalAt", uint32_t(3), uint32_t(0)), kRefusedNamingAll);
+    EXPECT_EQ(run("severalAt", uint32_t(1), uint32_t(1)), kRefusedNamingAll);
+    EXPECT_EQ(run("severalAt", uint32_t(1), uint32_t(0)), 116);
 }
 
 TEST_F(XpuCpuBufferBounds, aBlockOverTheDeclaredLimitRunsNothing) {
