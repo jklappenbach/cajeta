@@ -1590,7 +1590,8 @@ static const int64_t g_cpu_no_lengths[CAJ_CPU_BOUNDS_ARGS] = {
     CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8, CAJ_L8};
 // hit: 1 + the argument; CAJ_CPU_BOUNDS_ARGS + 1 for the kernel's own shared or local memory, + 2 for a block
 // of more work items than the kernel declares (`at` is then how many)
-struct caj_cpu_bounds_fault { int32_t hit; int64_t at, length; };
+// `stated`: the access passed what the kernel states its buffer holds, `length` bytes, not the buffer's end.
+struct caj_cpu_bounds_fault { int32_t hit; int64_t at, length; int32_t stated; };
 static __thread const int64_t* g_cpu_block_lengths = g_cpu_no_lengths;
 static __thread struct caj_cpu_bounds_fault* g_cpu_block_fault;
 static __thread void* g_cpu_lengths_argv;           // the argv that g_cpu_lengths_mine belongs to
@@ -1606,6 +1607,18 @@ void __cajeta_xpu_note_lengths(void* argv, const int64_t* lengths) {
 const int64_t* __cajeta_xpu_cpu_block_lengths(void) { return g_cpu_block_lengths; }
 /** Called by a block in place of an access past the end of argument `arg`, `at` bytes into it. */
 __attribute__((noinline, cold))
+// The same for an access past the bytes a kernel's `@Extent` states of argument `arg`.
+void __cajeta_xpu_cpu_extent_fault(int32_t arg, int64_t at, int64_t statedBytes) {
+    struct caj_cpu_bounds_fault* f = g_cpu_block_fault;
+    int32_t none = 0;
+    if (!f || arg < 0 || arg >= CAJ_CPU_BOUNDS_ARGS) return;
+    if (__atomic_compare_exchange_n(&f->hit, &none, arg + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        f->at = at;
+        f->length = statedBytes;
+        f->stated = 1;
+    }
+}
+
 void __cajeta_xpu_cpu_bounds_fault(int32_t arg, int64_t at) {
     struct caj_cpu_bounds_fault* f = g_cpu_block_fault;
     int32_t none = 0;
@@ -2401,7 +2414,7 @@ static void caj_device_bounds_raise(const char* name, int32_t backend, int64_t a
 static void caj_cpu_bounds_raise(const char* name, const struct caj_cpu_bounds_fault* f) {
     if (!f->hit) return;
     cajeta_xpu_note_launch_refusal(name, CAJ_XPU_CPU);
-    g_xpu_refusal_reason = 13;
+    g_xpu_refusal_reason = f->stated ? 15 : 13;
     g_xpu_refusal_detail[0] = f->hit > CAJ_CPU_BOUNDS_ARGS ? CAJ_CPU_BOUNDS_ARGS - f->hit : f->hit - 1;
     g_xpu_refusal_detail[1] = f->length;
     g_xpu_refusal_detail[2] = f->at;

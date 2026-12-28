@@ -4,6 +4,7 @@
 #include "CpuRegistration.h"
 #include "cajeta/xpu/cpu/CpuItemHeadZero.h"
 #include "cajeta/xpu/cpu/CpuAccessBounds.h"
+#include "cajeta/xpu/core/KernelExtent.h"
 #include "llvm/IR/InlineAsm.h"
 #include <llvm/IR/DiagnosticInfo.h>
 #include "CpuKernelLowering.h"
@@ -2839,6 +2840,7 @@ void foldWaveVariants(llvm::Function& f) {
                 BoundsCheck mode = BoundsCheck::On;
                 if (auto owner = method->getModule()) mode = owner->getFlags().bounds;
                 if (mode != BoundsCheck::Off && !std::getenv("CAJETA_XPU_CPU_NO_CHECKS")) {
+                    stateExtents(*wrapper, method);
                     settleFunction(*wrapper, hostTm.get());
                     uint64_t arrayArgs = 0, wordArgs = 0;
                     {

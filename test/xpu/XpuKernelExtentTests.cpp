@@ -4,6 +4,7 @@
 //
 
 #include "gtest/gtest.h"
+#include "../PortableEnv.h"
 
 #include "../jit/JitTestHelper.h"
 
@@ -104,6 +105,10 @@ public class M {
         uint32 i = KernelThread.globalIdX();
         if (i < 16) { y[i] = x[i]; }
     }
+    @Kernel public static void put(@Extent(n) KernelBuffer<int32> out, uint32 n, uint32 off) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) { out[i + off] = 7; }
+    }
     @Kernel public static void wide(KernelBuffer<int32> y, @Extent(n * m * m * m) KernelBuffer<int32> x, uint32 n, int64 m) {
         uint32 i = KernelThread.globalIdX();
         if (i < 1) { y[i] = x[i]; }
@@ -154,6 +159,32 @@ public class M {
         }
         return 100 + M.count(y, 16, 7);
     }
+    /**
+     * `put` stating 16 of a buffer of 32, writing sevens from `off`: 100 + the sevens, or what the refusal
+     * said; 1000 more for each seven at or past the sixteenth element.
+     */
+    public static int32 putAt(uint32 off, String a, String b, String c) {
+        KernelBuffer<int32> out #= M.of(32, 0);
+        KernelStream s #= KernelStream.current();
+        int32 r = 100;
+        boolean refused = false;
+        try {
+            put.launch(s, grid: [1], block: [16])(out, 16, off);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            r = M.said(e, "'put'", a, b, c);
+            refused = true;
+        }
+        int32[] h = heap int32[32];
+        out.download(h);
+        int32 past = 0;
+        int32 inside = 0;
+        for (int64 j = 0; j < 32; ++j) { if (h[j] == 7) { if (j >= 16) { past = past + 1; } else { inside = inside + 1; } } }
+        if (!refused) { r = r + inside; }
+        return r + 1000 * past;
+    }
+    public static int32 putOnCpu(uint32 off) { return M.putAt(off, "argument 0", "states", "64 bytes"); }
+    public static int32 putOnDevice(uint32 off) { return M.putAt(off, "would pass", "it was not made", "on backend"); }
     /** An extent of `n * m^3`. */
     public static int32 wideOf(uint32 n, int64 m) {
         KernelBuffer<int32> x #= M.of(16, 7);
@@ -219,6 +250,29 @@ TEST(XpuKernelExtentLaunch, theSameOnHip) {
 TEST(XpuKernelExtentLaunch, theSameOnVulkan) {
     CAJETA_SKIP_IF_NO_VULKAN();
     expectHeld(cajeta::xpu::Backend::Spirv);
+}
+
+// 4.2: a check that is kept compares with the stated extent, so an index inside the buffer and past the extent
+// is refused and its element is not written.
+TEST(XpuKernelExtentLaunch, aKeptCheckComparesWithTheStatedExtent) {
+    auto jit = held(cajeta::xpu::Backend::Cpu);
+    ASSERT_NE(jit, nullptr);
+    auto putOnCpu = jit->lookup<int32_t (*)(uint32_t)>("putOnCpu");
+    EXPECT_EQ(putOnCpu(0), 116);
+    EXPECT_EQ(putOnCpu(1), kRefusedSayingAll);
+    EXPECT_EQ(putOnCpu(0), 116);
+}
+
+TEST(XpuKernelExtentLaunch, aKeptCheckComparesWithTheStatedExtentOnHip) {
+    CAJETA_SKIP_IF_NO_HIP();
+    setenv("CAJETA_XPU_GPU_CHECKS", "1", 1);
+    auto jit = held(cajeta::xpu::Backend::Amdgpu);
+    unsetenv("CAJETA_XPU_GPU_CHECKS");
+    ASSERT_NE(jit, nullptr);
+    auto putOnDevice = jit->lookup<int32_t (*)(uint32_t)>("putOnDevice");
+    EXPECT_EQ(putOnDevice(0), 116);
+    EXPECT_EQ(putOnDevice(1), kRefusedSayingAll);
+    EXPECT_EQ(putOnDevice(0), 116);
 }
 
 // 3.2, 3.6.

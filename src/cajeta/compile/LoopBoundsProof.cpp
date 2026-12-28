@@ -68,8 +68,9 @@ bool endsProgram(BasicBlock* bb) {
         if (isa<ReturnInst>(bb->getTerminator()))
             return any_of(*bb, [](Instruction& in) {
                 auto* call = dyn_cast<CallInst>(&in);
-                return call && call->getCalledFunction()
-                    && call->getCalledFunction()->getName() == "__cajeta_xpu_cpu_bounds_fault";
+                if (!call || !call->getCalledFunction()) return false;
+                StringRef name = call->getCalledFunction()->getName();
+                return name == "__cajeta_xpu_cpu_bounds_fault" || name == "__cajeta_xpu_cpu_extent_fault";
             });
         if (isa<UnreachableInst>(bb->getTerminator())) return true;
         BasicBlock* next = bb->getSingleSuccessor();

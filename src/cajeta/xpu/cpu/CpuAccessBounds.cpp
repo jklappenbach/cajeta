@@ -1,6 +1,7 @@
 #include "CpuAccessBounds.h"
 
 #include "cajeta/xpu/core/DeclarationCheck.h"
+#include "cajeta/xpu/core/KernelExtent.h"
 
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -384,6 +385,14 @@ public:
             }
             lengths = b.CreateCall(where, {}, "lengths");
         }
+        // What a kernel states its buffers hold, in bytes, worked out once at the entry.
+        after = cast<Instruction>(lengths);
+        for (Argument& arg : f.args())
+            if (Value* bytes = statedBytes(f, arg.getArgNo(), after->getNextNode())) {
+                stated[&arg] = bytes;
+                // What the checks work out once goes after what they are worked out from.
+                if (auto* last = dyn_cast<Instruction>(bytes)) after = last;
+            }
         for (const Group& g : groups) check(g);
         for (const Run& r : runs) checkRun(r);
         if (record) {
@@ -1078,7 +1087,7 @@ private:
             if (fresh) {
                 Value* past = limit(base, 0);
                 auto* slot = dyn_cast<AllocaInst>(base);
-                IRBuilder<> b(slot ? slot->getNextNode() : cast<Instruction>(lengths)->getNextNode());
+                IRBuilder<> b(slot ? slot->getNextNode() : after->getNextNode());
                 it->second = {addressOf(base, b), past, b.getInt32(numberOf(base))};
             }
             return it->second;
@@ -1278,8 +1287,11 @@ private:
         auto [it, fresh] = limits.try_emplace({base, bytes}, nullptr);
         if (!fresh) return it->second;
         Value* length = nullptr;
-        IRBuilder<> b(cast<Instruction>(lengths)->getNextNode());
-        if (auto* arg = dyn_cast<Argument>(base); arg && record) {
+        IRBuilder<> b(after->getNextNode());
+        if (auto* arg = dyn_cast<Argument>(base); arg && stated.count(arg)) {
+            // The launch held the buffer to what the kernel states of it, so that is the limit here.
+            length = stated[arg];
+        } else if (arg && record) {
             length = deviceLengths[arg->getArgNo()];
         } else if (arg && arg->getArgNo() < 64 && ((arrayArgs >> arg->getArgNo()) & 1)) {
             // An array of buffers: its count, then that many addresses, are what a kernel may read of it.
@@ -1549,9 +1561,19 @@ private:
             b.CreateIntrinsic(Intrinsic::trap, {});
             b.CreateUnreachable();
         } else {
-            FunctionCallee fault = f.getParent()->getOrInsertFunction(
-                "__cajeta_xpu_cpu_bounds_fault", b.getVoidTy(), b.getInt32Ty(), b.getInt64Ty());
-            b.CreateCall(fault, {arg, shown(b)});
+            // An argument with a stated extent is reported against it.
+            auto* number = dyn_cast<ConstantInt>(arg);
+            Argument* named = number && !number->isNegative() && number->getZExtValue() < f.arg_size()
+                ? f.getArg((unsigned) number->getZExtValue()) : nullptr;
+            if (named && stated.count(named)) {
+                FunctionCallee fault = f.getParent()->getOrInsertFunction(
+                    "__cajeta_xpu_cpu_extent_fault", b.getVoidTy(), b.getInt32Ty(), b.getInt64Ty(), b.getInt64Ty());
+                b.CreateCall(fault, {arg, shown(b), stated[named]});
+            } else {
+                FunctionCallee fault = f.getParent()->getOrInsertFunction(
+                    "__cajeta_xpu_cpu_bounds_fault", b.getVoidTy(), b.getInt32Ty(), b.getInt64Ty());
+                b.CreateCall(fault, {arg, shown(b)});
+            }
             b.CreateRetVoid();
         }
         stop->eraseFromParent();
@@ -1564,6 +1586,10 @@ private:
     const DataLayout& dl;
     Value* lengths = nullptr;
     unsigned unnamed = 0;
+    // The bytes each argument with a stated extent holds (`cajeta.xpu.extent.*` on the function).
+    std::map<Argument*, Value*> stated;
+    // The instruction of the entry block that what the checks work out once is put after.
+    Instruction* after = nullptr;
     // The arguments that are arrays of buffers, and those that are a block's address in a word.
     uint64_t arrayArgs = 0, wordArgs = 0;
     static constexpr uint64_t kArrayBuffers = 16;

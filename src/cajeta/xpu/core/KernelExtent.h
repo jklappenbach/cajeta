@@ -6,6 +6,8 @@
 #include "cajeta/method/Method.h"
 
 #include <cstdint>
+
+namespace llvm { class Function; class Instruction; class Module; class Value; }
 #include <optional>
 #include <string>
 #include <vector>
@@ -37,6 +39,15 @@ namespace cajeta::xpu {
 
     // Refuses every `@Extent` of `modules` that is ill-formed or not on a kernel's buffer parameter.
     void checkExtents(const std::vector<CajetaModulePtr>& modules);
+
+    // Writes `kernel`'s extents on `fn`, whose first arguments are the kernel's own in a launch's order, as
+    // the attributes the access checks read: `cajeta.xpu.extent.<argument>` is the element's bytes, then each
+    // product as its number and the arguments it takes, `4:1,3u,4u;-1,5s`.
+    void stateExtents(llvm::Function& fn, const MethodPtr& kernel);
+
+    // The bytes an argument of `fn` is stated to hold, worked out before `at` from the function's own
+    // arguments, below zero as zero; null when the argument states nothing.
+    llvm::Value* statedBytes(llvm::Function& fn, unsigned argument, llvm::Instruction* at);
 
     // For each of `kernels` that states an extent and is built with bounds checks: a host function that a
     // launch holds the statements with, registered under the kernel's name. Once a kernel a module.

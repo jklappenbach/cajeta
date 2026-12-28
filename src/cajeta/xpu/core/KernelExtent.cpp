@@ -256,6 +256,68 @@ std::vector<std::optional<KernelExtent>> kernelExtents(const MethodPtr& kernel) 
     return out;
 }
 
+void stateExtents(llvm::Function& fn, const MethodPtr& kernel) {
+    auto stated = kernelExtents(kernel);
+    auto params = kernel->getParameterList();
+    std::vector<KernelArgument> args = kernelArguments(kernel, fn.getContext());
+    auto placeOf = [&](const std::string& n) -> int {
+        for (size_t i = 0; i < args.size(); ++i)
+            if (args[i].name == n) return (int) i;
+        return -1;
+    };
+    const llvm::DataLayout& dl = fn.getParent()->getDataLayout();
+    for (size_t p = 0; p < stated.size() && p < params.size(); ++p) {
+        if (!stated[p]) continue;
+        const int place = placeOf(params[p]->getName());
+        if (place < 0 || !args[place].type || (size_t) place >= fn.arg_size()) continue;
+        std::string text = std::to_string((uint64_t) std::max<uint64_t>(1, dl.getTypeAllocSize(args[place].type))) + ":";
+        bool known = true;
+        for (size_t t = 0; t < stated[p]->terms.size(); ++t) {
+            const ExtentTerm& term = stated[p]->terms[t];
+            text += (t ? ";" : "") + std::to_string(term.factor);
+            for (const std::string& name : term.names) {
+                const int at = placeOf(name);
+                known = known && at >= 0 && (size_t) at < fn.arg_size();
+                text += "," + std::to_string(at) + (at >= 0 && args[at].isSigned ? "s" : "u");
+            }
+        }
+        if (known) fn.addFnAttr("cajeta.xpu.extent." + std::to_string(place), text);
+    }
+}
+
+llvm::Value* statedBytes(llvm::Function& fn, unsigned argument, llvm::Instruction* at) {
+    const std::string key = "cajeta.xpu.extent." + std::to_string(argument);
+    if (!fn.hasFnAttribute(key)) return nullptr;
+    llvm::StringRef text = fn.getFnAttribute(key).getValueAsString();
+    auto [each, sum] = text.split(':');
+    uint64_t elementBytes = 1;
+    if (each.getAsInteger(10, elementBytes)) return nullptr;
+    llvm::IRBuilder<> b(at);
+    llvm::Type* i64 = b.getInt64Ty();
+    llvm::Value* total = b.getInt64(0);
+    llvm::SmallVector<llvm::StringRef, 8> terms;
+    sum.split(terms, ';', -1, /*KeepEmpty=*/false);
+    for (llvm::StringRef term : terms) {
+        llvm::SmallVector<llvm::StringRef, 8> parts;
+        term.split(parts, ',');
+        int64_t factor = 0;
+        if (parts.empty() || parts[0].getAsInteger(10, factor)) return nullptr;
+        llvm::Value* product = b.getInt64((uint64_t) factor);
+        for (size_t k = 1; k < parts.size(); ++k) {
+            unsigned from = 0;
+            const bool isSigned = parts[k].ends_with("s");
+            if (parts[k].drop_back(1).getAsInteger(10, from) || from >= fn.arg_size()) return nullptr;
+            llvm::Value* v = fn.getArg(from);
+            if (!v->getType()->isIntegerTy()) return nullptr;
+            if (v->getType() != i64) v = isSigned ? b.CreateSExt(v, i64) : b.CreateZExt(v, i64);
+            product = b.CreateMul(product, v);
+        }
+        total = b.CreateAdd(total, product);
+    }
+    llvm::Value* elements = b.CreateBinaryIntrinsic(llvm::Intrinsic::smax, total, b.getInt64(0));
+    return b.CreateMul(elements, b.getInt64(elementBytes), "stated.bytes");
+}
+
 // `i32 fn(ptr argv, ptr lengths, ptr out)`: the place in argv of the first parameter whose extent its buffer
 // cannot hold, or -1. `out` gets the extent (-1 when it does not fit 64 bits), the buffer's elements, and the
 // parameter's name and the extent as written.

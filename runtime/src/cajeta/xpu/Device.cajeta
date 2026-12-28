@@ -668,6 +668,12 @@ public final class Device {
             why = "this device has no matrix unit for the kernel's tile, and the portable "
                 + "tile lays it out over 32 lanes, wider than this device's subgroups";
         }
+        if (reason == 15) {
+            why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2) + " of argument "
+                + Device.nativeLastLaunchDetail(0) + " would pass what the kernel states that buffer holds, "
+                + Device.nativeLastLaunchDetail(1) + " bytes (@Extent); it was not made, and the launch's results "
+                + "are incomplete";
+        }
         if (reason == 14) {
             int8[] pb = heap int8[192];
             int64 pn = Device.nativeLastLaunchText(0, pb, (int64) 192);

@@ -8,6 +8,7 @@
 
 #include "../lowering/KernelLowering.h"
 #include "../core/XpuKernelGate.h"
+#include "../core/KernelExtent.h"
 #include "cajeta/method/Method.h"
 #include "cajeta/compile/CajetaModule.h"
 #include "cajeta/xpu/core/XpuAttributes.h"
@@ -134,6 +135,7 @@ namespace amd {
             const unsigned ownParams = (unsigned) kfn->arg_size();
             const bool checked = wantChecks && ownParams > 0 && ownParams <= 64;
             if (checked) devMod.addModuleFlag(llvm::Module::Warning, "cajeta.xpu.bounds", 1);
+            if (checked) stateExtents(*kfn, method);
             // What the lowered body does to each buffer, read off the IR before assembly.
             KernelAccessSummary access = classifyKernelAccess(*kfn, method);
 
@@ -199,6 +201,7 @@ namespace amd {
                 }
                 setCoop16WideLoads(true);
                 if (altFn) {
+                    if (checked) stateExtents(*altFn, method);
                     KernelAccessSummary altAccess = classifyKernelAccess(*altFn, method);
                     sizeWorkgroup(altFn);
                     std::vector<ArchHsaco> altArch = assembleHsacoPerArch(*altMod, archList);
