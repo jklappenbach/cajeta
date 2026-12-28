@@ -83,8 +83,9 @@ saxpy.launch(stream, grid: [blocks], block: [256])(y, x, 3.0f, n);
 ```
 
 `KernelBuffer<T>` is device memory the host fills and drains. On the cpu
-backend a kernel's access past the end of a `KernelBuffer` argument is not
-made, and the launch raises `XpuLaunchException` (see `--bounds` in the
+backend a kernel's access past the end of a `KernelBuffer` argument, or of
+one of its own shared or local arrays, is not made, and the launch raises
+`XpuLaunchException` (see `--bounds` in the
 [compiler modes](../specification/buildtool/CompilerModes.md)); the GPU
 backends do not check. `Shared<T>` is
 workgroup memory declared inside the kernel, and `Barrier.workgroup()`

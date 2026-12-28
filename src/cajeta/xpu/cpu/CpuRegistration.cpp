@@ -2810,16 +2810,16 @@ void foldWaveVariants(llvm::Function& f) {
             }
             }   // end of the barrier-free single-loop wrapper build
 
-            // Every buffer access is checked where array indexes are (open-defects D-22), after the block is
-            // vectorized. CAJETA_XPU_CPU_NO_CHECKS leaves them out, to measure against. The kernel's own shared
-            // and local arrays are checked only under CAJETA_XPU_CPU_OWN_CHECKS, until that costs nothing (D-22 (8)).
+            // Every access to a buffer and to the kernel's own shared and local arrays is checked where array
+            // indexes are (open-defects D-22), after the block is vectorized. To measure against:
+            // CAJETA_XPU_CPU_NO_CHECKS leaves all of them out, CAJETA_XPU_CPU_NO_OWN_CHECKS the kernel's own.
             {
                 BoundsCheck mode = BoundsCheck::On;
                 if (auto owner = method->getModule()) mode = owner->getFlags().bounds;
                 if (mode != BoundsCheck::Off && !std::getenv("CAJETA_XPU_CPU_NO_CHECKS")) {
                     settleFunction(*wrapper, hostTm.get());
                     unsigned loose = checkBufferAccesses(*wrapper, nReal, mode == BoundsCheck::Trap,
-                                                         std::getenv("CAJETA_XPU_CPU_OWN_CHECKS") != nullptr);
+                                                         std::getenv("CAJETA_XPU_CPU_NO_OWN_CHECKS") == nullptr);
                     proveBlockBounds(*wrapper, hostTm.get());
                     if (loose && std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE"))
                         fprintf(stderr, "[access-bounds] %s: %u accesses unchecked\n", entryName.c_str(), loose);

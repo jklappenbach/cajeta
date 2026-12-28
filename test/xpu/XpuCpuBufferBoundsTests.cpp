@@ -8,10 +8,8 @@
 #include <gtest/gtest.h>
 #include "../jit/JitTestHelper.h"
 #include "../DeathTestUtil.h"
-#include "../PortableEnv.h"
 
 #include <cstdint>
-#include <cstdlib>
 #include <memory>
 #include <string>
 
@@ -313,6 +311,19 @@ TEST_F(XpuCpuBufferBounds, aVectorLoadIsCheckedOverItsWholeWidth) {
     EXPECT_EQ(run("wideAt", uint32_t(1)), kRefusedNamingAll);
 }
 
+// open-defects D-22 (8): on the cpu a kernel's shared array is in the block's frame.
+TEST_F(XpuCpuBufferBounds, aSharedArrayIsCheckedAgainstItsDeclaredSize) {
+    EXPECT_EQ(run("scratchAt", uint32_t(0)), 116);
+    EXPECT_EQ(run("scratchAt", uint32_t(1)), kRefusedNamingAll);
+    EXPECT_EQ(run("scratchAt", uint32_t(4000000000u)), kRefusedNamingAll);
+    EXPECT_EQ(run("scratchAt", uint32_t(0)), 116);
+}
+
+TEST_F(XpuCpuBufferBounds, aLocalArrayIsCheckedAgainstItsElements) {
+    EXPECT_EQ(run("tableAt", uint32_t(0)), 140);
+    EXPECT_EQ(run("tableAt", uint32_t(1)), kRefusedNamingAll);
+}
+
 TEST_F(XpuCpuBufferBounds, aSliceIsCheckedAgainstItsOwnEnd) {
     EXPECT_EQ(run("sliceFill", uint32_t(0)), 116);
     // Half the writes would land past the slice, inside its parent: none of those is made.
@@ -330,23 +341,6 @@ TEST(XpuCpuBufferBoundsOff, withBoundsOffNothingIsChecked) {
     auto sliceFill = jit->lookup<int32_t (*)(uint32_t)>("sliceFill");
     EXPECT_EQ(sliceFill(0), 116);
     EXPECT_EQ(sliceFill(8), 100 + 8 + 8000);
-}
-
-// open-defects D-22 (8): on the cpu a kernel's shared and local arrays are in the block's frame. Their check
-// is behind CAJETA_XPU_CPU_OWN_CHECKS until it costs nothing.
-TEST(XpuCpuBufferBoundsOwn, aKernelsOwnArraysAreCheckedWhenAsked) {
-    setenv("CAJETA_XPU_CPU_OWN_CHECKS", "1", 1);
-    auto jit = built();
-    unsetenv("CAJETA_XPU_CPU_OWN_CHECKS");
-    ASSERT_NE(jit, nullptr);
-    auto scratchAt = jit->lookup<int32_t (*)(uint32_t)>("scratchAt");
-    auto tableAt = jit->lookup<int32_t (*)(uint32_t)>("tableAt");
-    EXPECT_EQ(scratchAt(0), 116);
-    EXPECT_EQ(scratchAt(1), kRefusedNamingAll);
-    EXPECT_EQ(scratchAt(4000000000u), kRefusedNamingAll);
-    EXPECT_EQ(scratchAt(0), 116);
-    EXPECT_EQ(tableAt(0), 140);
-    EXPECT_EQ(tableAt(1), kRefusedNamingAll);
 }
 
 TEST(XpuCpuBufferBoundsTrap, inTrapModeTheProgramStopsAtTheAccess) {

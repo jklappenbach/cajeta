@@ -153,8 +153,9 @@ A `@Kernel` on the cpu backend follows it too, for every access to a
 not made. The launch raises `XpuLaunchException`, which names the
 kernel, the argument, the buffer's bytes and where the access starts,
 and the next launch runs as usual. Under `trap` the program stops at
-the access. A slice is checked against its own end. The GPU backends
-do not check, and neither does a kernel's workgroup-shared memory.
+the access. A slice is checked against its own end. A kernel's own
+`shared` arrays and local arrays are checked the same way against
+their declared size. The GPU backends do not check.
 
 - Debug default: `on`. It is the most user-visible source of "why
   did my program crash?", so keep it loud.
