@@ -1,6 +1,7 @@
 # Kernel buffer extents
 
-Status: **approved** 2026-12-28 (Julian, "Approve, write the plan"). Origin:
+Status: **approved** 2026-12-28 (Julian, "Approve, write the plan"); §8, 2.9,
+6.6 and 6.7 added and approved 2026-12-29. Origin:
 open-defects D-22 (kernel bounds checks). Plan: `agents/kernel-buffer-extents-plan.md`.
 Julian 2026-12-28, asked what to work on next: "Spec: kernels state their sizes
 (Recommended)". Decided with Julian the same day: the extent is spelled on the
@@ -281,7 +282,10 @@ operand (Recommended)"; not chosen: "Same, subtraction stays signed", "Leave
 it"); and the library goes on stating extents family by family, whole kernels
 at a time ("State extents, family by family (Recommended)"; not chosen:
 "Teach the loop proof", "Both, loop proof first", "Neither for now"). §8 and
-2.9 are Claude's drafts of those decisions, for approval.
+2.9 were Claude's drafts of those decisions; Julian approved them the same
+day ("Approve, in plan order (Recommended)"; not chosen: "Approve, tiles
+first", "Changes needed"), with a launch held to at most the stated grid
+("At most (Recommended)"; not chosen: "Exactly").
 
 Settled with Julian 2026-12-28: the spelling (§2), the index forms (§5),
 the kernels library's part (§6), what a kept check compares with (4.2), the
