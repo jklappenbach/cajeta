@@ -365,6 +365,19 @@ public class M {
         uint32 r = 0;
         while (r < 4) { c[(m0 + r) * n + n0 + t] = (int32) (wg + 1); r = r + 1; }
     }
+    // The tile from the global thread number over the block's size, as the library's block tiles take it.
+    @Kernel @Occupancy(maxThreads = 4) @Grid(x = (m / 4) * (n / 4))
+    public static void tiledByThread(@Extent(m * n) KernelBuffer<int32> c, uint32 m, uint32 n) {
+        uint32 t = KernelThread.x();
+        uint32 wg = KernelThread.globalIdX() / 4;
+        uint32 ntiles = n / 4;
+        uint32 mi = wg / ntiles;
+        uint32 nj = wg - mi * ntiles;
+        uint32 m0 = mi * 4;
+        uint32 n0 = nj * 4;
+        uint32 r = 0;
+        while (r < 4) { c[(m0 + r) * n + n0 + t] = (int32) (wg + 1); r = r + 1; }
+    }
     // No grid stated: the workgroup's number is under nothing.
     @Kernel @Occupancy(maxThreads = 4)
     public static void tiledAnyGrid(@Extent(m * n) KernelBuffer<int32> c, uint32 m, uint32 n) {
@@ -772,6 +785,7 @@ TEST_F(XpuKernelExtentProof, aTileIsShownByItsGridAndItsBlock) {
     EXPECT_EQ(run("tiledEnds"), 41);
     EXPECT_GT(checksOn("tiledOver", 0), 0u) << "its grid reaches one tile past the rows";
     EXPECT_EQ(run("tiledOverEnds"), kRefusedOfArgument0);
+    EXPECT_EQ(checksOn("tiledByThread", 0), 0u);
     EXPECT_GT(checksOn("tiledAnyGrid", 0), 0u) << "no grid stated";
     EXPECT_GT(checksOn("tiledAnyBlock", 0), 0u) << "no block declared";
 }
@@ -885,6 +899,7 @@ TEST(XpuKernelExtentProofOnHip, aTileIsShownByItsGridAndItsBlockOnTheDevice) {
     ASSERT_NE(onHip().jit, nullptr);
     EXPECT_EQ(checksOnDevice("tiled", 0), 0);
     EXPECT_EQ(onDevice("tiledEnds"), 41);
+    EXPECT_EQ(checksOnDevice("tiledByThread", 0), 0);
     EXPECT_GT(checksOnDevice("tiledOver", 0), 0);
     EXPECT_GT(checksOnDevice("tiledAnyGrid", 0), 0);
     EXPECT_GT(checksOnDevice("tiledAnyBlock", 0), 0);

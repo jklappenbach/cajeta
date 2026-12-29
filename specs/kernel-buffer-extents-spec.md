@@ -258,6 +258,10 @@ public static void tile(@Extent(used * m * n) KernelBuffer<E> c, ...,
   what was stated and the grid passed, and nothing runs. It is worked out
   once, on the host, whatever the backend, with the extents (3.5), and not
   at all when bounds checking is off (3.3).
+- **8.4.1** When working a stated dimension out would wrap in the kernel's own
+  arithmetic (32 bits for 32-bit sizes), the launch is refused the same way.
+  The proof of 8.5 reads the kernel's arithmetic, so the host's number and
+  the kernel's have to be one. (Claude 2026-12-29, found building unit 12.)
 - **8.5** When a kernel states a grid dimension, the compiler takes the
   workgroup's number in that dimension as under it: `Workgroup.x()` is
   under `x`. The stated expression is worked out as the kernel would work it

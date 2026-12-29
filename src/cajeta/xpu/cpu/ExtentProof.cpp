@@ -121,7 +121,15 @@ struct ExtentProof::Impl {
         static const Intrinsic::ID items[3] = {Intrinsic::amdgcn_workitem_id_x, Intrinsic::amdgcn_workitem_id_y,
                                                Intrinsic::amdgcn_workitem_id_z};
         Value* statedGrid[3] = {nullptr, nullptr, nullptr};
+        // A device's reads of its block's size: the 16-bit fields at 4, 6 and 8 of the dispatch packet.
+        SmallVector<LoadInst*, 4> blockSizes;
+        const DataLayout& dl = f.getParent()->getDataLayout();
         for (Instruction& in : instructions(f)) {
+            if (auto* ld = dyn_cast<LoadInst>(&in); ld && ld->getType()->isIntegerTy(16)) {
+                APInt at(dl.getIndexTypeSizeInBits(ld->getPointerOperandType()), 0);
+                auto* packet = dyn_cast<IntrinsicInst>(ld->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, at, true));
+                if (packet && packet->getIntrinsicID() == Intrinsic::amdgcn_dispatch_ptr && at.uge(4) && at.ule(8)) blockSizes.push_back(ld);
+            }
             const unsigned op = in.getOpcode();
             if (op == Instruction::UDiv || op == Instruction::URem || op == Instruction::SDiv || op == Instruction::SRem)
                 if (!isa<Constant>(in.getOperand(1))) divisors.insert(same(in.getOperand(1)));
@@ -148,6 +156,8 @@ struct ExtentProof::Impl {
             if (onCpu && most && most <= 1024)
                 always.push_back({CmpInst::ICMP_ULE, f.getArg(coords + 6 + d), ConstantInt::get(f.getArg(coords + 6 + d)->getType(), most)});
         }
+        if (most && most <= 1024)
+            for (LoadInst* size : blockSizes) always.push_back({CmpInst::ICMP_ULE, size, ConstantInt::get(size->getType(), most)});
     }
 
     // The value that stands for `v`: arithmetic and casts are the same value wherever their operands are, since
@@ -486,8 +496,33 @@ struct ExtentProof::Impl {
         auto sum = atMostOf(v, 0);
         if (!sum) return out;
         if (auto one = added(*sum, number(1), 1)) out.push_back(*one);
-        if (sum->size() == 1 && sum->begin()->second == 1 && sum->begin()->first.size() == 1)
+        if (sum->size() == 1 && sum->begin()->second == 1 && sum->begin()->first.size() == 1) {
             for (const Sum& bound : under(sum->begin()->first[0])) out.push_back(bound);
+            return out;
+        }
+        // A sum of several parts, each at the most its first bound allows: `group * size + thread` under
+        // `grid * block`. Only where nothing is taken away, so that a larger part is a larger sum.
+        std::optional<Sum> most = Sum{};
+        bool any = false;
+        for (auto& [names, n] : *sum) {
+            if (n < 0) return out;
+            Sum product = number(n);
+            for (unsigned name : names) {
+                std::optional<Sum> factor = Sum{{{name}, 1}};
+                if (!stated.count(parts[name]))
+                    if (const std::vector<Sum>& bounds = under(name); !bounds.empty()) {
+                        factor = added(bounds.front(), number(1), -1);
+                        any = true;
+                    }
+                auto next = factor ? multiplied(product, *factor) : std::nullopt;
+                if (!next) return out;
+                product = *next;
+            }
+            most = added(*most, product, 1);
+            if (!most) return out;
+        }
+        if (any)
+            if (auto one = added(*most, number(1), 1)) out.push_back(*one);
         return out;
     }
 
