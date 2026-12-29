@@ -91,14 +91,29 @@ namespace cajeta {
                     while (i < src.size() && std::isspace((unsigned char) src[i])) ++i;
                 }
                 if (i < src.size() && src[i] == '(') {
-                    std::size_t close = src.find(')', i);
+                    // The list's own close: a parameter's annotation may hold parentheses (`@Extent(n * m)`).
+                    std::size_t close = std::string::npos;
+                    int open = 0;
+                    for (std::size_t j = i; j < src.size(); ++j) {
+                        if (src[j] == '(') ++open;
+                        else if (src[j] == ')' && --open == 0) { close = j; break; }
+                    }
                     if (close == std::string::npos) return {};
                     std::vector<std::string> types;
                     for (auto& p : splitTopLevel(src.substr(i + 1, close - i - 1))) {
                         std::string decl = trimmed(p);
                         while (!decl.empty() && decl[0] == '@') {
-                            std::size_t sp = decl.find(' ');
-                            decl = sp == std::string::npos ? std::string() : trimmed(decl.substr(sp));
+                            std::size_t end = 1;
+                            while (end < decl.size() && (std::isalnum((unsigned char) decl[end]) || decl[end] == '_' || decl[end] == '.'))
+                                ++end;
+                            if (end < decl.size() && decl[end] == '(') {
+                                int inside = 0;
+                                for (; end < decl.size(); ++end) {
+                                    if (decl[end] == '(') ++inside;
+                                    else if (decl[end] == ')' && --inside == 0) { ++end; break; }
+                                }
+                            }
+                            decl = trimmed(decl.substr(end));
                         }
                         if (decl.rfind("final ", 0) == 0) decl = trimmed(decl.substr(6));
                         std::size_t sp = decl.find_last_of(" \t");
