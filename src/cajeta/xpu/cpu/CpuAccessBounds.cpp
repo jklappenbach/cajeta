@@ -396,6 +396,14 @@ public:
             }
         for (const Group& g : groups) check(g);
         for (const Run& r : runs) checkRun(r);
+        // How many checks each buffer argument was left with, for whoever reads the build.
+        std::map<unsigned, unsigned> kept;
+        for (const Group& g : groups)
+            if (auto* arg = dyn_cast_or_null<Argument>(g.first.fork || g.first.kept || g.first.lanes || g.first.handle
+                                                           ? nullptr : owner(g.first.at));
+                arg && !itemSlots(arg))
+                ++kept[arg->getArgNo()];
+        for (auto& [arg, n] : kept) f.addFnAttr("cajeta.xpu.checks." + std::to_string(arg), std::to_string(n));
         if (record) {
             cast<Instruction>(lengths)->eraseFromParent();
             reportAtReturns();
@@ -464,7 +472,30 @@ public:
             slot->setMetadata("cajeta.xpu.shown", MDNode::get(f.getContext(), {}));
             ++shown;
         }
-        // A buffer whose every access is shown under the extent the kernel states of it (kernel-buffer-extents 5).
+        showExtentsHeld(all, fam, told);
+        if (noted && !arrays.empty())
+            errs() << "[access-bounds] " << f.getName() << ": " << shown << " of " << arrays.size() << " own arrays shown when built\n";
+        return shown;
+    }
+
+    // Marks each buffer argument whose every access is shown under the extent the kernel states of it
+    // (kernel-buffer-extents 5), and gives how many.
+    unsigned showExtents() {
+        SmallVector<Access, 64> all;
+        const bool said = noted;
+        noted = false;
+        for (Instruction& in : instructions(f))
+            if (!isa<IntrinsicInst>(in) || !isMaskedLoadOrStore(cast<IntrinsicInst>(&in))) collect(in, all);
+        noted = said;
+        PassBuilder pb;
+        LoopAnalysisManager lam; FunctionAnalysisManager fam; CGSCCAnalysisManager cam; ModuleAnalysisManager mam;
+        pb.registerModuleAnalyses(mam); pb.registerCGSCCAnalyses(cam); pb.registerFunctionAnalyses(fam);
+        pb.registerLoopAnalyses(lam); pb.crossRegisterProxies(lam, fam, cam, mam);
+        const char* why = std::getenv("CAJETA_XPU_CPU_BOUNDS_WHY");
+        return showExtentsHeld(all, fam, why && f.getName().contains(why));
+    }
+
+    unsigned showExtentsHeld(ArrayRef<Access> all, FunctionAnalysisManager& fam, bool told) {
         ExtentProof proof(f, fam.getResult<DominatorTreeAnalysis>(f), fam.getResult<LoopAnalysis>(f),
                           fam.getResult<ScalarEvolutionAnalysis>(f));
         std::map<Argument*, bool> buffers;
@@ -476,14 +507,14 @@ public:
             it->second = !a.mask && proof.shows(a.in, a.at, a.bytes, arg);
             if (told && !it->second) errs() << "[extent-left] argument " << arg->getArgNo() << ": " << *a.in << "\n";
         }
+        unsigned shown = 0;
         for (auto& [arg, ok] : buffers) {
             if (ok) f.addFnAttr("cajeta.xpu.extent.shown." + std::to_string(arg->getArgNo()));
+            shown += ok;
             if (noted)
                 errs() << "[access-bounds] " << f.getName() << ": argument " << arg->getArgNo()
                        << (ok ? " is shown under its stated extent" : " is not shown under its stated extent") << "\n";
         }
-        if (noted && !arrays.empty())
-            errs() << "[access-bounds] " << f.getName() << ": " << shown << " of " << arrays.size() << " own arrays shown when built\n";
         return shown;
     }
 
@@ -1639,6 +1670,11 @@ unsigned showOwnArrays(Function& wrapper, unsigned realArgs, unsigned blockSizes
     return AccessBounds(wrapper, realArgs, blockSizes, mostItems, trap, /*ownMemory=*/true, note).showArrays();
 }
 
+unsigned showStatedExtents(Function& kernel) {
+    static const bool note = std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE") != nullptr;
+    return AccessBounds(kernel, (unsigned) kernel.arg_size(), 0, 0, /*trap=*/false, /*ownMemory=*/true, note).showExtents();
+}
+
 unsigned deviceBlockItems(const Function& kernel) {
     if (!kernel.hasFnAttribute("amdgpu-flat-work-group-size")) return 0;
     StringRef range = kernel.getFnAttribute("amdgpu-flat-work-group-size").getValueAsString();
@@ -1682,7 +1718,10 @@ Function* checkDeviceKernel(Function& kernel, unsigned& unnamed) {
     for (unsigned k = 0; k < own; ++k) {
         made->getArg(k)->takeName(kernel.getArg(k));
         kernel.getArg(k)->replaceAllUsesWith(made->getArg(k));
-        if (k < 64 && ((mask >> k) & 1)) lengths[k] = made->getArg(next++);
+        if (k < 64 && ((mask >> k) & 1)) {
+            lengths[k] = made->getArg(next++);
+            lengths[k]->setName("bytes." + Twine(k));
+        }
     }
     kernel.replaceAllUsesWith(made);
     kernel.eraseFromParent();

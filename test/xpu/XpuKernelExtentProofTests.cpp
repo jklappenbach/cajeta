@@ -5,6 +5,8 @@
 //
 
 #include "gtest/gtest.h"
+#include "../PortableEnv.h"
+#include "XpuDeviceTestUtil.h"
 
 #include "../jit/JitTestHelper.h"
 
@@ -20,7 +22,11 @@
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <sstream>
+#include <unistd.h>
 #include <string>
 #include <vector>
 #include "KernelLoweringProbe.h"
@@ -414,4 +420,99 @@ TEST_F(XpuKernelExtentProof, aStridedIndexNeedsNoCheck) {
     EXPECT_GT(checksOn("stridedLoose", 1), 0u);
     EXPECT_EQ(run("stridedLooseSum"), kRefused);
     EXPECT_EQ(run("stridedOfNone"), 0);
+}
+
+namespace {
+
+// The hip build of the kernels above with the device checks asked for, and its device code as built.
+struct OnHip {
+    std::unique_ptr<CajetaJit> jit;
+    std::string code;
+};
+
+OnHip& onHip() {
+    static OnHip made;
+    if (made.jit) return made;
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("cajeta_extent_hip_" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+    setenv("CAJETA_XPU_GPU_CHECKS", "1", 1);
+    setenv("CAJETA_XPU_DUMP_BC", dir.string().c_str(), 1);
+    CajetaJit::Options o;
+    o.xpuBackends = {cajeta::xpu::Backend::Amdgpu};
+    made.jit = CajetaJit::compile(kRows, "test.M", o);
+    unsetenv("CAJETA_XPU_DUMP_BC");
+    unsetenv("CAJETA_XPU_GPU_CHECKS");
+    for (auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().string().find(".post.ll") == std::string::npos) continue;
+        std::ifstream in(entry.path());
+        std::stringstream all;
+        all << in.rdbuf();
+        made.code += all.str();
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    return made;
+}
+
+// How many checks the device code of `kernel` was left with on its argument `argument`, as its build recorded
+// them; -1 when the kernel is not in the code.
+int checksOnDevice(const std::string& kernel, unsigned argument) {
+    const std::string& code = onHip().code;
+    for (size_t at = code.find("\ndefine "); at != std::string::npos; at = code.find("\ndefine ", at + 1)) {
+        const size_t line = code.find('\n', at + 1);
+        const size_t named = code.find(kernel, at);
+        if (named == std::string::npos || named > line) continue;
+        const char after = code[named + kernel.size()];
+        if (after != '(' && after != '"') continue;
+        const size_t group = code.rfind(" #", line);
+        if (group == std::string::npos || group < at) return -1;
+        const std::string number = code.substr(group + 2, code.find(' ', group + 2) - group - 2);
+        // Each module's groups follow its functions, so the first one after this function is its own.
+        const size_t attrs = code.find("\nattributes #" + number + " = {", line);
+        if (attrs == std::string::npos) return -1;
+        const std::string all = code.substr(attrs, code.find('\n', attrs + 1) - attrs);
+        const std::string key = "\"cajeta.xpu.checks." + std::to_string(argument) + "\"=\"";
+        const size_t found = all.find(key);
+        return found == std::string::npos ? 0 : std::stoi(all.substr(found + key.size()));
+    }
+    return -1;
+}
+
+template <typename... A> int32_t onDevice(const char* name, A... a) {
+    return onHip().jit->lookup<int32_t (*)(A...)>(name)(a...);
+}
+
+// What a device's refusal reads as through the launchers above: it names the kernel and no argument.
+const int32_t kRefusedAtSync = -9;
+
+} // namespace
+
+// 4.1 on the device: the three forms, shown, with no check on the stated buffer in the device code.
+TEST(XpuKernelExtentProofOnHip, theThreeFormsNeedNoCheckOnTheDevice) {
+    CAJETA_SKIP_IF_NO_HIP();
+    ASSERT_NE(onHip().jit, nullptr);
+    for (const char* kernel : {"tested", "looped", "signedBoth", "reordered", "pooled", "strided"}) {
+        EXPECT_EQ(checksOnDevice(kernel, 1), 0) << kernel;
+        EXPECT_GT(checksOnDevice(kernel, 0), 0) << kernel << ": the output buffer states nothing and stays checked";
+    }
+    EXPECT_EQ(onDevice("testedAt", uint32_t(2), uint32_t(4)), 59);
+    EXPECT_EQ(onDevice("loopedSum"), (45 + 59) * 15 / 2);
+    EXPECT_EQ(onDevice("signedBothAt", int32_t(2), int32_t(4)), 59);
+    EXPECT_EQ(onDevice("pooledWith", int32_t(1)), 18);
+    EXPECT_EQ(onDevice("stridedSum", int64_t(15), uint32_t(5)), 2 + 5 + 8 + 11 + 14);
+}
+
+// Their twins stay checked and raise at the sync. Each overrun is inside the buffer it is made on.
+TEST(XpuKernelExtentProofOnHip, theTwinsStayCheckedOnTheDevice) {
+    CAJETA_SKIP_IF_NO_HIP();
+    ASSERT_NE(onHip().jit, nullptr);
+    for (const char* kernel : {"loose", "signedAbove", "signedIndex", "computed", "pooledUntested", "pooledByAnother",
+                               "stridedLoose", "mixed"})
+        EXPECT_GT(checksOnDevice(kernel, 1), 0) << kernel;
+    EXPECT_EQ(onDevice("looseAt", uint32_t(2), uint32_t(4)), 59);
+    EXPECT_EQ(onDevice("looseAt", uint32_t(3), uint32_t(0)), kRefusedAtSync);
+    EXPECT_EQ(onDevice("looseAt", uint32_t(2), uint32_t(4)), 59);
+    EXPECT_EQ(onDevice("stridedLooseSum"), kRefusedAtSync);
+    EXPECT_EQ(onDevice("mixedAt", uint32_t(60)), kRefusedAtSync);
+    EXPECT_EQ(onDevice("mixedAt", uint32_t(0)), (3 * 3 + 1) * 5 + 2);
 }

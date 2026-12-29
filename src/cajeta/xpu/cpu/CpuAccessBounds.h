@@ -26,6 +26,11 @@ namespace cajeta::xpu::cpu {
     unsigned checkBufferAccesses(llvm::Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems,
                                  bool trap, bool ownMemory, uint64_t arrayArgs = 0, uint64_t wordArgs = 0);
 
+    // Marks, as `cajeta.xpu.extent.shown.<argument>`, each buffer argument of `kernel` whose every access is
+    // shown under the extent the kernel states of it. `kernel` is scalar code with its helpers inlined and its
+    // locals values. Gives how many were marked.
+    unsigned showStatedExtents(llvm::Function& kernel);
+
     // A device kernel, after it is optimized. It is replaced by one that takes, after its own parameters, the
     // bytes of each buffer (the parameters deviceLengthMask names, in order), the address of the process's
     // fault record and a tag for this kernel, and that checks every access to a buffer and to its own shared and
