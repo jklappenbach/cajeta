@@ -3559,7 +3559,7 @@ private:
                     llvm::Value* dIdx = lowerExpr(dIdxExpr);
                     if (dIdx->getType() != i32)
                         dIdx = builder.CreateIntCast(dIdx, i32,
-                                                     indexSigned(dIdxExpr));
+                                                     exprSigned(dIdxExpr));
                     llvm::Value* handle = target.bufferArrayElement(
                         builder, mod, fn, bab->second.binding,
                         bufferArrayBases[arrId->getTextValue()],
@@ -3568,7 +3568,7 @@ private:
                     llvm::Value* eIdx = lowerExpr(eIdxExpr);
                     if (eIdx->getType() != i64)
                         eIdx = builder.CreateIntCast(eIdx, i64,
-                                                     indexSigned(eIdxExpr));
+                                                     exprSigned(eIdxExpr));
                     llvm::Value* addr = target.bufferElementPtr(
                         builder, mod, handle, bab->second.elemTy, eIdx);
                     return {addr, bab->second.elemTy};
@@ -3592,7 +3592,7 @@ private:
             llvm::Type* i64 = llvm::Type::getInt64Ty(ctx);
             if (idx->getType() != i64)
                 idx = builder.CreateIntCast(idx, i64,
-                                            indexSigned(exprChild(ai, 1)));
+                                            exprSigned(exprChild(ai, 1)));
             idx = maybeSwizzle(as->second.first, idx);
             llvm::Value* zero = llvm::ConstantInt::get(i64, 0);
             llvm::Value* addr = builder.CreateGEP(
@@ -3608,7 +3608,7 @@ private:
         llvm::Value* idx = lowerExpr(idxExpr);
         if (idx->getType() != llvm::Type::getInt64Ty(ctx)) {
             idx = builder.CreateIntCast(idx, llvm::Type::getInt64Ty(ctx),
-                                        indexSigned(idxExpr));
+                                        exprSigned(idxExpr));
         }
         idx = maybeSwizzle(bv->second, idx);
         llvm::Value* addr = target.bufferElementPtr(
@@ -3643,7 +3643,7 @@ private:
             llvm::Value* idx = lowerExpr(params[0].expression);
             if (idx->getType() != llvm::Type::getInt64Ty(ctx))
                 idx = builder.CreateIntCast(idx, llvm::Type::getInt64Ty(ctx),
-                                            indexSigned(params[0].expression));
+                                            exprSigned(params[0].expression));
             target.prefetch(builder, mod, bufferBase(recv), bufferElems[recv], idx);
             return llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx), 0);
         }
@@ -3656,7 +3656,7 @@ private:
                 llvm::Value* v = lowerExpr(e);
                 if (v->getType() != llvm::Type::getInt64Ty(ctx))
                     v = builder.CreateIntCast(
-                        v, llvm::Type::getInt64Ty(ctx), indexSigned(e));
+                        v, llvm::Type::getInt64Ty(ctx), exprSigned(e));
                 return v;
             };
             // `align: A` (kernel-load-alignment spec 3): a trailing labelled
@@ -4318,7 +4318,7 @@ private:
             llvm::Type* i64 = llvm::Type::getInt64Ty(ctx);
             if (idx->getType() != i64)
                 idx = builder.CreateIntCast(idx, i64,
-                                            indexSigned(args[0].expression));
+                                            exprSigned(args[0].expression));
             llvm::Value* ptr = target.bufferElementPtr(builder, mod,
                                                        bufferBase(recv),
                                                        elemTy, idx);
@@ -8944,8 +8944,8 @@ private:
         llvm::Value* l = lowerExpr(le);
         llvm::Value* r = lowerExpr(re);
         // The LHS drives the operation's signedness, so an unsigned `i >> 2`
-        // stays a logical shift.
-        bool sign = exprSigned(le);
+        // stays a logical shift. A literal on the left has no reading of its own: `5 < u` is the right's.
+        bool sign = std::dynamic_pointer_cast<IntegerLiteralExpression>(le) ? exprSigned(re) : exprSigned(le);
         return applyBinOp(op, l, r, sign,
                           l->getType()->isFloatingPointTy() ||
                           r->getType()->isFloatingPointTy());
@@ -9396,8 +9396,16 @@ private:
         }
         // Composite forms: a computed value is signed if either operand is, else
         // `(a-b) < 0` lowers to an always-false ICmpULT and `sum >> k` to LShr.
-        if (auto bin = std::dynamic_pointer_cast<BinaryOpExpression>(e))
-            return exprSigned(exprChild(bin, 0)) || exprSigned(exprChild(bin, 1));
+        // A literal takes the other operand's reading, as on the host: `u + 1` is unsigned where `u` is.
+        if (auto bin = std::dynamic_pointer_cast<BinaryOpExpression>(e)) {
+            ExpressionPtr l = exprChild(bin, 0), r = exprChild(bin, 1);
+            const bool leftLiteral = std::dynamic_pointer_cast<IntegerLiteralExpression>(l) != nullptr;
+            const bool rightLiteral = std::dynamic_pointer_cast<IntegerLiteralExpression>(r) != nullptr;
+            if (leftLiteral && rightLiteral) return true;
+            if (leftLiteral) return exprSigned(r);
+            if (rightLiteral) return exprSigned(l);
+            return exprSigned(l) || exprSigned(r);
+        }
         if (auto pre = std::dynamic_pointer_cast<PrefixExpression>(e))
             return exprSigned(exprChild(pre, 0));
         // A cast to a whole-number type is what it was cast to, as on the host: `(uint32) v >> 4` shifts zeros in.
@@ -9410,20 +9418,6 @@ private:
         }
         // Unknown leaf (call, ternary): signed is the language default.
         return true;
-    }
-
-    // Whether an index is widened as a signed number. As exprSigned, but a literal takes the other operand's
-    // reading, as on the host, where `u + 1` widens with zeros.
-    bool indexSigned(const ExpressionPtr& e) {
-        auto bin = std::dynamic_pointer_cast<BinaryOpExpression>(e);
-        if (!bin) return exprSigned(e);
-        ExpressionPtr l = exprChild(bin, 0), r = exprChild(bin, 1);
-        const bool leftLiteral = std::dynamic_pointer_cast<IntegerLiteralExpression>(l) != nullptr;
-        const bool rightLiteral = std::dynamic_pointer_cast<IntegerLiteralExpression>(r) != nullptr;
-        if (leftLiteral && rightLiteral) return true;
-        if (leftLiteral) return indexSigned(r);
-        if (rightLiteral) return indexSigned(l);
-        return indexSigned(l) || indexSigned(r);
     }
 
     // The method a static or helper call names: a @Device helper by the rule

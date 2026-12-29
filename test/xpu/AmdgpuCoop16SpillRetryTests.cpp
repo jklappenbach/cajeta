@@ -118,7 +118,7 @@ public final class M {
             int64 kbh = kb + (int64) aHalf;
             int64 blk = kbh >> 3;
             int32 gq = (int32) (kbh & 7L);
-            int64 ro = ((int64) (to * 128 + aRow)) * rowWords
+            int64 ro = ((int64) (int32) (to * 128 + aRow)) * rowWords
                 + blk * 36L;
             Vector<int32,4> hw = packed.vload<4>(ro);
             int32 h0 = hw[0];
@@ -146,7 +146,7 @@ public final class M {
             int32 nib = (gq & 1) * 4;
             Vector<int32,8> qw = packed.vload<8>(ro + 4L
                 + (int64) (rg * 8));
-            int64 aBase = (int64) aRow * 72L + (int64) (32 * aHalf);
+            int64 aBase = (int64) aRow * 72L + (int64) (int32) (32 * aHalf);
             int32 e = 0;
             while (e < 8) {
                 int32 w = qw[e];
@@ -162,7 +162,7 @@ public final class M {
             int32 hs2 = 0;
             while (hs2 < 2) {
                 int64 sBase = (int64) lane * 72L + (int64) (32 * hs2);
-                int64 xBase = ((int64) (tt * 256 + lane)) * cols
+                int64 xBase = ((int64) (int32) (tt * 256 + lane)) * cols
                     + (kb + (int64) hs2) * 32L;
                 int32 jj = 0;
                 while (jj < 32) {
@@ -251,6 +251,8 @@ TEST(AmdgpuCoop16SpillRetryTests, withTheWideLoadOffTheFragmentLoadsByElement) {
     EXPECT_EQ(countOf(L.ir, "cm.ld16"), 0u) << L.ir;
 }
 
+// kN256 widens its row and column bases as signed, `(int64) (int32) (...)`: read unsigned, as a literal beside
+// an unsigned value now is, the kernel no longer spills with the wide loads and there is nothing to re-lower.
 TEST(AmdgpuCoop16SpillRetryTests, aKernelTheWideLoadsSpillIsReloweredWithoutThem) {
     CAJETA_SKIP_IF_NO_HIP();
     cajeta::Compiler compiler;
