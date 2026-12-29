@@ -1,4 +1,5 @@
 #include "CpuAccessBounds.h"
+#include "ExtentProof.h"
 
 #include "cajeta/xpu/core/DeclarationCheck.h"
 #include "cajeta/xpu/core/KernelExtent.h"
@@ -463,6 +464,24 @@ public:
             slot->setMetadata("cajeta.xpu.shown", MDNode::get(f.getContext(), {}));
             ++shown;
         }
+        // A buffer whose every access is shown under the extent the kernel states of it (kernel-buffer-extents 5).
+        ExtentProof proof(f, fam.getResult<DominatorTreeAnalysis>(f), fam.getResult<LoopAnalysis>(f),
+                          fam.getResult<ScalarEvolutionAnalysis>(f));
+        std::map<Argument*, bool> buffers;
+        for (const Access& a : all) {
+            auto* arg = dyn_cast_or_null<Argument>(a.fork || a.kept || a.lanes || a.handle ? nullptr : owner(a.at));
+            if (!arg || !f.hasFnAttribute("cajeta.xpu.extent." + std::to_string(arg->getArgNo()))) continue;
+            auto [it, fresh] = buffers.try_emplace(arg, reachedOnlyByAccesses(arg));
+            if (!it->second) continue;
+            it->second = !a.mask && proof.shows(a.in, a.at, a.bytes, arg);
+            if (told && !it->second) errs() << "[extent-left] argument " << arg->getArgNo() << ": " << *a.in << "\n";
+        }
+        for (auto& [arg, ok] : buffers) {
+            if (ok) f.addFnAttr("cajeta.xpu.extent.shown." + std::to_string(arg->getArgNo()));
+            if (noted)
+                errs() << "[access-bounds] " << f.getName() << ": argument " << arg->getArgNo()
+                       << (ok ? " is shown under its stated extent" : " is not shown under its stated extent") << "\n";
+        }
         if (noted && !arrays.empty())
             errs() << "[access-bounds] " << f.getName() << ": " << shown << " of " << arrays.size() << " own arrays shown when built\n";
         return shown;
@@ -474,7 +493,7 @@ public:
 
     // Whether every use of `slot` is the address of a load, a store or a fill or copy of fixed length, through
     // offsets and casts alone. A masked access, a choice between pointers or a call leaves the array checked.
-    bool reachedOnlyByAccesses(AllocaInst* slot) {
+    bool reachedOnlyByAccesses(Value* slot) {
         SmallVector<Value*, 16> work{slot};
         SmallPtrSet<Value*, 16> seen;
         while (!work.empty()) {
@@ -1184,6 +1203,9 @@ private:
     // Memory that needs no check: the fission's own slots, one of a scalar a work item, which it reaches by the
     // item's number alone, and an array every access to which was shown inside it before the loops were vectorized.
     static bool itemSlots(const Value* base) {
+        // A buffer every access to which was shown under its stated extent.
+        if (auto* arg = dyn_cast<Argument>(base))
+            return arg->getParent()->hasFnAttribute("cajeta.xpu.extent.shown." + std::to_string(arg->getArgNo()));
         auto* slot = dyn_cast<AllocaInst>(base);
         if (!slot) return false;
         if (slot->getMetadata("cajeta.xpu.shown")) return true;

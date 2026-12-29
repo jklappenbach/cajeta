@@ -95,7 +95,8 @@ unsigned mostItemsOf(Method& method) {
 }
 
 // The step that shows a kernel's own arrays safe before its loops are vectorized, or none with checks off.
-std::function<void(llvm::Function&)> ownArrayProof(Method& method, unsigned nReal) {
+std::function<void(llvm::Function&)> ownArrayProof(const MethodPtr& kernel, unsigned nReal) {
+    Method& method = *kernel;
     BoundsCheck mode = BoundsCheck::On;
     if (auto owner = method.getModule()) mode = owner->getFlags().bounds;
     if (mode == BoundsCheck::Off || std::getenv("CAJETA_XPU_CPU_NO_CHECKS") || std::getenv("CAJETA_XPU_CPU_NO_OWN_CHECKS")
@@ -103,7 +104,10 @@ std::function<void(llvm::Function&)> ownArrayProof(Method& method, unsigned nRea
         return {};
     const unsigned most = mostItemsOf(method);
     const bool trap = mode == BoundsCheck::Trap;
-    return [=](llvm::Function& wrapper) { showOwnArrays(wrapper, nReal, nReal + 3, most, trap); };
+    return [=](llvm::Function& wrapper) {
+        stateExtents(wrapper, kernel);
+        showOwnArrays(wrapper, nReal, nReal + 3, most, trap);
+    };
 }
 
 // Runs vectorizeFunction under the deadline (see cpuVectorizeDeadlineMs).
@@ -2585,7 +2589,7 @@ void foldWaveVariants(llvm::Function& f) {
                             fprintf(stderr, "[vectorize-begin] %s instrs=%u wi=%u blocks=%u wave=%d\n",
                                     entryName.c_str(), instrs, wi, wiBlocks, waveKernel ? 1 : 0);
                         const auto t0 = std::chrono::steady_clock::now();
-                        vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX, ownArrayProof(*method, nReal));
+                        vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX, ownArrayProof(method, nReal));
                         restoreScalarExp(*wrapper);
                         restoreScalarHalfQuads(*wrapper);
                         restoreScalarHalf(*wrapper);
@@ -2787,7 +2791,7 @@ void foldWaveVariants(llvm::Function& f) {
                         fprintf(stderr, "[vectorize-begin] %s instrs=%u wi=%u blocks=%u wave=%d\n",
                                 entryName.c_str(), instrs, wi, wiBlocks, waveKernel ? 1 : 0);
                     const auto t0 = std::chrono::steady_clock::now();
-                    vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX, ownArrayProof(*method, nReal));
+                    vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX, ownArrayProof(method, nReal));
                         restoreScalarExp(*wrapper);
                         restoreScalarHalfQuads(*wrapper);
                         restoreScalarHalf(*wrapper);

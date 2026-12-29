@@ -1,0 +1,417 @@
+//
+// XpuKernelExtentProofTests — an index shown under a buffer's stated extent needs no check (kernel-buffer-extents
+// spec §4, §5). Each form has the case that is shown, with the block holding no check on the buffer and the
+// results right, and the cases that must not be: off by one, a sign not tested, a size the kernel computed.
+//
+
+#include "gtest/gtest.h"
+
+#include "../jit/JitTestHelper.h"
+
+#include "cajeta/xpu/core/XpuAttributes.h"
+#include "cajeta/xpu/cpu/CpuRegistration.h"
+
+#include "cajeta/compile/Compiler.h"
+#include "cajeta/compile/CajetaModule.h"
+#include "cajeta/type/CajetaClass.h"
+#include "cajeta/method/Method.h"
+
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+#include "KernelLoweringProbe.h"
+
+using cajeta::Compiler;
+using cajeta::MethodPtr;
+using cajeta_test::CajetaJit;
+
+namespace {
+
+using cajeta::xpu::probe::compileForInspection;
+
+// Kernels that read `x`, their second argument, at a row-major index, and their launches. `x` is always
+// larger than what is stated of it, so that an index past the extent is still inside the buffer.
+const char* kRows = R"CJ(package test;
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.XpuLaunchException;
+public class M {
+    @Kernel public static void tested(KernelBuffer<int32> out, @Extent(n * h * w) KernelBuffer<int32> x,
+                                      uint32 n, uint32 h, uint32 w, uint32 i, uint32 j) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) { if (i < h && j < w) { out[p] = x[(p * h + i) * w + j]; } }
+    }
+    @Kernel public static void looped(KernelBuffer<int32> out, @Extent(n * h * w) KernelBuffer<int32> x,
+                                      uint32 n, uint32 h, uint32 w) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) {
+            int32 acc = 0;
+            uint32 i = 0;
+            while (i < h) {
+                uint32 j = 0;
+                while (j < w) { acc = acc + x[(p * h + i) * w + j]; j = j + 1; }
+                i = i + 1;
+            }
+            out[p] = acc;
+        }
+    }
+    @Kernel public static void loose(KernelBuffer<int32> out, @Extent(n * h * w) KernelBuffer<int32> x,
+                                     uint32 n, uint32 h, uint32 w, uint32 i, uint32 j) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) { if (i <= h && j < w) { out[p] = x[(p * h + i) * w + j]; } }
+    }
+    @Kernel public static void signedBoth(KernelBuffer<int32> out, @Extent(n * h * w) KernelBuffer<int32> x,
+                                          uint32 n, uint32 h, uint32 w, int32 i, int32 j) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) {
+            if (i >= 0 && i < (int32) h && j >= 0 && j < (int32) w) {
+                uint32 xi = (p * h + (uint32) i) * w + (uint32) j;
+                out[p] = x[xi];
+            }
+        }
+    }
+    @Kernel public static void signedIndex(KernelBuffer<int32> out, @Extent(n * h * w) KernelBuffer<int32> x,
+                                           uint32 n, uint32 h, uint32 w, int32 i, int32 j) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) {
+            if (i >= 0 && i < (int32) h && j >= 0 && j < (int32) w) {
+                int32 xi = (int32) ((p * h + (uint32) i) * w + (uint32) j);
+                out[p] = x[xi];
+            }
+        }
+    }
+    @Kernel public static void signedAbove(KernelBuffer<int32> out, @Extent(n * h * w) KernelBuffer<int32> x,
+                                           uint32 n, uint32 h, uint32 w, int32 i, int32 j) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) {
+            if (i < (int32) h && j >= 0 && j < (int32) w) {
+                uint32 xi = (p * h + (uint32) i) * w + (uint32) j;
+                out[p] = x[xi];
+            }
+        }
+    }
+    @Kernel public static void reordered(KernelBuffer<int32> out, @Extent(w * n * h) KernelBuffer<int32> x,
+                                         uint32 n, uint32 h, uint32 w, uint32 i, uint32 j) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) { if (i < h && j < w) { out[p] = x[(p * h + i) * w + j]; } }
+    }
+    @Kernel public static void computed(KernelBuffer<int32> out, @Extent(n * h * w) KernelBuffer<int32> x,
+                                        uint32 n, uint32 h, uint32 w, uint32 i, uint32 j) {
+        uint32 p = KernelThread.globalIdX();
+        uint32 w2 = (w * 2) / 2;
+        if (p < n) { if (i < h && j < w2) { out[p] = x[(p * h + i) * w + j]; } }
+    }
+    @Kernel public static void mixed(KernelBuffer<int32> out, @Extent(n * h * w) KernelBuffer<int32> x,
+                                     uint32 n, uint32 h, uint32 w, uint32 i, uint32 j, uint32 other) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) { if (i < h && j < w) { out[p] = x[(p * h + i) * w + j] + x[other]; } }
+    }
+
+    // Shaped like the library's pooling: the item's counter is taken apart by `/` and `%`.
+    @Kernel public static void pooled(KernelBuffer<int32> out, @Extent(n * c * h * wd) KernelBuffer<int32> x,
+                                      uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < n * c * oh * ow) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 p = q / oh;
+            int32 ih = (int32) y - pad;
+            int32 iw = (int32) xx - pad;
+            if (ih >= 0 && ih < (int32) h && iw >= 0 && iw < (int32) wd) {
+                uint32 xi = (p * h + (uint32) ih) * wd + (uint32) iw;
+                out[t] = x[xi];
+            }
+        }
+    }
+    @Kernel public static void pooledUntested(KernelBuffer<int32> out, @Extent(n * c * h * wd) KernelBuffer<int32> x,
+                                              uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        uint32 xx = t % ow;
+        uint32 q = t / ow;
+        uint32 y = q % oh;
+        uint32 p = q / oh;
+        int32 ih = (int32) y - pad;
+        int32 iw = (int32) xx - pad;
+        if (ih >= 0 && ih < (int32) h && iw >= 0 && iw < (int32) wd) {
+            uint32 xi = (p * h + (uint32) ih) * wd + (uint32) iw;
+            out[t] = x[xi];
+        }
+    }
+    @Kernel public static void pooledByAnother(KernelBuffer<int32> out, @Extent(n * c * h * wd) KernelBuffer<int32> x,
+                                               uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < n * c * oh * ow) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 p = q / h;
+            int32 ih = (int32) y - pad;
+            int32 iw = (int32) xx - pad;
+            if (ih >= 0 && ih < (int32) h && iw >= 0 && iw < (int32) wd) {
+                uint32 xi = (p * h + (uint32) ih) * wd + (uint32) iw;
+                out[t] = x[xi];
+            }
+        }
+    }
+    // Every `p0`-th element from `p1`, `len` of them.
+    @Kernel public static void strided(KernelBuffer<int32> out, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
+                                       uint32 p0, uint32 p1, uint32 len) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0) {
+            int32 acc = 0;
+            uint32 i = 0;
+            while (i < len) { acc = acc + x[p1 + i * p0]; i = i + 1; }
+            out[0] = acc;
+        }
+    }
+    @Kernel public static void stridedLoose(KernelBuffer<int32> out, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
+                                            uint32 p0, uint32 p1, uint32 len) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0) {
+            int32 acc = 0;
+            uint32 i = 0;
+            while (i <= len) { acc = acc + x[p1 + i * p0]; i = i + 1; }
+            out[0] = acc;
+        }
+    }
+
+    static int32 said(XpuLaunchException e, String a, String b, String c) {
+        String m = e.getMessage();
+        System.stderr.println(m);
+        int32 r = 1;
+        if (m.contains(a)) { r = r + 2; }
+        if (m.contains(b)) { r = r + 4; }
+        if (m.contains(c)) { r = r + 8; }
+        return r;
+    }
+    /** A buffer of `count` elements, element e holding e. */
+    static #KernelBuffer<int32> counting(int64 count) {
+        int32[] v = heap int32[count];
+        for (int64 e = 0; e < count; ++e) { v[e] = (int32) e; }
+        KernelBuffer<int32> b = heap KernelBuffer<int32>((uint64) count);
+        b.upload(v);
+        return #b;
+    }
+    static int32 last(KernelBuffer<int32> out) {
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[3];
+    }
+
+    // n = 4 planes of h = 3 by w = 5: 60 stated, of a buffer of 80. Each launch gives the last plane's value.
+    public static int32 testedAt(uint32 i, uint32 j) {
+        KernelBuffer<int32> x #= M.counting(80);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { tested.launch(s, grid: [1], block: [4])(out, x, 4, 3, 5, i, j); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "'tested'"); }
+        return M.last(out);
+    }
+    public static int32 loopedSum() {
+        KernelBuffer<int32> x #= M.counting(80);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { looped.launch(s, grid: [1], block: [4])(out, x, 4, 3, 5); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "'looped'"); }
+        return M.last(out);
+    }
+    public static int32 looseAt(uint32 i, uint32 j) {
+        KernelBuffer<int32> x #= M.counting(80);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { loose.launch(s, grid: [1], block: [4])(out, x, 4, 3, 5, i, j); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "'loose'"); }
+        return M.last(out);
+    }
+    public static int32 signedBothAt(int32 i, int32 j) {
+        KernelBuffer<int32> x #= M.counting(80);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { signedBoth.launch(s, grid: [1], block: [4])(out, x, 4, 3, 5, i, j); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "'signedBoth'"); }
+        return M.last(out);
+    }
+    public static int32 signedAboveAt(int32 i, int32 j) {
+        KernelBuffer<int32> x #= M.counting(80);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { signedAbove.launch(s, grid: [1], block: [4])(out, x, 4, 3, 5, i, j); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "'signedAbove'"); }
+        return M.last(out);
+    }
+    // n = 1, c = 2 planes of h = 3 by wd = 4: 24 stated, of a buffer of 40. Gives out's last element.
+    public static int32 pooledWith(int32 pad) {
+        KernelBuffer<int32> x #= M.counting(40);
+        KernelBuffer<int32> out #= M.counting(24);
+        KernelStream s #= KernelStream.current();
+        try { pooled.launch(s, grid: [1], block: [24])(out, x, 1, 2, 3, 4, 3, 4, pad); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "'pooled'"); }
+        int32[] v = heap int32[24];
+        out.download(v);
+        return v[23];
+    }
+    // 2, 5, 8, 11, 14 of a buffer of `have`: the extent is 15.
+    public static int32 stridedSum(int64 have, uint32 len) {
+        KernelBuffer<int32> x #= M.counting(have);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { strided.launch(s, grid: [1], block: [1])(out, x, 3, 2, len); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "parameter 'x'", "@Extent", "'strided'"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
+    }
+    public static int32 stridedLooseSum() {
+        KernelBuffer<int32> x #= M.counting(32);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { stridedLoose.launch(s, grid: [1], block: [1])(out, x, 3, 2, 5); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "'stridedLoose'"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
+    }
+    // No elements at all: a stride of 3 from 0 and a count of zero state 0 - 3 + 1, taken as none.
+    public static int32 stridedOfNone() {
+        KernelBuffer<int32> whole #= M.counting(8);
+        KernelBuffer<int32> x #= whole.slice((uint64) 4, (uint64) 0);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { strided.launch(s, grid: [1], block: [1])(out, x, 3, 0, 0); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "parameter 'x'", "@Extent", "'strided'"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
+    }
+    public static int32 mixedAt(uint32 other) {
+        KernelBuffer<int32> x #= M.counting(80);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { mixed.launch(s, grid: [1], block: [4])(out, x, 4, 3, 5, 1, 2, other); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "'mixed'"); }
+        return M.last(out);
+    }
+}
+)CJ";
+
+// How many checks the cpu block of `kernel` holds on its argument `argument`.
+unsigned checksOn(const std::string& kernel, unsigned argument) {
+    static std::string all;
+    if (all.empty()) {
+        Compiler compiler;
+        auto module = compileForInspection(compiler, kRows);
+        std::vector<MethodPtr> kernels;
+        for (auto& [k, m] : module->getStructures()["test.M"]->getMethods())
+            if (m && cajeta::xpu::isKernel(*m)) kernels.push_back(m);
+        llvm::LLVMContext ctx;
+        llvm::Module host("xpu_extent_proof_host", ctx);
+        cajeta::xpu::cpu::emitKernelRegistration(kernels, host, "", nullptr);
+        llvm::raw_string_ostream os(all);
+        for (llvm::Function& f : host)
+            if (f.getName().starts_with("__cajeta_xpu_cpu_block.")) f.print(os);
+    }
+    const size_t from = all.find("@__cajeta_xpu_cpu_block.test.M." + kernel + "(");
+    if (from == std::string::npos) return ~0u;
+    const size_t to = all.find("\n}\n", from);
+    const std::string body = all.substr(from, to - from);
+    unsigned n = 0;
+    for (const char* fault : {"@__cajeta_xpu_cpu_extent_fault(i32 ", "@__cajeta_xpu_cpu_bounds_fault(i32 "}) {
+        const std::string call = std::string(fault) + std::to_string(argument) + ",";
+        for (size_t at = body.find(call); at != std::string::npos; at = body.find(call, at + 1)) ++n;
+    }
+    return n;
+}
+
+class XpuKernelExtentProof : public ::testing::Test {
+protected:
+    static std::unique_ptr<CajetaJit> jit;
+    static void SetUpTestSuite() {
+        CajetaJit::Options o;
+        o.xpuBackends = {cajeta::xpu::Backend::Cpu};
+        jit = CajetaJit::compile(kRows, "test.M", o);
+    }
+    static void TearDownTestSuite() { jit.reset(); }
+    template <typename... A> static int32_t run(const char* name, A... a) {
+        return jit->lookup<int32_t (*)(A...)>(name)(a...);
+    }
+};
+std::unique_ptr<CajetaJit> XpuKernelExtentProof::jit;
+
+// What a refusal of `x`, argument 1, by its stated extent reads as: 1 + 2 + 4 + 8, negated.
+const int32_t kRefused = -15;
+
+} // namespace
+
+// 5.1: each part under its size by a test the access is inside.
+TEST_F(XpuKernelExtentProof, aRowMajorIndexWithTestedPartsNeedsNoCheck) {
+    EXPECT_EQ(checksOn("tested", 1), 0u);
+    EXPECT_GT(checksOn("tested", 0), 0u) << "the output buffer states nothing and stays checked";
+    // The last plane, row 2, column 4: (3 * 3 + 2) * 5 + 4.
+    EXPECT_EQ(run("testedAt", uint32_t(2), uint32_t(4)), 59);
+    EXPECT_EQ(run("testedAt", uint32_t(0), uint32_t(0)), 45);
+}
+
+// 5.1: parts under their sizes by loops' bounds.
+TEST_F(XpuKernelExtentProof, aRowMajorIndexInLoopsNeedsNoCheck) {
+    EXPECT_EQ(checksOn("looped", 1), 0u);
+    // The last plane holds 45 to 59.
+    EXPECT_EQ(run("loopedSum"), (45 + 59) * 15 / 2);
+}
+
+// 5.6: a part allowed to reach its size is not shown, and the index at the extent is refused.
+TEST_F(XpuKernelExtentProof, aPartThatMayReachItsSizeStaysChecked) {
+    EXPECT_GT(checksOn("loose", 1), 0u);
+    EXPECT_EQ(run("looseAt", uint32_t(2), uint32_t(4)), 59);
+    EXPECT_EQ(run("looseAt", uint32_t(3), uint32_t(0)), kRefused);
+}
+
+// 5.1: a signed part needs both its tests.
+TEST_F(XpuKernelExtentProof, aSignedPartNeedsItsTestAgainstZero) {
+    EXPECT_EQ(checksOn("signedBoth", 1), 0u);
+    EXPECT_EQ(run("signedBothAt", int32_t(2), int32_t(4)), 59);
+    EXPECT_GT(checksOn("signedAbove", 1), 0u);
+    EXPECT_EQ(run("signedAboveAt", int32_t(2), int32_t(4)), 59);
+    EXPECT_EQ(run("signedAboveAt", int32_t(-1), int32_t(0)), kRefused);
+    // An index that is itself a signed 32-bit number can read as below zero past 2^31 elements: not shown.
+    EXPECT_GT(checksOn("signedIndex", 1), 0u);
+}
+
+// 5.5, 5.4.
+TEST_F(XpuKernelExtentProof, theFactorsMayBeInAnyOrderButASizeMustBeAParameter) {
+    EXPECT_EQ(checksOn("reordered", 1), 0u);
+    EXPECT_GT(checksOn("computed", 1), 0u);
+}
+
+// 4.1, 4.2: a buffer is shown as a whole or not at all.
+TEST_F(XpuKernelExtentProof, aBufferWithOneAccessNotShownKeepsEveryCheck) {
+    EXPECT_GE(checksOn("mixed", 1), 2u);
+    EXPECT_EQ(run("mixedAt", uint32_t(0)), (3 * 3 + 1) * 5 + 2);
+    EXPECT_EQ(run("mixedAt", uint32_t(60)), kRefused);
+}
+
+// 5.2: the parts of an item's counter, by `/` and `%`, under the factors of what the counter was tested under.
+TEST_F(XpuKernelExtentProof, thePartsOfACounterNeedNoCheck) {
+    EXPECT_EQ(checksOn("pooled", 1), 0u);
+    EXPECT_EQ(run("pooledWith", int32_t(0)), 23);
+    // The last item is plane 1, row 2, column 3; a padding of one reads row 1, column 2: (1 * 3 + 1) * 4 + 2.
+    EXPECT_EQ(run("pooledWith", int32_t(1)), 18);
+    EXPECT_GT(checksOn("pooledUntested", 1), 0u) << "nothing puts the counter under the product";
+    EXPECT_GT(checksOn("pooledByAnother", 1), 0u) << "divided by a value that is not the product's factor";
+}
+
+// 5.3, 3.6: a strided index under the exact extent, the last element touched plus one.
+TEST_F(XpuKernelExtentProof, aStridedIndexNeedsNoCheck) {
+    EXPECT_EQ(checksOn("strided", 1), 0u);
+    EXPECT_EQ(run("stridedSum", int64_t(15), uint32_t(5)), 2 + 5 + 8 + 11 + 14);
+    EXPECT_EQ(run("stridedSum", int64_t(14), uint32_t(5)), kRefused) << "one element short of the extent";
+    EXPECT_GT(checksOn("stridedLoose", 1), 0u);
+    EXPECT_EQ(run("stridedLooseSum"), kRefused);
+    EXPECT_EQ(run("stridedOfNone"), 0);
+}
