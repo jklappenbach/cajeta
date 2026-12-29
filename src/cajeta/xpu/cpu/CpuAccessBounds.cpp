@@ -1560,18 +1560,36 @@ private:
         };
         // The index that lands the group's lowest constant on its owner's first byte.
         Value* part = g.root.value;
-        bool narrow = reads && fitsOwn && part && part->getType()->isIntegerTy(32) && g.root.form != Form::Wide
+        // A whole 64-bit index is chosen the same way: against a number, where an address needs the sink's.
+        const bool wide = part && part->getType()->isIntegerTy(64) && g.root.form == Form::Wide
+            && !xpuFault("bounds-wide-by-address");
+        bool narrow = reads && fitsOwn && part && ((part->getType()->isIntegerTy(32) && g.root.form != Form::Wide) || wide)
             && !g.scale.isZero() && g.ptr->stripPointerCasts() == base && (-g.low).srem(g.scale).isZero();
         if (narrow) {
             const APInt home = (-g.low).sdiv(g.scale);
-            narrow = g.root.form == Form::Signed ? home.isSignedIntN(32) : !home.isNegative() && home.isIntN(32);
+            narrow = wide ? home.isSignedIntN(64)
+                          : g.root.form == Form::Signed ? home.isSignedIntN(32) : !home.isNegative() && home.isIntN(32);
+        }
+        // Reads of a buffer from an address made in several steps: the bytes from the buffer's start are chosen,
+        // theirs or the ones that land the group at the start, so that no second address is held for the choice.
+        if (!narrow && reads && buffer && isa<Argument>(base) && !xpuFault("bounds-wide-by-address")) {
+            ++movedByIndex;
+            keepFault(b, bad);
+            Value* shared = g.ptr;
+            if (part) shared = b.CreateGEP(b.getInt8Ty(), g.ptr, b.CreateMul(widened(part), ConstantInt::get(index, g.scale.sextOrTrunc(w))));
+            Value* bytes = b.CreateSub(b.CreatePtrToInt(shared, index), b.CreatePtrToInt(base, index));
+            Value* chosen = b.CreateSelect(bad, ConstantInt::get(index, (-g.low).sextOrTrunc(w)), bytes, "bounds.bytes");
+            Value* from = b.CreateSelect(b.CreateICmpNE(most, b.getInt64(0)), base, sink, "bounds.base");
+            for (const Access* a : all)
+                retarget(a, b.CreateGEP(b.getInt8Ty(), from, b.CreateAdd(chosen, ConstantInt::get(index, a->fixed, /*IsSigned=*/true))));
+            return true;
         }
         Value* safe = narrow ? nullptr : sinkFor(space, span.getZExtValue());
         if (!narrow && !safe) return false;
         ++(narrow ? movedByIndex : movedByAddress);
         keepFault(b, bad);
         if (narrow) {
-            Value* home = b.getInt32((uint32_t) (-g.low).sdiv(g.scale).getSExtValue());
+            Value* home = ConstantInt::get(part->getType(), (uint64_t) (-g.low).sdiv(g.scale).getSExtValue(), /*IsSigned=*/true);
             Value* chosen = b.CreateSelect(bad, home, part, "bounds.index");
             // A buffer with no room for the group at all: every lane is sent away, and to the sink.
             Value* from = g.ptr;

@@ -37,6 +37,15 @@ public class B {
         uint32 i = KernelThread.globalIdX();
         out[(int64) i] = in[(int64) (i + off)];
     }
+    // Four elements at a time from a 64-bit place made of a row and a column, as a tile reads packed weights.
+    @Kernel public static void takeWide(KernelBuffer<int32> out, KernelBuffer<int32> in, int64 row, int64 rowLen, uint32 off) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < 4) {
+            int64 at = row * rowLen + (int64) (i * 4 + off);
+            Vector<int32,4> v = in.vload<4>(at);
+            out[i] = v.x + v.y + v.z + v.w;
+        }
+    }
     @Kernel public static void wipe(KernelBuffer<int32> out, int64 n) {
         int64 k = 0;
         while (k < n) { out[k] = -1; k = k + 1; }
@@ -108,6 +117,36 @@ public class B {
             r = B.said(e, "would pass the end", "on backend 'hip'", "'fill'");
         }
         return r + B.count(whole, 64, 16, 32, 7) + 1000 * (B.count(whole, 64, 0, 16, 7) + B.count(whole, 64, 32, 64, 7));
+    }
+    /**
+     * Four lanes read four elements each from row 1 of two rows of 8, through a slice of 16 nines with fives all
+     * round it: 100 + a lane's sum when all four agree, or what the refusal said; 1000 more for each lane whose
+     * sum holds a five, which is an element from outside the slice.
+     */
+    public static int32 sliceTakeWide(uint32 off) {
+        int32[] h = heap int32[64];
+        for (int64 j = 0; j < 64; ++j) { h[j] = 5; }
+        for (int64 j = 16; j < 32; ++j) { h[j] = 9; }
+        KernelBuffer<int32> whole #= heap KernelBuffer<int32>((uint64) 64);
+        whole.upload(h);
+        KernelBuffer<int32> part #= whole.slice((uint64) 16, (uint64) 16);
+        KernelBuffer<int32> out #= B.of(16, 0, 0);
+        KernelStream s #= KernelStream.current();
+        int32 r = 100;
+        boolean refused = false;
+        try {
+            takeWide.launch(s, grid: [1], block: [16])(out, part, 0L, 8L, off);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            r = B.said(e, "would pass the end", "it was not made", "'takeWide'");
+            refused = true;
+        }
+        int32[] got = heap int32[16];
+        out.download(got);
+        int32 outside = 0;
+        for (int64 j = 0; j < 4; ++j) { if (got[j] != 36) { outside = outside + 1; } }
+        if (!refused) { r = r + got[0]; }
+        return r + 1000 * outside;
     }
     /** Reads through a slice of 16 nines inside 64 of them: 100 + the nines read, or what the refusal said. */
     public static int32 sliceTake(uint32 off) {
@@ -226,6 +265,18 @@ TEST(XpuHipBufferBounds, aReadPastTheSliceRaises) {
     EXPECT_EQ(sliceTake(0), 116);
     EXPECT_EQ(sliceTake(1), kRefusedNamingAll);
     EXPECT_EQ(sliceTake(0), 116);
+}
+
+// A wide read at a 64-bit place: past the slice it raises, and the lane reads the slice's own nines, not the
+// fives beyond it.
+TEST(XpuHipBufferBounds, aWideReadPastTheSliceRaisesAndReadsNothingOutside) {
+    CAJETA_SKIP_IF_NO_HIP();
+    auto jit = built();
+    ASSERT_NE(jit, nullptr);
+    auto sliceTakeWide = jit->lookup<int32_t (*)(uint32_t)>("sliceTakeWide");
+    EXPECT_EQ(sliceTakeWide(0), 136);
+    EXPECT_EQ(sliceTakeWide(4), kRefusedNamingAll);
+    EXPECT_EQ(sliceTakeWide(0), 136);
 }
 
 TEST(XpuHipBufferBounds, aLoopInsideAKernelIsChecked) {
