@@ -204,7 +204,14 @@ static void checkKernelBounds(llvm::Module& m, llvm::TargetMachine& tm) {
 
 void optimizeDeviceModule(llvm::Module& m, llvm::TargetMachine& tm) {
     linkAmdDeviceLibsIfNeeded(m, tm);
-    if (m.getModuleFlag("cajeta.xpu.bounds")) cajeta::xpu::cpu::showModuleExtents(m);
+    if (m.getModuleFlag("cajeta.xpu.bounds")) {
+        // The wave this part gives a kernel that pins none, for the proof's bound on a lane's number.
+        const std::string cpu = tm.getTargetCPU().str();
+        for (llvm::Function& f : m)
+            if (!f.isDeclaration() && !f.getFnAttribute("target-features").getValueAsString().contains("wavefrontsize"))
+                f.addFnAttr("cajeta.xpu.wave", std::to_string(nativeWaveWidth(cpu)));
+        cajeta::xpu::cpu::showModuleExtents(m);
+    }
     llvm::PassBuilder pb(&tm);
     llvm::LoopAnalysisManager lam;
     llvm::FunctionAnalysisManager fam;

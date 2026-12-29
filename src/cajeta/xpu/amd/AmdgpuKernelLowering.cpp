@@ -1035,7 +1035,7 @@ public:
                 llvm::Value* word = llvm::ConstantInt::get(fe, 0);
                 for (unsigned s = 0; s < 4; ++s) {
                     auto rc = fragCoord(b, m, use, 4 * w + s, layout, stride, swz, blk);
-                    llvm::Value* p = b.CreateGEP(i8, ptr, rc, "cm.ld.ptr");
+                    llvm::Value* p = b.CreateGEP(i8, ptr, fragStep(b, rc), "cm.ld.ptr");
                     llvm::Value* byte = b.CreateLoad(i8, p, "cm.ld");
                     llvm::Value* bits = b.CreateShl(
                         b.CreateZExt(byte, fe),
@@ -1062,7 +1062,7 @@ public:
                 llvm::Value* lane16 = b.CreateAnd(
                     waveLaneId(b, m), llvm::ConstantInt::get(i32t, 15));
                 llvm::Value* off = b.CreateMul(lane16, stride, "cm.ld16.off");
-                llvm::Value* p = b.CreateGEP(fe, ptr, off, "cm.ld16.ptr");
+                llvm::Value* p = b.CreateGEP(fe, ptr, fragStep(b, off), "cm.ld16.ptr");
                 llvm::LoadInst* wide = b.CreateLoad(vecTy, p, "cm.ld16");
                 unsigned align = 2;
                 if (cs) {
@@ -1076,7 +1076,7 @@ public:
         }
         for (unsigned e = 0; e < n; ++e) {
             auto rc = fragCoord(b, m, use, e, layout, stride, swz, blk);
-            llvm::Value* p = b.CreateGEP(fe, ptr, rc, "cm.ld.ptr");
+            llvm::Value* p = b.CreateGEP(fe, ptr, fragStep(b, rc), "cm.ld.ptr");
             frag = b.CreateInsertElement(frag, b.CreateLoad(fe, p, "cm.ld"), e);
         }
         return frag;
@@ -1092,7 +1092,7 @@ public:
         unsigned n = vecTy->getNumElements();
         for (unsigned e = 0; e < n; ++e) {
             auto rc = fragCoord(b, m, use, e, layout, stride, swz, blk);
-            llvm::Value* p = b.CreateGEP(fe, ptr, rc, "cm.st.ptr");
+            llvm::Value* p = b.CreateGEP(fe, ptr, fragStep(b, rc), "cm.st.ptr");
             b.CreateStore(b.CreateExtractElement(matrixVal, e), p);
         }
     }
@@ -1341,6 +1341,11 @@ public:
 private:
     // The element offset into the tile base for fragment element `e` of a tile with role
     // `use`, on the current lane: row-major `row*stride+col`, column-major `col*stride+row`.
+    // A fragment's place as an address step: a row and column offset, so widened with zeros, never the sign.
+    static llvm::Value* fragStep(llvm::IRBuilderBase& b, llvm::Value* coord) {
+        return coord->getType()->isIntegerTy(32) ? b.CreateZExt(coord, b.getInt64Ty()) : coord;
+    }
+
     llvm::Value* fragCoord(llvm::IRBuilderBase& b, llvm::Module& m, uint32_t use,
                            unsigned e, llvm::Value* layout, llvm::Value* stride,
                            uint32_t swz = 0, LdsBlockPad blk = {},
@@ -1438,7 +1443,7 @@ private:
                 for (unsigned s = 0; s < 4; ++s) {
                     auto rc = fragCoord(b, m, use, 4 * w + s, layout, stride, swz, blk, 8);
                     llvm::Value* byte = b.CreateLoad(
-                        i8, b.CreateGEP(i8, ptr, rc, "cm.ld.ptr"), "cm.ld");
+                        i8, b.CreateGEP(i8, ptr, fragStep(b, rc), "cm.ld.ptr"), "cm.ld");
                     word = b.CreateOr(word, b.CreateShl(
                         b.CreateZExt(byte, fe), llvm::ConstantInt::get(fe, s * 8)));
                 }
@@ -1449,7 +1454,7 @@ private:
         }
         for (unsigned e = 0; e < n; ++e) {
             auto rc = fragCoord(b, m, use, e, layout, stride, swz, blk, 4);
-            llvm::Value* p = b.CreateGEP(fe, ptr, rc, "cm.ld.ptr");
+            llvm::Value* p = b.CreateGEP(fe, ptr, fragStep(b, rc), "cm.ld.ptr");
             frag = b.CreateInsertElement(frag, b.CreateLoad(fe, p, "cm.ld"), e);
         }
         return frag;

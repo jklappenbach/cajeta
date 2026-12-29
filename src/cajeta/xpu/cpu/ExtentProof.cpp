@@ -137,7 +137,18 @@ struct ExtentProof::Impl {
                     && call->getCalledFunction()->getName() == "__cajeta_xpu_grid_held")
                 if (auto* d = dyn_cast<ConstantInt>(call->getArgOperand(0)); d && d->getZExtValue() < 3)
                     statedGrid[d->getZExtValue()] = call->getArgOperand(1);
-            if (auto* id = dyn_cast<IntrinsicInst>(&in)) coordinates.try_emplace(id->getIntrinsicID(), id);
+            if (auto* id = dyn_cast<IntrinsicInst>(&in)) {
+                coordinates.try_emplace(id->getIntrinsicID(), id);
+                // A thread's lane in its wave, counted from the wave's mask: under the wave's width.
+                if (id->getIntrinsicID() == Intrinsic::amdgcn_mbcnt_hi && id->arg_size() == 2)
+                    if (auto* low = dyn_cast<IntrinsicInst>(id->getArgOperand(1)); low && low->getIntrinsicID() == Intrinsic::amdgcn_mbcnt_lo) {
+                        StringRef features = f.getFnAttribute("target-features").getValueAsString();
+                        unsigned wave = features.contains("+wavefrontsize32") && !features.contains("+wavefrontsize64") ? 32 : 64;
+                        if (f.hasFnAttribute("cajeta.xpu.wave") && !features.contains("wavefrontsize"))
+                            if (f.getFnAttribute("cajeta.xpu.wave").getValueAsString().getAsInteger(10, wave) || wave == 0) wave = 64;
+                        always.push_back({CmpInst::ICMP_ULT, id, ConstantInt::get(id->getType(), wave)});
+                    }
+            }
         }
         // On the cpu a kernel's coordinates are arguments: its threads' numbers, its workgroup's, then the block's sizes.
         unsigned coords = 0;
@@ -550,6 +561,12 @@ struct ExtentProof::Impl {
             if (CmpInst::isSigned(pred) && !testedNotNegative(v)) continue;
             take(atMostOf(right, 0), strict);
         }
+        // What the value's own making allows it: a lane's number, a masked or shifted value, a counted loop.
+        if (se.isSCEVable(v->getType())) {
+            const APInt most = se.getUnsignedRange(se.getSCEV(v)).getUnsignedMax();
+            if (most.getActiveBits() <= 31 && most.getActiveBits() < v->getType()->getIntegerBitWidth())
+                take(number((int64_t) most.getZExtValue()), false);
+        }
         if (auto* in = dyn_cast<Instruction>(v)) {
             const unsigned op = in->getOpcode();
             // A remainder is under its divisor where the divisor is not zero. Nothing stops at a zero divisor on
@@ -560,6 +577,12 @@ struct ExtentProof::Impl {
             // A remainder written out, `whole - (whole / by) * by`.
             if (op == Instruction::Sub)
                 if (Value* by = remainderBy(cast<BinaryOperator>(in)); by && aboveZero(by)) take(atMostOf(by, 0), true);
+            // A shift down by a number is a division by a power of two.
+            if (op == Instruction::LShr)
+                if (auto* by = dyn_cast<ConstantInt>(in->getOperand(1)); by && by->getValue().ult(30)) {
+                    Constant* power = ConstantInt::get(in->getType(), uint64_t(1) << by->getZExtValue());
+                    for (const Sum& bound : above(in->getOperand(0))) take(dividedBy(bound, power), true);
+                }
             if (op == Instruction::UDiv) {
                 for (const Sum& bound : above(in->getOperand(0))) {
                     take(dividedBy(bound, in->getOperand(1)), true);
@@ -619,7 +642,17 @@ struct ExtentProof::Impl {
             }
         }
         bounding.erase(name);
-        return bounded[name] = std::move(out);
+        // Of the bounds that are numbers only the least is worth trying, and it first.
+        std::optional<int64_t> least;
+        std::vector<Sum> kept;
+        for (const Sum& bound : out) {
+            const bool isNumber = bound.empty() || (bound.size() == 1 && bound.begin()->first.empty());
+            if (!isNumber) { kept.push_back(bound); continue; }
+            const int64_t n = bound.empty() ? 0 : bound.begin()->second;
+            if (!least || n < *least) least = n;
+        }
+        if (least) kept.insert(kept.begin(), number(*least));
+        return bounded[name] = std::move(kept);
     }
 
     // Whether `left` is at least zero whatever its parts are: each product taken away is replaced by what it
@@ -697,28 +730,39 @@ bool ExtentProof::shows(Instruction* in, Value* at, uint64_t bytes, Argument* bu
     my.bounding.clear();
     my.tried.clear();
     my.stuck.reset();
-    my.budget = 4000;
+    my.budget = 20000;
     // The access is whole elements from an index: `buffer + index * elementBytes`, the index a sum of steps.
-    if (why) *why = "not whole elements at an index from the buffer's start";
+    if (why) {
+        *why = "not whole elements at an index from the buffer's start:";
+        raw_string_ostream os(*why);
+        Value* step = at;
+        for (unsigned k = 0; k < 4 && step; ++k) {
+            os << "\n      " << *step;
+            auto* gep = dyn_cast<GEPOperator>(step->stripPointerCasts());
+            step = gep ? gep->getPointerOperand() : nullptr;
+        }
+    }
     const DataLayout& dl = my.f.getParent()->getDataLayout();
     Sum index;
-    if (at->stripPointerCasts() != buffer) {
-        auto* gep = dyn_cast<GEPOperator>(at->stripPointerCasts());
-        if (!gep || gep->getPointerOperand()->stripPointerCasts() != buffer) return false;
+    // Each step from the buffer's start, through as many offsets as the address takes.
+    for (Value* from = at->stripPointerCasts(); from != buffer;) {
+        auto* gep = dyn_cast<GEPOperator>(from);
+        if (!gep) return false;
         SmallMapVector<Value*, APInt, 4> steps;
         APInt fixed(64, 0);
         if (dl.getIndexTypeSizeInBits(gep->getType()) != 64 || !gep->collectOffset(dl, 64, steps, fixed)) return false;
         if (fixed.isNegative() || fixed.urem(elementBytes) != 0 || fixed.getActiveBits() > 62) return false;
-        index = number((int64_t) (fixed.getZExtValue() / elementBytes));
+        auto sum = added(index, number((int64_t) (fixed.getZExtValue() / elementBytes)), 1);
         for (auto& [step, scale] : steps) {
-            if (!step->getType()->isIntegerTy(64) || scale.isNegative() || scale.urem(elementBytes) != 0) return false;
+            if (!sum || !step->getType()->isIntegerTy(64) || scale.isNegative() || scale.urem(elementBytes) != 0) return false;
             if (scale.getActiveBits() > 62) return false;
             auto stepped = my.atMostOf(step, 0);
             auto scaled = stepped ? multiplied(*stepped, number((int64_t) (scale.getZExtValue() / elementBytes))) : std::nullopt;
-            auto sum = scaled ? added(index, *scaled, 1) : std::nullopt;
-            if (!sum) return false;
-            index = *sum;
+            sum = scaled ? added(*sum, *scaled, 1) : std::nullopt;
         }
+        if (!sum) return false;
+        index = *sum;
+        from = gep->getPointerOperand()->stripPointerCasts();
     }
     if (why) why->clear();
     // Shown when the extent, less the index, less the elements the access takes, is never below zero.
@@ -728,8 +772,16 @@ bool ExtentProof::shows(Instruction* in, Value* at, uint64_t bytes, Argument* bu
     if (!shown && why) {
         raw_string_ostream os(*why);
         os << "index " << my.said(index) << "; extent " << my.said(*extent);
-        if (my.stuck) os << "; nothing bounds what is left: " << my.said(*my.stuck);
-        else if (my.budget == 0) os << "; the search ran out";
+        if (my.budget == 0) os << "; the search ran out";
+        else if (my.stuck) os << "; nothing bounds what is left: " << my.said(*my.stuck);
+        // Each part of the index as it is made, and the bounds found for it.
+        std::set<unsigned> named;
+        for (auto& [names, n] : index)
+            for (unsigned name : names)
+                if (named.insert(name).second && !my.stated.count(my.parts[name])) {
+                    os << "\n      " << *my.parts[name] << "  under";
+                    for (const Sum& bound : my.under(name)) os << " [" << my.said(bound) << "]";
+                }
     }
     return shown;
 }

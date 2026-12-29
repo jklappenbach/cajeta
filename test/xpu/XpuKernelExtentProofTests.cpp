@@ -378,6 +378,20 @@ public class M {
         uint32 r = 0;
         while (r < 4) { c[(m0 + r) * n + n0 + t] = (int32) (wg + 1); r = r + 1; }
     }
+    // A place taken apart from the thread's number by a shift and a mask, as a wave's rows and columns are.
+    @Kernel @Occupancy(maxThreads = 32) @Grid(x = n)
+    public static void laned(@Extent(n * 32) KernelBuffer<int32> c, uint32 n) {
+        uint32 t = KernelThread.x();
+        uint32 wg = Workgroup.x();
+        c[wg * 32 + (t >> 4) * 16 + (t & 15)] = (int32) (t + 1);
+    }
+    // A block of 64: the shifted part reaches 3, two rows past the 32 a workgroup has.
+    @Kernel @Occupancy(maxThreads = 64) @Grid(x = n)
+    public static void lanedWide(@Extent(n * 32) KernelBuffer<int32> c, uint32 n) {
+        uint32 t = KernelThread.x();
+        uint32 wg = Workgroup.x();
+        c[wg * 32 + (t >> 4) * 16 + (t & 15)] = (int32) (t + 1);
+    }
     // No grid stated: the workgroup's number is under nothing.
     @Kernel @Occupancy(maxThreads = 4)
     public static void tiledAnyGrid(@Extent(m * n) KernelBuffer<int32> c, uint32 m, uint32 n) {
@@ -618,6 +632,16 @@ public class M {
         c.download(v);
         return v[63] * 10 + v[0] + 1000 * v[64];
     }
+    // Two workgroups of 32: the last element is thread 31's.
+    public static int32 lanedLast() {
+        KernelBuffer<int32> c #= M.zeros(96);
+        KernelStream s #= KernelStream.current();
+        try { laned.launch(s, grid: [2], block: [32])(c, 2); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 0", "states", "'laned'"); }
+        int32[] v = heap int32[96];
+        c.download(v);
+        return v[63] * 100 + v[32] + 1000 * v[64];
+    }
     public static int32 mixedAt(uint32 other) {
         KernelBuffer<int32> x #= M.counting(80);
         KernelBuffer<int32> out #= M.counting(4);
@@ -786,6 +810,9 @@ TEST_F(XpuKernelExtentProof, aTileIsShownByItsGridAndItsBlock) {
     EXPECT_GT(checksOn("tiledOver", 0), 0u) << "its grid reaches one tile past the rows";
     EXPECT_EQ(run("tiledOverEnds"), kRefusedOfArgument0);
     EXPECT_EQ(checksOn("tiledByThread", 0), 0u);
+    EXPECT_EQ(checksOn("laned", 0), 0u);
+    EXPECT_EQ(run("lanedLast"), 3201);
+    EXPECT_GT(checksOn("lanedWide", 0), 0u) << "a block of 64 reaches two rows past";
     EXPECT_GT(checksOn("tiledAnyGrid", 0), 0u) << "no grid stated";
     EXPECT_GT(checksOn("tiledAnyBlock", 0), 0u) << "no block declared";
 }
@@ -900,6 +927,9 @@ TEST(XpuKernelExtentProofOnHip, aTileIsShownByItsGridAndItsBlockOnTheDevice) {
     EXPECT_EQ(checksOnDevice("tiled", 0), 0);
     EXPECT_EQ(onDevice("tiledEnds"), 41);
     EXPECT_EQ(checksOnDevice("tiledByThread", 0), 0);
+    EXPECT_EQ(checksOnDevice("laned", 0), 0);
+    EXPECT_EQ(onDevice("lanedLast"), 3201);
+    EXPECT_GT(checksOnDevice("lanedWide", 0), 0);
     EXPECT_GT(checksOnDevice("tiledOver", 0), 0);
     EXPECT_GT(checksOnDevice("tiledAnyGrid", 0), 0);
     EXPECT_GT(checksOnDevice("tiledAnyBlock", 0), 0);
