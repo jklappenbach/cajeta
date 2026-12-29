@@ -88,6 +88,8 @@ namespace xpu {
         // What each buffer parameter is stated to hold, `@Extent(e)`, as written.
         struct Extent { std::string param, extent; };
         std::vector<Extent> extents;
+        // The grid the kernel states, `@Grid(x = e, y = e, z = e)`, each dimension as written; empty where none.
+        std::array<std::string, 3> grid;
         // The buffer parameters with no stated extent that this build left bounds checks on at each access:
         // inside a loop on the cpu, any on a device (kernel-buffer-extents spec 6.3).
         struct Unstated { std::string param; unsigned checks = 0; };

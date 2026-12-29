@@ -132,6 +132,9 @@ namespace xpu {
             auto params = kernel->getParameterList();
             for (size_t i = 0; i < stated.size() && i < params.size(); ++i)
                 if (stated[i]) m.extents.push_back({params[i]->getName(), stated[i]->text});
+            m.grid = {};
+            if (auto grid = kernelGrid(kernel))
+                for (unsigned d = 0; d < 3; ++d) m.grid[d] = grid->text[d];
         }
         m.work = deriveKernelCost(kernel, m.waveWidth);
     }
@@ -227,6 +230,13 @@ namespace xpu {
                 extents.push_back(std::move(o));
             }
             root["extents"] = std::move(extents);
+        }
+        if (!m.grid[0].empty() || !m.grid[1].empty() || !m.grid[2].empty()) {
+            llvm::json::Object grid;
+            const char* dims[3] = {"x", "y", "z"};
+            for (unsigned d = 0; d < 3; ++d)
+                if (!m.grid[d].empty()) grid[dims[d]] = m.grid[d];
+            root["grid"] = std::move(grid);
         }
         if (!m.unstated.empty()) {
             llvm::json::Array unstated;

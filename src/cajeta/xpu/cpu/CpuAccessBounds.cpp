@@ -1713,6 +1713,69 @@ unsigned showStatedExtents(Function& kernel) {
     return AccessBounds(kernel, (unsigned) kernel.arg_size(), 0, 0, /*trap=*/false, /*ownMemory=*/true, note).showExtents();
 }
 
+namespace {
+
+    // One value of a stated grid, read from `text` at `at` and worked out before `b`'s point, numbers and
+    // narrower values widened to the wider operand's bits and to 32 at least, as the launch's check assumes.
+    Value* gridValue(StringRef text, size_t& at, Function& f, IRBuilder<>& b) {
+        auto skip = [&] { while (at < text.size() && text[at] == ' ') ++at; };
+        skip();
+        if (at >= text.size()) return nullptr;
+        if (text[at] == '#' || text[at] == 'a') {
+            const bool number = text[at] == '#';
+            size_t end = ++at;
+            while (end < text.size() && isDigit(text[end])) ++end;
+            uint64_t n = 0;
+            if (text.substr(at, end - at).getAsInteger(10, n)) return nullptr;
+            at = end;
+            if (number) return b.getInt32((uint32_t) n);
+            if (n >= f.arg_size() || !f.getArg((unsigned) n)->getType()->isIntegerTy()) return nullptr;
+            Value* v = f.getArg((unsigned) n);
+            return v->getType()->getIntegerBitWidth() < 32 ? b.CreateZExt(v, b.getInt32Ty()) : v;
+        }
+        if (text[at] != '(' || at + 1 >= text.size()) return nullptr;
+        const char op = text[at + 1];
+        at += 2;
+        Value* l = gridValue(text, at, f, b);
+        Value* r = l ? gridValue(text, at, f, b) : nullptr;
+        skip();
+        if (!r || at >= text.size() || text[at] != ')') return nullptr;
+        ++at;
+        // A number takes the other operand's bits; two values meet at the wider.
+        if (isa<ConstantInt>(l) && !isa<ConstantInt>(r)) l = ConstantInt::get(r->getType(), cast<ConstantInt>(l)->getZExtValue());
+        if (isa<ConstantInt>(r) && !isa<ConstantInt>(l)) r = ConstantInt::get(l->getType(), cast<ConstantInt>(r)->getZExtValue());
+        if (l->getType() != r->getType()) {
+            Type* wide = l->getType()->getIntegerBitWidth() > r->getType()->getIntegerBitWidth() ? l->getType() : r->getType();
+            l = b.CreateZExt(l, wide);
+            r = b.CreateZExt(r, wide);
+        }
+        switch (op) {
+            case '+': return b.CreateAdd(l, r);
+            case '-': return b.CreateSub(l, r);
+            case '*': return b.CreateMul(l, r);
+            case '/': return b.CreateUDiv(l, r);
+        }
+        return nullptr;
+    }
+
+    // Works each stated grid dimension of `kernel` out at its entry and hands it to the proof by a call of
+    // `__cajeta_xpu_grid_held(dimension, value)`. Only ever on the proof's own copy of a kernel.
+    void holdStatedGrid(Function& kernel) {
+        for (unsigned d = 0; d < 3; ++d) {
+            const std::string key = std::string("cajeta.xpu.grid.") + "xyz"[d];
+            if (!kernel.hasFnAttribute(key)) continue;
+            IRBuilder<> b(&*kernel.getEntryBlock().getFirstNonPHIOrDbgOrAlloca());
+            size_t at = 0;
+            Value* stated = gridValue(kernel.getFnAttribute(key).getValueAsString(), at, kernel, b);
+            if (!stated) continue;
+            FunctionCallee held = kernel.getParent()->getOrInsertFunction(
+                "__cajeta_xpu_grid_held", b.getVoidTy(), b.getInt32Ty(), b.getInt64Ty());
+            b.CreateCall(held, {b.getInt32(d), b.CreateZExt(stated, b.getInt64Ty())});
+        }
+    }
+
+}
+
 unsigned showModuleExtents(Module& m) {
     auto states = [](const Function& f) {
         for (unsigned k = 0; k < f.arg_size(); ++k)
@@ -1734,7 +1797,9 @@ unsigned showModuleExtents(Module& m) {
     mpm.run(*copy, mam);
     unsigned marked = 0;
     for (Function& shown : *copy) {
-        if (shown.isDeclaration() || !states(shown) || !showStatedExtents(shown)) continue;
+        if (shown.isDeclaration() || !states(shown)) continue;
+        holdStatedGrid(shown);
+        if (!showStatedExtents(shown)) continue;
         Function* kernel = m.getFunction(shown.getName());
         for (unsigned k = 0; kernel && k < shown.arg_size(); ++k) {
             const std::string mark = "cajeta.xpu.extent.shown." + std::to_string(k);

@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <utility>
 
 namespace llvm { class Function; class Instruction; class LLVMContext; class Module; class Value; }
@@ -39,7 +40,27 @@ namespace cajeta::xpu {
     // template's value in place of its name. Throws CAJETA_ERROR_XPU_EXTENT for one the spec refuses.
     std::vector<std::optional<KernelExtent>> kernelExtents(const MethodPtr& kernel);
 
-    // Refuses every `@Extent` of `modules` that is ill-formed or not on a kernel's buffer parameter.
+    // One dimension of a stated grid: a whole number, one of the kernel's integer parameters, or `+ - * /` of two.
+    struct GridExpr {
+        enum Kind { Number, Name, Add, Sub, Mul, Div } kind = Number;
+        int64_t number = 0;
+        std::string name;
+        std::shared_ptr<GridExpr> left, right;
+    };
+
+    // The grid a kernel states, `@Grid(x = e, y = e, z = e)`: each dimension as written and as an expression,
+    // null where it states none (kernel-buffer-extents spec §8).
+    struct KernelGrid {
+        std::string text[3];
+        std::shared_ptr<GridExpr> dim[3];
+    };
+
+    // The grid `method` states, a class template's value in place of its name; none when it states none.
+    // Throws CAJETA_ERROR_XPU_GRID for one the spec refuses.
+    std::optional<KernelGrid> kernelGrid(const MethodPtr& method);
+
+    // Refuses every `@Extent` of `modules` that is ill-formed or not on a kernel's buffer parameter, and every
+    // `@Grid` that is ill-formed or not on a kernel.
     void checkExtents(const std::vector<CajetaModulePtr>& modules);
 
     // Writes `kernel`'s extents on `fn`, whose first arguments are the kernel's own in a launch's order, as

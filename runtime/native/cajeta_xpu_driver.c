@@ -1660,6 +1660,8 @@ struct cajeta_kparams {
     int boundsMost[4];
     // Holds a launch's buffers to the kernel's stated extents: the first parameter that fails, or -1.
     int32_t (*extents)(void** argv, const int64_t* lengths, int64_t* out);
+    // Holds a launch's grid to the kernel's stated grid: the first dimension that fails, or -1.
+    int32_t (*grid)(void** argv, const int64_t* grid, int64_t* out);
 };
 static struct caj_reg g_xpu_kparams = { {0}, sizeof(struct cajeta_kparams) };
 #define CAJ_KPARAMS(i) ((struct cajeta_kparams*) caj_reg_at(&g_xpu_kparams, (i)))
@@ -1750,6 +1752,29 @@ void __cajeta_xpu_register_kernel_extents(const char* name,
     }
     if (idx >= 0) {
         CAJ_KPARAMS(idx)->extents = held;
+        if (held) __atomic_fetch_add(&g_xpu_extent_kernels, 1, __ATOMIC_RELAXED);
+    }
+    g_xpu_registry_gen++;
+    pthread_mutex_unlock(&g_xpu_cuda_lock);
+}
+
+// A kernel's stated grid, as the function its launches are held with.
+void __cajeta_xpu_register_kernel_grid(const char* name,
+                                       int32_t (*held)(void**, const int64_t*, int64_t*)) {
+    if (!name) return;
+    pthread_mutex_lock(&g_xpu_cuda_lock);
+    int idx = -1;
+    for (int i = 0; i < g_xpu_kparam_count; ++i)
+        if (strncmp(CAJ_KPARAMS(i)->name, name, sizeof(CAJ_KPARAMS(i)->name)) == 0) { idx = i; break; }
+    if (idx < 0 && caj_reg_make(&g_xpu_kparams, g_xpu_kparam_count)) {
+        idx = g_xpu_kparam_count;
+        struct cajeta_kparams* fresh = CAJ_KPARAMS(idx);
+        memset(fresh, 0, sizeof *fresh);
+        strncpy(fresh->name, name, sizeof(fresh->name) - 1);
+        g_xpu_kparam_count++;
+    }
+    if (idx >= 0) {
+        CAJ_KPARAMS(idx)->grid = held;
         if (held) __atomic_fetch_add(&g_xpu_extent_kernels, 1, __ATOMIC_RELAXED);
     }
     g_xpu_registry_gen++;

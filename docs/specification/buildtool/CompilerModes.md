@@ -177,6 +177,12 @@ with `CAJETA_XPU_GPU_CHECKS=1`. Under `off` an extent is not worked out.
 `CAJETA_XPU_UNSTATED=1` at build lists each buffer that states no extent
 and is checked at each access.
 
+A kernel can state its grid the same way, `@Grid(x = (m / 4) * (n / 4))`.
+Under `on` and `trap` a launch works it out with the extents, and a grid
+larger than stated in a dimension, or one that cannot be worked out,
+raises `XpuLaunchException` before anything runs. Under `off` it is not
+worked out.
+
 - Debug default: `on`. It is the most user-visible source of "why
   did my program crash?", so keep it loud.
 - Release default: `on`. Bounds violations are real bugs even in

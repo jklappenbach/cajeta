@@ -2286,6 +2286,10 @@ void foldWaveVariants(llvm::Function& f) {
                 if (auto owner = method->getModule()) mode = owner->getFlags().bounds;
                 if (mode != BoundsCheck::Off && !std::getenv("CAJETA_XPU_CPU_NO_CHECKS")) {
                     stateExtents(*kfn, method);
+                    // Where the kernel's coordinates start among its arguments, and the block the launch holds it to.
+                    kfn->addFnAttr("cajeta.xpu.coords", std::to_string(kernelArguments(method, ctx).size()));
+                    if (!std::getenv("CAJETA_XPU_CPU_NO_OWN_CHECKS") && mostItemsOf(*method))
+                        kfn->addFnAttr("cajeta.xpu.block.most", std::to_string(mostItemsOf(*method)));
                     if (showModuleExtents(*mod))
                         for (unsigned k = 0; k < kfn->arg_size(); ++k)
                             if (kfn->hasFnAttribute("cajeta.xpu.extent.shown." + std::to_string(k))) shownBuffers.insert(k);

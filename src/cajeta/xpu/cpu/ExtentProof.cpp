@@ -10,6 +10,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsAMDGPU.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
@@ -108,17 +109,53 @@ struct ExtentProof::Impl {
     std::map<Value*, Value*> stands;
     std::map<std::tuple<unsigned, Type*, Value*, Value*>, Value*> shapes;
 
+    // What holds everywhere in the kernel: the workgroup's number under the stated grid, and a thread's number
+    // and the block's size within the block the launch holds the kernel to.
+    std::vector<Fact> always;
+    // The first read of each of a device's coordinates stands for every read of it.
+    std::map<Intrinsic::ID, Value*> coordinates;
+
     Impl(Function& f, DominatorTree& dt, LoopInfo& li, ScalarEvolution& se) : f(f), dt(dt), li(li), se(se) {
+        static const Intrinsic::ID groups[3] = {Intrinsic::amdgcn_workgroup_id_x, Intrinsic::amdgcn_workgroup_id_y,
+                                                Intrinsic::amdgcn_workgroup_id_z};
+        static const Intrinsic::ID items[3] = {Intrinsic::amdgcn_workitem_id_x, Intrinsic::amdgcn_workitem_id_y,
+                                               Intrinsic::amdgcn_workitem_id_z};
+        Value* statedGrid[3] = {nullptr, nullptr, nullptr};
         for (Instruction& in : instructions(f)) {
             const unsigned op = in.getOpcode();
             if (op == Instruction::UDiv || op == Instruction::URem || op == Instruction::SDiv || op == Instruction::SRem)
                 if (!isa<Constant>(in.getOperand(1))) divisors.insert(same(in.getOperand(1)));
+            if (auto* call = dyn_cast<CallInst>(&in); call && call->getCalledFunction()
+                    && call->getCalledFunction()->getName() == "__cajeta_xpu_grid_held")
+                if (auto* d = dyn_cast<ConstantInt>(call->getArgOperand(0)); d && d->getZExtValue() < 3)
+                    statedGrid[d->getZExtValue()] = call->getArgOperand(1);
+            if (auto* id = dyn_cast<IntrinsicInst>(&in)) coordinates.try_emplace(id->getIntrinsicID(), id);
+        }
+        // On the cpu a kernel's coordinates are arguments: its threads' numbers, its workgroup's, then the block's sizes.
+        unsigned coords = 0;
+        const bool onCpu = f.hasFnAttribute("cajeta.xpu.coords")
+            && !f.getFnAttribute("cajeta.xpu.coords").getValueAsString().getAsInteger(10, coords) && coords + 9 <= f.arg_size();
+        unsigned most = 0;
+        if (f.hasFnAttribute("cajeta.xpu.block.most"))
+            f.getFnAttribute("cajeta.xpu.block.most").getValueAsString().getAsInteger(10, most);
+        else if (f.hasFnAttribute("amdgpu-flat-work-group-size"))
+            if (f.getFnAttribute("amdgpu-flat-work-group-size").getValueAsString().split(',').second.getAsInteger(10, most)) most = 0;
+        for (unsigned d = 0; d < 3; ++d) {
+            Value* group = onCpu ? (Value*) f.getArg(coords + 3 + d) : coordinates.count(groups[d]) ? coordinates[groups[d]] : nullptr;
+            Value* item = onCpu ? (Value*) f.getArg(coords + d) : coordinates.count(items[d]) ? coordinates[items[d]] : nullptr;
+            if (group && statedGrid[d]) always.push_back({CmpInst::ICMP_ULT, group, same(statedGrid[d])});
+            if (item && most && most <= 1024) always.push_back({CmpInst::ICMP_ULT, item, ConstantInt::get(item->getType(), most)});
+            if (onCpu && most && most <= 1024)
+                always.push_back({CmpInst::ICMP_ULE, f.getArg(coords + 6 + d), ConstantInt::get(f.getArg(coords + 6 + d)->getType(), most)});
         }
     }
 
     // The value that stands for `v`: arithmetic and casts are the same value wherever their operands are, since
     // an operand that is not arithmetic is one value at the access and at every test the access is under.
     Value* same(Value* v) {
+        if (auto* id = dyn_cast<IntrinsicInst>(v))
+            if (auto first = coordinates.find(id->getIntrinsicID()); first != coordinates.end() && id->arg_size() == 0)
+                return first->second;
         auto* in = dyn_cast<Instruction>(v);
         if (!in || (!isa<BinaryOperator>(in) && !isa<CastInst>(in))) return v;
         if (auto it = stands.find(v); it != stands.end()) return it->second;
@@ -195,6 +232,7 @@ struct ExtentProof::Impl {
             for (unsigned side = 0; side < 2; ++side)
                 if (dt.dominates(BasicBlockEdge(above, br->getSuccessor(side)), bb)) holds(br->getCondition(), side == 0, out, 0);
         }
+        out.facts.insert(out.facts.end(), always.begin(), always.end());
         return known[bb] = std::move(out);
     }
 
@@ -404,6 +442,44 @@ struct ExtentProof::Impl {
         return false;
     }
 
+    // The divisor, when `sub` is `whole - (whole / by) * by`.
+    Value* remainderBy(BinaryOperator* sub) {
+        auto* product = dyn_cast<BinaryOperator>(sub->getOperand(1));
+        if (!product || product->getOpcode() != Instruction::Mul) return nullptr;
+        for (unsigned side = 0; side < 2; ++side) {
+            auto* quotient = dyn_cast<BinaryOperator>(product->getOperand(side));
+            Value* by = product->getOperand(1 - side);
+            if (quotient && quotient->getOpcode() == Instruction::UDiv && same(quotient->getOperand(0)) == same(sub->getOperand(0))
+                    && same(quotient->getOperand(1)) == same(by))
+                return by;
+        }
+        return nullptr;
+    }
+
+    // `sum` with each part that is a sum or a product, kept whole so far, replaced by what it is made of; none
+    // when nothing was replaced or a replaced part is taken away somewhere, where a larger value would not bound.
+    std::optional<Sum> madeOf(const Sum& sum) {
+        std::optional<Sum> out = Sum{};
+        bool any = false;
+        for (auto& [names, n] : sum) {
+            Sum product = number(n);
+            for (unsigned name : names) {
+                auto* in = dyn_cast<Instruction>(parts[name]);
+                const bool made = in && (in->getOpcode() == Instruction::Add || in->getOpcode() == Instruction::Mul
+                                         || in->getOpcode() == Instruction::Shl);
+                std::optional<Sum> factor = made ? apart(in, 0) : std::optional<Sum>(Sum{{{name}, 1}});
+                if (made && (!factor || *factor == Sum{{{name}, 1}})) factor = Sum{{{name}, 1}};
+                else if (made) { if (n < 0) return std::nullopt; any = true; }
+                auto next = factor ? multiplied(product, *factor) : std::nullopt;
+                if (!next) return std::nullopt;
+                product = *next;
+            }
+            out = added(*out, product, 1);
+            if (!out) return std::nullopt;
+        }
+        return any ? out : std::nullopt;
+    }
+
     // Sums `v` is under on the way to the access.
     std::vector<Sum> above(Value* v) {
         std::vector<Sum> out;
@@ -446,8 +522,15 @@ struct ExtentProof::Impl {
             if (op == Instruction::URem && aboveZero(in->getOperand(1))) take(atMostOf(in->getOperand(1), 0), true);
             // `whole / by` is under `bound / by` where `whole` is under `bound` and every product of it holds
             // `by`. With `by` zero no such bound holds, so the access is not reached.
+            // A remainder written out, `whole - (whole / by) * by`.
+            if (op == Instruction::Sub)
+                if (Value* by = remainderBy(cast<BinaryOperator>(in)); by && aboveZero(by)) take(atMostOf(by, 0), true);
             if (op == Instruction::UDiv) {
-                for (const Sum& bound : above(in->getOperand(0))) take(dividedBy(bound, in->getOperand(1)), true);
+                for (const Sum& bound : above(in->getOperand(0))) {
+                    take(dividedBy(bound, in->getOperand(1)), true);
+                    // The bound through what its parts are made of, where that is what holds the divisor.
+                    if (auto made = madeOf(bound)) take(dividedBy(*made, in->getOperand(1)), true);
+                }
                 // By a number: at most `whole`, and `number - 1` less where the quotient is not zero, since
                 // `number` times it is at most `whole`.
                 if (auto* by = dyn_cast<ConstantInt>(in->getOperand(1)); by && !by->isZero() && by->getValue().getActiveBits() < 31) {
@@ -513,6 +596,30 @@ struct ExtentProof::Impl {
         bool moved = false;
         for (auto& [names, n] : left) {
             if (n >= 0) continue;
+            // A quotient times its divisor is at most what was divided: `(whole / by) * by` gives way to `whole`.
+            for (size_t k = 0; k < names.size(); ++k) {
+                auto* quotient = dyn_cast<BinaryOperator>(parts[names[k]]);
+                if (!quotient || quotient->getOpcode() != Instruction::UDiv) continue;
+                Product rest = names;
+                rest.erase(rest.begin() + k);
+                int64_t times = n;
+                if (auto* by = dyn_cast<ConstantInt>(quotient->getOperand(1))) {
+                    if (by->isZero() || by->getValue().getActiveBits() > 31 || n % (int64_t) by->getZExtValue() != 0) continue;
+                    times = n / (int64_t) by->getZExtValue();
+                } else {
+                    auto divisor = numbers.find(same(quotient->getOperand(1)));
+                    auto held = divisor == numbers.end() ? rest.end() : std::find(rest.begin(), rest.end(), divisor->second);
+                    if (held == rest.end()) continue;
+                    rest.erase(held);
+                }
+                auto whole = atMostOf(quotient->getOperand(0), 0);
+                auto swapped = whole ? multiplied(*whole, Sum{{rest, times}}) : std::nullopt;
+                auto without = added(left, Sum{{names, n}}, -1);
+                auto next = swapped && without ? added(*without, *swapped, 1) : std::nullopt;
+                if (!next) continue;
+                moved = true;
+                if (neverBelowZero(*next)) return true;
+            }
             unsigned last = ~0u;
             for (size_t k = 0; k < names.size(); ++k) {
                 const unsigned name = names[k];

@@ -135,13 +135,59 @@ These are shown:
 - the same through the smaller of two bounds, a difference that cannot
   wrap, and a value set under the test the access is under.
 
+A kernel whose indexes come from its workgroup's position states its grid
+as well, since nothing in its body bounds that position:
+
+```cajeta
+@Kernel @Occupancy(maxThreads = 4) @Grid(x = (m / 4) * (n / 4))
+public static void tiled(@Extent(m * n) KernelBuffer<int32> c, uint32 m, uint32 n) {
+    uint32 t = KernelThread.x();
+    uint32 wg = Workgroup.x();
+    uint32 ntiles = n / 4;
+    uint32 mi = wg / ntiles;
+    uint32 nj = wg - mi * ntiles;
+    uint32 m0 = mi * 4;
+    uint32 n0 = nj * 4;
+    uint32 r = 0;
+    while (r < 4) { c[(m0 + r) * n + n0 + t] = (int32) (wg + 1); r = r + 1; }
+}
+```
+
+`@Grid(x = e, y = e, z = e)` is the most workgroups the kernel is launched
+over in each dimension it states, in the kernel's own sizes with `+`, `-`,
+`*`, `/` and parentheses. A launch with a larger grid raises
+`XpuLaunchException` and runs nothing; so does one whose grid cannot be
+worked out for its arguments (a division by zero, a value below zero or
+past the kernel's own arithmetic). The compiler then takes
+`Workgroup.x()` as under the stated `x`, and a thread's number as under
+`@Occupancy(maxThreads = N)`. Write the grid the way the kernel works its
+tile counts out (`n / 4` in both), so that the two are one value to the
+proof.
+
+A kernel generic over a view states its extent through the view, which
+knows what it reads:
+
+```cajeta
+public final class Strided {
+    @Device public static uint32 extent(uint32 n, uint32 p0, uint32 p1) { return p1 + (n - 1) * p0 + 1; }
+    ...
+}
+@Kernel
+public static void run(KernelBuffer<E> out, @Extent(V.extent(n, p0, p1)) KernelBuffer<E> x, uint32 n, uint32 p0, uint32 p1) {
+```
+
+The call stands for what the method returns, with the arguments put in.
+The method is static and `@Device`, takes and returns whole numbers, and
+its body is one `return` of names, whole numbers, `+`, `-`, `*` and
+parentheses.
+
 An index the compiler cannot show stays checked, against the stated extent
 instead of the buffer's length. What stops a proof is usually one of
 these: the index is a signed 32-bit value (`int32 xi`; keep it in a
-`uint32`), a test is signed where the index is unsigned (`o + 1 < oc` is a
-signed compare in a kernel; name `o + 1` in a `uint32` first), a remainder
-is by a size nothing shows above zero, or the index comes from the
-workgroup's position, which only the launch's grid bounds. Building with
+`uint32`), a test is on one value and the index is built from another
+(`o + k < oc` over `out[o * w + k * w]`; name `o + k` once and use it in
+both), a remainder is by a size nothing shows above zero, or the index
+comes from the workgroup's position and the kernel states no grid. Building with
 `CAJETA_XPU_CPU_BOUNDS_WHY=<part of the kernel's name>` prints, for each
 access not shown, the index, the extent and what was left that nothing
 bounds. `CAJETA_XPU_UNSTATED=1` lists every buffer that states no extent
@@ -201,6 +247,7 @@ author and half are measured from its compiled code.
 | annotation | what it tells the toolchain |
 |---|---|
 | `@Extent(e)` on a `KernelBuffer` parameter | how many elements of that buffer the kernel may touch, in the kernel's own integer parameters. A launch with a smaller buffer raises `XpuLaunchException` and runs nothing; a buffer whose every index is shown under its extent is not bounds-checked |
+| `@Grid(x = e, y = e, z = e)` | the most workgroups the kernel is launched over in each stated dimension, in its own integer parameters with `+ - * /`. A launch with a larger grid raises `XpuLaunchException` and runs nothing, and the bounds proof takes the workgroup's number as under it |
 | `@Occupancy(maxThreads = N)` | the kernel's structural launch ceiling, so the backend budgets registers for the true block rather than a worst-case 1024 threads. On the cpu a launch with a larger block raises `XpuLaunchException` and runs nothing |
 | `@Occupancy(maxWaves = N)` | the same bound in waves, for a kernel written as N waves whose thread count follows the wave width (256 threads at wave 32, 512 at wave 64) |
 | `@Occupancy(maxRegisters = N)`, `minResident = N` | explicit register and residency pins; a spilling kernel's remedy (NVPTX honours all four; AMD has no register pin; Vulkan's workgroup size is a specialisation constant and the annotation is a no-op there) |

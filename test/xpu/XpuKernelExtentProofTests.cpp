@@ -338,6 +338,59 @@ public class M {
             out[p] = v.x + v.y + v.z + v.w;
         }
     }
+    // Tiles of four by four, a workgroup a tile and a thread a column: the tile's place comes from the
+    // workgroup's number, which only the stated grid bounds, and the column from the thread's, under the block.
+    @Kernel @Occupancy(maxThreads = 4) @Grid(x = (m / 4) * (n / 4))
+    public static void tiled(@Extent(m * n) KernelBuffer<int32> c, uint32 m, uint32 n) {
+        uint32 t = KernelThread.x();
+        uint32 wg = Workgroup.x();
+        uint32 ntiles = n / 4;
+        uint32 mi = wg / ntiles;
+        uint32 nj = wg - mi * ntiles;
+        uint32 m0 = mi * 4;
+        uint32 n0 = nj * 4;
+        uint32 r = 0;
+        while (r < 4) { c[(m0 + r) * n + n0 + t] = (int32) (wg + 1); r = r + 1; }
+    }
+    // One tile more than the rows have.
+    @Kernel @Occupancy(maxThreads = 4) @Grid(x = (m / 4) * (n / 4) + 1)
+    public static void tiledOver(@Extent(m * n) KernelBuffer<int32> c, uint32 m, uint32 n) {
+        uint32 t = KernelThread.x();
+        uint32 wg = Workgroup.x();
+        uint32 ntiles = n / 4;
+        uint32 mi = wg / ntiles;
+        uint32 nj = wg - mi * ntiles;
+        uint32 m0 = mi * 4;
+        uint32 n0 = nj * 4;
+        uint32 r = 0;
+        while (r < 4) { c[(m0 + r) * n + n0 + t] = (int32) (wg + 1); r = r + 1; }
+    }
+    // No grid stated: the workgroup's number is under nothing.
+    @Kernel @Occupancy(maxThreads = 4)
+    public static void tiledAnyGrid(@Extent(m * n) KernelBuffer<int32> c, uint32 m, uint32 n) {
+        uint32 t = KernelThread.x();
+        uint32 wg = Workgroup.x();
+        uint32 ntiles = n / 4;
+        uint32 mi = wg / ntiles;
+        uint32 nj = wg - mi * ntiles;
+        uint32 m0 = mi * 4;
+        uint32 n0 = nj * 4;
+        uint32 r = 0;
+        while (r < 4) { c[(m0 + r) * n + n0 + t] = (int32) (wg + 1); r = r + 1; }
+    }
+    // No block declared: a thread's number is under nothing.
+    @Kernel @Grid(x = (m / 4) * (n / 4))
+    public static void tiledAnyBlock(@Extent(m * n) KernelBuffer<int32> c, uint32 m, uint32 n) {
+        uint32 t = KernelThread.x();
+        uint32 wg = Workgroup.x();
+        uint32 ntiles = n / 4;
+        uint32 mi = wg / ntiles;
+        uint32 nj = wg - mi * ntiles;
+        uint32 m0 = mi * 4;
+        uint32 n0 = nj * 4;
+        uint32 r = 0;
+        while (r < 4) { c[(m0 + r) * n + n0 + t] = (int32) (wg + 1); r = r + 1; }
+    }
     // Every `p0`-th element from `p1`, `len` of them.
     @Kernel public static void strided(KernelBuffer<int32> out, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
                                        uint32 p0, uint32 p1, uint32 len) {
@@ -525,6 +578,33 @@ public class M {
         catch (XpuLaunchException e) { return 0 - M.said(e, "argument", "states", "'quads'"); }
         return M.last(out);
     }
+    static #KernelBuffer<int32> zeros(int64 count) {
+        int32[] v = heap int32[count];
+        for (int64 e = 0; e < count; ++e) { v[e] = 0; }
+        KernelBuffer<int32> b = heap KernelBuffer<int32>((uint64) count);
+        b.upload(v);
+        return #b;
+    }
+    // Eight by eight in four tiles: the last element is tile 3's, the first tile 0's, each tile's number plus one.
+    public static int32 tiledEnds() {
+        KernelBuffer<int32> c #= M.zeros(96);
+        KernelStream s #= KernelStream.current();
+        try { tiled.launch(s, grid: [4], block: [4])(c, 8, 8); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 0", "states", "'tiled'"); }
+        int32[] v = heap int32[96];
+        c.download(v);
+        return v[63] * 10 + v[0] + 1000 * v[64];
+    }
+    // The fifth tile is rows 8 to 11 of 8: past the extent, inside the buffer of 96.
+    public static int32 tiledOverEnds() {
+        KernelBuffer<int32> c #= M.zeros(96);
+        KernelStream s #= KernelStream.current();
+        try { tiledOver.launch(s, grid: [5], block: [4])(c, 8, 8); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 0", "states", "'tiledOver'"); }
+        int32[] v = heap int32[96];
+        c.download(v);
+        return v[63] * 10 + v[0] + 1000 * v[64];
+    }
     public static int32 mixedAt(uint32 other) {
         KernelBuffer<int32> x #= M.counting(80);
         KernelBuffer<int32> out #= M.counting(4);
@@ -603,6 +683,7 @@ std::unique_ptr<CajetaJit> XpuKernelExtentProof::jit;
 
 // What a refusal of `x`, argument 1, by its stated extent reads as: 1 + 2 + 4 + 8, negated.
 const int32_t kRefused = -15;
+const int32_t kRefusedOfArgument0 = -15;
 
 } // namespace
 
@@ -683,6 +764,16 @@ TEST_F(XpuKernelExtentProof, theSmallerOfTwoAGatedPlaceAndAWideLoadAreShown) {
     EXPECT_EQ(checksOn("quads", 1), 0u);
     EXPECT_EQ(run("quadsLast"), 12 + 13 + 14 + 15);
     EXPECT_GT(checksOn("quadsShort", 1), 0u) << "one element short of the last four";
+}
+
+// 8.5, 8.6: the workgroup's number under the stated grid, a thread's under the declared block.
+TEST_F(XpuKernelExtentProof, aTileIsShownByItsGridAndItsBlock) {
+    EXPECT_EQ(checksOn("tiled", 0), 0u);
+    EXPECT_EQ(run("tiledEnds"), 41);
+    EXPECT_GT(checksOn("tiledOver", 0), 0u) << "its grid reaches one tile past the rows";
+    EXPECT_EQ(run("tiledOverEnds"), kRefusedOfArgument0);
+    EXPECT_GT(checksOn("tiledAnyGrid", 0), 0u) << "no grid stated";
+    EXPECT_GT(checksOn("tiledAnyBlock", 0), 0u) << "no block declared";
 }
 
 // 5.2: the parts of an item's counter, by `/` and `%`, under the factors of what the counter was tested under.
@@ -786,6 +877,18 @@ TEST(XpuKernelExtentProofOnHip, theThreeFormsNeedNoCheckOnTheDevice) {
     EXPECT_EQ(onDevice("signedBothAt", int32_t(2), int32_t(4)), 59);
     EXPECT_EQ(onDevice("pooledWith", int32_t(1)), 18);
     EXPECT_EQ(onDevice("stridedSum", int64_t(15), uint32_t(5)), 2 + 5 + 8 + 11 + 14);
+}
+
+// 8.5 to 8.7 on the device.
+TEST(XpuKernelExtentProofOnHip, aTileIsShownByItsGridAndItsBlockOnTheDevice) {
+    CAJETA_SKIP_IF_NO_HIP();
+    ASSERT_NE(onHip().jit, nullptr);
+    EXPECT_EQ(checksOnDevice("tiled", 0), 0);
+    EXPECT_EQ(onDevice("tiledEnds"), 41);
+    EXPECT_GT(checksOnDevice("tiledOver", 0), 0);
+    EXPECT_GT(checksOnDevice("tiledAnyGrid", 0), 0);
+    EXPECT_GT(checksOnDevice("tiledAnyBlock", 0), 0);
+    EXPECT_EQ(onDevice("tiledOverEnds"), kRefusedAtSync);
 }
 
 // Their twins stay checked and raise at the sync. Each overrun is inside the buffer it is made on.

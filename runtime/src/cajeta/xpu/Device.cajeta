@@ -668,6 +668,23 @@ public final class Device {
             why = "this device has no matrix unit for the kernel's tile, and the portable "
                 + "tile lays it out over 32 lanes, wider than this device's subgroups";
         }
+        if (reason == 16) {
+            int8[] gb = heap int8[192];
+            int64 gn = Device.nativeLastLaunchText(1, gb, (int64) 192);
+            String grid #= heap String(#gb, (int32) gn);
+            String dim = "x";
+            if (Device.nativeLastLaunchDetail(0) == 1) { dim = "y"; }
+            if (Device.nativeLastLaunchDetail(0) == 2) { dim = "z"; }
+            if (Device.nativeLastLaunchDetail(1) < 0) {
+                why = "the kernel states @Grid(" + dim + " = " + grid + "), which cannot be worked out for these arguments "
+                    + "(a division by zero, a value below zero, or one past the kernel's own arithmetic); the launch's "
+                    + "grid has " + Device.nativeLastLaunchDetail(2) + " workgroups in " + dim + "; nothing ran";
+            } else {
+                why = "the kernel states a grid of at most " + Device.nativeLastLaunchDetail(1) + " workgroups in " + dim
+                    + ", @Grid(" + dim + " = " + grid + "), and the launch's grid has "
+                    + Device.nativeLastLaunchDetail(2) + "; nothing ran";
+            }
+        }
         if (reason == 15) {
             why = "an access that starts at byte " + Device.nativeLastLaunchDetail(2) + " of argument "
                 + Device.nativeLastLaunchDetail(0) + " would pass what the kernel states that buffer holds, "

@@ -1673,7 +1673,7 @@ static void caj_xpu_dispatch_raw(const char* kernelName,
 
 // Holds a launch to its kernel's stated extents (kernel-buffer-extents 3): when a buffer cannot hold what
 // its parameter states, the launch is refused with reason 14 and nothing runs.
-static int caj_xpu_extent_refused(const char* name, void* argv) {
+static int caj_xpu_extent_refused(const char* name, void* argv, int32_t gridX, int32_t gridY, int32_t gridZ) {
     if (!__atomic_load_n(&g_xpu_extent_kernels, __ATOMIC_RELAXED)) return 0;
     // The kernel's record, kept by the launch site's name and the registry's generation.
     static __thread struct { const char* key; unsigned gen; struct cajeta_kparams* kp; } sites[256];
@@ -1687,6 +1687,24 @@ static int caj_xpu_extent_refused(const char* name, void* argv) {
         sites[at].gen = gen;
     }
     struct cajeta_kparams* kp = sites[at].kp;
+    // The stated grid first (kernel-buffer-extents 8): reason 16, the dimension, what was stated and the grid.
+    if (kp && kp->grid && argv) {
+        const int64_t grid[3] = {(int64_t) (uint32_t) gridX, (int64_t) (uint32_t) gridY, (int64_t) (uint32_t) gridZ};
+        int64_t told[3] = {0, 0, 0};
+        const int32_t dim = kp->grid((void**) argv, grid, told);
+        if (dim >= 0) {
+            if (g_cpu_lengths_argv == argv) g_cpu_lengths_argv = NULL;
+            cajeta_xpu_note_launch_refusal(name, cajeta_xpu_active_backend());
+            g_xpu_refusal_reason = 16;
+            g_xpu_refusal_detail[0] = dim;
+            g_xpu_refusal_detail[1] = told[0];
+            g_xpu_refusal_detail[2] = told[1];
+            const char* text = (const char*) (intptr_t) told[2];
+            g_xpu_refusal_text[0][0] = 0;
+            snprintf(g_xpu_refusal_text[1], sizeof g_xpu_refusal_text[1], "%s", text ? text : "");
+            return 1;
+        }
+    }
     if (!kp || !kp->extents || !argv || g_cpu_lengths_argv != argv || !g_cpu_lengths_mine) return 0;
     int64_t out[4] = {0, 0, 0, 0};
     const int32_t which = kp->extents((void**) argv, g_cpu_lengths_mine, out);
@@ -1710,7 +1728,7 @@ static void caj_xpu_dispatch_raw_backend(const char* kernelName,
                              uint32_t sharedBytes, void* argv,
                              int64_t streamHandle,
                              int32_t specCount, const int32_t* specValues) {
-    if (caj_xpu_extent_refused(kernelName, argv)) return;
+    if (caj_xpu_extent_refused(kernelName, argv, gridX, gridY, gridZ)) return;
     int backend = cajeta_xpu_active_backend();
     switch (backend) {
         case CAJ_XPU_CUDA:
