@@ -6,6 +6,7 @@
 #include "cajeta/xpu/cpu/CpuAccessBounds.h"
 #include "cajeta/xpu/core/KernelExtent.h"
 #include "llvm/IR/InlineAsm.h"
+#include <set>
 #include <llvm/IR/DiagnosticInfo.h>
 #include "CpuKernelLowering.h"
 #include "cajeta/xpu/core/DeclarationCheck.h"
@@ -95,7 +96,8 @@ unsigned mostItemsOf(Method& method) {
 }
 
 // The step that shows a kernel's own arrays safe before its loops are vectorized, or none with checks off.
-std::function<void(llvm::Function&)> ownArrayProof(const MethodPtr& kernel, unsigned nReal) {
+std::function<void(llvm::Function&)> ownArrayProof(const MethodPtr& kernel, unsigned nReal,
+                                                   const std::set<unsigned>& shownBuffers) {
     Method& method = *kernel;
     BoundsCheck mode = BoundsCheck::On;
     if (auto owner = method.getModule()) mode = owner->getFlags().bounds;
@@ -106,6 +108,7 @@ std::function<void(llvm::Function&)> ownArrayProof(const MethodPtr& kernel, unsi
     const bool trap = mode == BoundsCheck::Trap;
     return [=](llvm::Function& wrapper) {
         stateExtents(wrapper, kernel);
+        for (unsigned k : shownBuffers) wrapper.addFnAttr("cajeta.xpu.extent.shown." + std::to_string(k));
         showOwnArrays(wrapper, nReal, nReal + 3, most, trap);
     };
 }
@@ -2276,6 +2279,19 @@ void foldWaveVariants(llvm::Function& f) {
             kfn->setName(sym);
             kfn->setLinkage(llvm::GlobalValue::WeakODRLinkage);
 
+            // The buffers shown under their stated extents, on the kernel as written (kernel-buffer-extents 4.1).
+            std::set<unsigned> shownBuffers;
+            {
+                BoundsCheck mode = BoundsCheck::On;
+                if (auto owner = method->getModule()) mode = owner->getFlags().bounds;
+                if (mode != BoundsCheck::Off && !std::getenv("CAJETA_XPU_CPU_NO_CHECKS")) {
+                    stateExtents(*kfn, method);
+                    if (showModuleExtents(*mod))
+                        for (unsigned k = 0; k < kfn->arg_size(); ++k)
+                            if (kfn->hasFnAttribute("cajeta.xpu.extent.shown." + std::to_string(k))) shownBuffers.insert(k);
+                }
+            }
+
             // Identity only: the CPU has no VGPR or LDS footprint to report.
             KernelManifest manifest;
             {
@@ -2589,7 +2605,7 @@ void foldWaveVariants(llvm::Function& f) {
                             fprintf(stderr, "[vectorize-begin] %s instrs=%u wi=%u blocks=%u wave=%d\n",
                                     entryName.c_str(), instrs, wi, wiBlocks, waveKernel ? 1 : 0);
                         const auto t0 = std::chrono::steady_clock::now();
-                        vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX, ownArrayProof(method, nReal));
+                        vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX, ownArrayProof(method, nReal, shownBuffers));
                         restoreScalarExp(*wrapper);
                         restoreScalarHalfQuads(*wrapper);
                         restoreScalarHalf(*wrapper);
@@ -2791,7 +2807,7 @@ void foldWaveVariants(llvm::Function& f) {
                         fprintf(stderr, "[vectorize-begin] %s instrs=%u wi=%u blocks=%u wave=%d\n",
                                 entryName.c_str(), instrs, wi, wiBlocks, waveKernel ? 1 : 0);
                     const auto t0 = std::chrono::steady_clock::now();
-                    vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX, ownArrayProof(method, nReal));
+                    vectorizeUnderDeadline(*wrapper, hostTm.get(), waveKernel, entryName, ntidX, ownArrayProof(method, nReal, shownBuffers));
                         restoreScalarExp(*wrapper);
                         restoreScalarHalfQuads(*wrapper);
                         restoreScalarHalf(*wrapper);
@@ -2845,6 +2861,7 @@ void foldWaveVariants(llvm::Function& f) {
                 if (auto owner = method->getModule()) mode = owner->getFlags().bounds;
                 if (mode != BoundsCheck::Off && !std::getenv("CAJETA_XPU_CPU_NO_CHECKS")) {
                     stateExtents(*wrapper, method);
+                    for (unsigned k : shownBuffers) wrapper->addFnAttr("cajeta.xpu.extent.shown." + std::to_string(k));
                     settleFunction(*wrapper, hostTm.get());
                     uint64_t arrayArgs = 0, wordArgs = 0;
                     {
@@ -2858,7 +2875,8 @@ void foldWaveVariants(llvm::Function& f) {
                                                          mode == BoundsCheck::Trap,
                                                          std::getenv("CAJETA_XPU_CPU_NO_OWN_CHECKS") == nullptr,
                                                          arrayArgs, wordArgs);
-                    proveBlockBounds(*wrapper, hostTm.get());
+                    // A block left with no check has nothing to prove before its loops, and is built as it stands.
+                    if (mode == BoundsCheck::Trap || holdsChecks(*wrapper)) proveBlockBounds(*wrapper, hostTm.get());
                     for (auto& [param, n] : unstatedBuffers(method, ctx, checksLeftInLoops(*wrapper), manifest.target))
                         manifest.unstated.push_back({param, n});
                     if (loose)

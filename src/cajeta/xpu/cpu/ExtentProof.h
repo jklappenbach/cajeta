@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace llvm {
     class Argument;
@@ -27,7 +28,9 @@ namespace cajeta::xpu::cpu {
         ~ExtentProof();
 
         // Whether `in`'s access of one element of `bytes` bytes at `at` is shown under what `buffer` states.
-        bool shows(llvm::Instruction* in, llvm::Value* at, uint64_t bytes, llvm::Argument* buffer);
+        // `why`, when given, is told what stopped the proof.
+        bool shows(llvm::Instruction* in, llvm::Value* at, uint64_t bytes, llvm::Argument* buffer,
+                   std::string* why = nullptr);
 
     private:
         struct Impl;

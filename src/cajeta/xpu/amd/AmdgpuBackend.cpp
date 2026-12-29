@@ -202,47 +202,9 @@ static void checkKernelBounds(llvm::Module& m, llvm::TargetMachine& tm) {
     }
 }
 
-// Marks the buffers of `m`'s checked kernels that are shown under their stated extents (kernel-buffer-extents
-// 4.1). The proof reads a copy with helpers inlined and locals promoted, so the module's own pipeline is untouched.
-static void showKernelExtents(llvm::Module& m) {
-    if (!m.getModuleFlag("cajeta.xpu.bounds")) return;
-    auto states = [](const llvm::Function& f) {
-        for (unsigned k = 0; k < f.arg_size(); ++k)
-            if (f.hasFnAttribute("cajeta.xpu.extent." + std::to_string(k))) return true;
-        return false;
-    };
-    if (llvm::none_of(m, states)) return;
-    std::unique_ptr<llvm::Module> copy = llvm::CloneModule(m);
-    llvm::PassBuilder pb;
-    llvm::LoopAnalysisManager lam;
-    llvm::FunctionAnalysisManager fam;
-    llvm::CGSCCAnalysisManager cgam;
-    llvm::ModuleAnalysisManager mam;
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
-    llvm::ModulePassManager mpm;
-    mpm.addPass(llvm::AlwaysInlinerPass());
-    llvm::FunctionPassManager fpm;
-    fpm.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
-    fpm.addPass(llvm::EarlyCSEPass());
-    mpm.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(fpm)));
-    mpm.run(*copy, mam);
-    for (llvm::Function& shown : *copy) {
-        if (shown.isDeclaration() || !states(shown) || !cajeta::xpu::cpu::showStatedExtents(shown)) continue;
-        llvm::Function* kernel = m.getFunction(shown.getName());
-        for (unsigned k = 0; kernel && k < shown.arg_size(); ++k) {
-            const std::string mark = "cajeta.xpu.extent.shown." + std::to_string(k);
-            if (shown.hasFnAttribute(mark)) kernel->addFnAttr(mark);
-        }
-    }
-}
-
 void optimizeDeviceModule(llvm::Module& m, llvm::TargetMachine& tm) {
     linkAmdDeviceLibsIfNeeded(m, tm);
-    showKernelExtents(m);
+    if (m.getModuleFlag("cajeta.xpu.bounds")) cajeta::xpu::cpu::showModuleExtents(m);
     llvm::PassBuilder pb(&tm);
     llvm::LoopAnalysisManager lam;
     llvm::FunctionAnalysisManager fam;

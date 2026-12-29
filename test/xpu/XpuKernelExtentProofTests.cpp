@@ -195,6 +195,69 @@ public class M {
         uint32 i = KernelThread.globalIdX();
         if (i < n) { out[i] = a[i] + b[i]; }
     }
+    // A kernel generic in its element, as the library's are: its launch finds `E` past the annotations.
+    @Kernel public static void generic<E>(@Extent(n) KernelBuffer<E> out, @Extent(n * 1) KernelBuffer<E> a, uint32 n) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) { out[i] = a[i]; }
+    }
+    // The index written in place, casts and a literal in it: unsigned as written, so widened with zeros.
+    @Kernel public static void inPlace(KernelBuffer<int32> out, @Extent(n * h * w + 1) KernelBuffer<int32> x,
+                                       uint32 n, uint32 h, uint32 w, int32 i, int32 j) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) {
+            if (i >= 0 && i < (int32) h && j >= 0 && j < (int32) w) { out[p] = x[(p * h + (uint32) i) * w + (uint32) j + 1]; }
+        }
+    }
+    // Staged through shared memory across a barrier: the block is built in phases, the kernel is shown as written.
+    @Kernel @Occupancy(maxThreads = 16)
+    public static void staged(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n) {
+        Shared<int32> held = shared int32[16];
+        uint32 t = KernelThread.x();
+        uint32 p = Workgroup.x() * 16 + t;
+        int32 v = 0;
+        if (p < n) { v = x[p]; }
+        held[t] = v;
+        Barrier.workgroup();
+        if (p < n) { out[p] = held[(t + 1) % 16]; }
+    }
+    // A signed quotient, tested as the unsigned number it is used as, as the library's backward kernels do.
+    @Kernel public static void quotient(KernelBuffer<int32> out, @Extent(n * oh) KernelBuffer<int32> g,
+                                        uint32 n, uint32 oh, int32 yn, int32 stride) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) {
+            if (yn >= 0 && yn - (yn / stride) * stride == 0 && (uint32) (yn / stride) < oh) {
+                uint32 y = (uint32) (yn / stride);
+                out[p] = g[p * oh + y];
+            }
+        }
+    }
+    // Columns taken two at a time, as the tiled convolution does: a column under half the width, rounded up.
+    @Kernel public static void halved(KernelBuffer<int32> out, @Extent(n * w) KernelBuffer<int32> x, uint32 n, uint32 w) {
+        uint32 p = KernelThread.globalIdX();
+        uint32 up = w + 1;
+        uint32 half = up / 2;
+        if (p < n * half) {
+            uint32 col = p % half;
+            uint32 row = p / half;
+            out[p] = x[row * w + col];
+        }
+    }
+    // Rounded up past the width: at a width of zero the half is one, and column 0 of nothing would be read.
+    @Kernel public static void halvedOver(KernelBuffer<int32> out, @Extent(n * w) KernelBuffer<int32> x, uint32 n, uint32 w) {
+        uint32 p = KernelThread.globalIdX();
+        uint32 up = w + 2;
+        uint32 half = up / 2;
+        if (p < n * half) {
+            uint32 col = p % half;
+            uint32 row = p / half;
+            out[p] = x[row * w + col];
+        }
+    }
+    // A remainder by a size nothing shows above zero: on a device a zero divisor gives anything at all.
+    @Kernel public static void wrapped(KernelBuffer<int32> out, @Extent(w) KernelBuffer<int32> x, uint32 n, uint32 w) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) { out[p] = x[p % w]; }
+    }
     // Every `p0`-th element from `p1`, `len` of them.
     @Kernel public static void strided(KernelBuffer<int32> out, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
                                        uint32 p0, uint32 p1, uint32 len) {
@@ -325,6 +388,24 @@ public class M {
         out.download(v);
         return v[0];
     }
+    public static int32 genericLast() {
+        KernelBuffer<int32> a #= M.counting(4);
+        KernelBuffer<int32> out #= heap KernelBuffer<int32>((uint64) 4);
+        KernelStream s #= KernelStream.current();
+        try { generic.launch(s, grid: [1], block: [4])(out, a, 4); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument", "states", "'generic'"); }
+        return M.last(out);
+    }
+    public static int32 stagedLast() {
+        KernelBuffer<int32> x #= M.counting(32);
+        KernelBuffer<int32> out #= M.counting(16);
+        KernelStream s #= KernelStream.current();
+        try { staged.launch(s, grid: [1], block: [16])(out, x, 16); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "'staged'"); }
+        int32[] v = heap int32[16];
+        out.download(v);
+        return v[3] * 100 + v[15];
+    }
     public static int32 mixedAt(uint32 other) {
         KernelBuffer<int32> x #= M.counting(80);
         KernelBuffer<int32> out #= M.counting(4);
@@ -436,6 +517,8 @@ TEST_F(XpuKernelExtentProof, aSignedPartNeedsItsTestAgainstZero) {
     EXPECT_GT(checksOn("signedAbove", 1), 0u);
     EXPECT_EQ(run("signedAboveAt", int32_t(2), int32_t(4)), 59);
     EXPECT_EQ(run("signedAboveAt", int32_t(-1), int32_t(0)), kRefused);
+    EXPECT_EQ(checksOn("inPlace", 1), 0u);
+    EXPECT_EQ(checksOn("quotient", 1), 0u);
     // An index that is itself a signed 32-bit number can read as below zero past 2^31 elements: not shown.
     EXPECT_GT(checksOn("signedIndex", 1), 0u);
 }
@@ -453,6 +536,17 @@ TEST_F(XpuKernelExtentProof, aBufferWithOneAccessNotShownKeepsEveryCheck) {
     EXPECT_EQ(run("mixedAt", uint32_t(60)), kRefused);
 }
 
+// 2.1 on a kernel generic in its element: the launch infers the element past a parameter's annotation.
+TEST_F(XpuKernelExtentProof, aGenericKernelStatesExtentsToo) {
+    EXPECT_EQ(run("genericLast"), 3);
+}
+
+// 4.1 for a kernel with a barrier: element 3 takes its neighbour's 4, and element 15 wraps to 0.
+TEST_F(XpuKernelExtentProof, aKernelWithABarrierIsShownAsWritten) {
+    EXPECT_EQ(checksOn("staged", 1), 0u);
+    EXPECT_EQ(run("stagedLast"), 400);
+}
+
 // 5.2: the parts of an item's counter, by `/` and `%`, under the factors of what the counter was tested under.
 TEST_F(XpuKernelExtentProof, thePartsOfACounterNeedNoCheck) {
     EXPECT_EQ(checksOn("pooled", 1), 0u);
@@ -460,6 +554,9 @@ TEST_F(XpuKernelExtentProof, thePartsOfACounterNeedNoCheck) {
     // The last item is plane 1, row 2, column 3; a padding of one reads row 1, column 2: (1 * 3 + 1) * 4 + 2.
     EXPECT_EQ(run("pooledWith", int32_t(1)), 18);
     EXPECT_GT(checksOn("pooledUntested", 1), 0u) << "nothing puts the counter under the product";
+    EXPECT_EQ(checksOn("halved", 1), 0u);
+    EXPECT_GT(checksOn("halvedOver", 1), 0u) << "half the width rounded up past it";
+    EXPECT_GT(checksOn("wrapped", 1), 0u) << "a remainder by a size that may be zero";
     EXPECT_GT(checksOn("pooledByAnother", 1), 0u) << "divided by a value that is not the product's factor";
 }
 

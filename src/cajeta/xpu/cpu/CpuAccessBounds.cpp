@@ -4,6 +4,10 @@
 #include "cajeta/xpu/core/DeclarationCheck.h"
 #include "cajeta/xpu/core/KernelExtent.h"
 
+#include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/SROA.h"
+#include "llvm/Transforms/IPO/AlwaysInliner.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -506,8 +510,11 @@ public:
             if (!arg || !f.hasFnAttribute("cajeta.xpu.extent." + std::to_string(arg->getArgNo()))) continue;
             auto [it, fresh] = buffers.try_emplace(arg, reachedOnlyByAccesses(arg));
             if (!it->second) continue;
-            it->second = !a.mask && proof.shows(a.in, a.at, a.bytes, arg);
-            if (told && !it->second) errs() << "[extent-left] argument " << arg->getArgNo() << ": " << *a.in << "\n";
+            std::string why;
+            it->second = !a.mask && proof.shows(a.in, a.at, a.bytes, arg, told ? &why : nullptr);
+            if (told && !it->second)
+                errs() << "[extent-left] " << f.getName() << " argument " << arg->getArgNo() << ": " << *a.in << "\n    "
+                       << (a.mask ? "under a mask" : why) << "\n";
         }
         unsigned shown = 0;
         for (auto& [arg, ok] : buffers) {
@@ -1672,6 +1679,15 @@ unsigned showOwnArrays(Function& wrapper, unsigned realArgs, unsigned blockSizes
     return AccessBounds(wrapper, realArgs, blockSizes, mostItems, trap, /*ownMemory=*/true, note).showArrays();
 }
 
+bool holdsChecks(const Function& block) {
+    for (const Instruction& in : instructions(block))
+        if (auto* call = dyn_cast<CallInst>(&in); call && call->getCalledFunction()) {
+            StringRef name = call->getCalledFunction()->getName();
+            if (name == "__cajeta_xpu_cpu_bounds_fault" || name == "__cajeta_xpu_cpu_extent_fault") return true;
+        }
+    return false;
+}
+
 std::map<unsigned, unsigned> checksLeftInLoops(Function& block) {
     std::map<unsigned, unsigned> out;
     DominatorTree dt(block);
@@ -1695,6 +1711,39 @@ std::map<unsigned, unsigned> checksLeftInLoops(Function& block) {
 unsigned showStatedExtents(Function& kernel) {
     static const bool note = std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE") != nullptr;
     return AccessBounds(kernel, (unsigned) kernel.arg_size(), 0, 0, /*trap=*/false, /*ownMemory=*/true, note).showExtents();
+}
+
+unsigned showModuleExtents(Module& m) {
+    auto states = [](const Function& f) {
+        for (unsigned k = 0; k < f.arg_size(); ++k)
+            if (f.hasFnAttribute("cajeta.xpu.extent." + std::to_string(k))) return true;
+        return false;
+    };
+    if (none_of(m, states)) return 0;
+    std::unique_ptr<Module> copy = CloneModule(m);
+    PassBuilder pb;
+    LoopAnalysisManager lam; FunctionAnalysisManager fam; CGSCCAnalysisManager cam; ModuleAnalysisManager mam;
+    pb.registerModuleAnalyses(mam); pb.registerCGSCCAnalyses(cam); pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam); pb.crossRegisterProxies(lam, fam, cam, mam);
+    ModulePassManager mpm;
+    mpm.addPass(AlwaysInlinerPass());
+    FunctionPassManager fpm;
+    fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
+    fpm.addPass(EarlyCSEPass());
+    mpm.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));
+    mpm.run(*copy, mam);
+    unsigned marked = 0;
+    for (Function& shown : *copy) {
+        if (shown.isDeclaration() || !states(shown) || !showStatedExtents(shown)) continue;
+        Function* kernel = m.getFunction(shown.getName());
+        for (unsigned k = 0; kernel && k < shown.arg_size(); ++k) {
+            const std::string mark = "cajeta.xpu.extent.shown." + std::to_string(k);
+            if (!shown.hasFnAttribute(mark)) continue;
+            kernel->addFnAttr(mark);
+            ++marked;
+        }
+    }
+    return marked;
 }
 
 unsigned deviceBlockItems(const Function& kernel) {

@@ -5,7 +5,7 @@
 #include <map>
 #include <cstdint>
 
-namespace llvm { class Function; }
+namespace llvm { class Function; class Module; }
 
 namespace cajeta::xpu::cpu {
 
@@ -26,6 +26,14 @@ namespace cajeta::xpu::cpu {
     // bytes in the launch's lengths.
     unsigned checkBufferAccesses(llvm::Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems,
                                  bool trap, bool ownMemory, uint64_t arrayArgs = 0, uint64_t wordArgs = 0);
+
+    // Marks the buffers of `m`'s kernels that are shown under their stated extents (kernel-buffer-extents 4.1),
+    // and gives how many. The proof reads a copy of `m` with helpers inlined and locals promoted, the kernel as
+    // written, so `m` itself is changed by the marks alone.
+    unsigned showModuleExtents(llvm::Module& m);
+
+    // Whether `block` holds a bounds check that reports a fault.
+    bool holdsChecks(const llvm::Function& block);
 
     // The checks a cpu block still makes at each access, by argument: those inside a loop that is not the
     // checked copy a proof before the loop left behind.
