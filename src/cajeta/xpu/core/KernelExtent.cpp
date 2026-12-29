@@ -256,6 +256,29 @@ std::vector<std::optional<KernelExtent>> kernelExtents(const MethodPtr& kernel) 
     return out;
 }
 
+std::vector<std::pair<std::string, unsigned>> unstatedBuffers(const MethodPtr& kernel, llvm::LLVMContext& ctx,
+                                                              const std::map<unsigned, unsigned>& checks,
+                                                              const std::string& target) {
+    std::vector<std::pair<std::string, unsigned>> out;
+    if (checks.empty()) return out;
+    auto stated = kernelExtents(kernel);
+    auto params = kernel->getParameterList();
+    std::vector<KernelArgument> args = kernelArguments(kernel, ctx);
+    for (auto& [place, n] : checks) {
+        if (place >= args.size() || n == 0) continue;
+        bool states = false;
+        for (size_t p = 0; p < stated.size() && p < params.size(); ++p)
+            states = states || (stated[p] && params[p]->getName() == args[place].name);
+        if (states) continue;
+        out.push_back({args[place].name, n});
+        if (std::getenv("CAJETA_XPU_UNSTATED"))
+            fprintf(stderr, "cajeta: note: [xpu-kernel-unstated] %s on %s: buffer '%s' states no @Extent and has %u bounds "
+                    "check%s at each access\n", qualifiedKernelName(kernel).c_str(), target.c_str(),
+                    args[place].name.c_str(), n, n == 1 ? "" : "s");
+    }
+    return out;
+}
+
 void stateExtents(llvm::Function& fn, const MethodPtr& kernel) {
     auto stated = kernelExtents(kernel);
     auto params = kernel->getParameterList();

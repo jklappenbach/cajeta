@@ -69,6 +69,8 @@ public final class KernelManifest {
     private ArrayList<String> accessParamList;
     private ArrayList<String> accessModeList;
     private ArrayList<int32> accessStreamingList;
+    private ArrayList<String> unstatedParamList;
+    private ArrayList<int32> unstatedChecksList;
     private ArrayList<String> nativeOpList;
     private ArrayList<String> nativeOpInstructionList;
     private ArrayList<String> nativeOpTierList;
@@ -104,6 +106,8 @@ public final class KernelManifest {
         this.accessParamList #= heap ArrayList<String>();
         this.accessModeList #= heap ArrayList<String>();
         this.accessStreamingList #= heap ArrayList<int32>();
+        this.unstatedParamList #= heap ArrayList<String>();
+        this.unstatedChecksList #= heap ArrayList<int32>();
         this.nativeOpList #= heap ArrayList<String>();
         this.nativeOpInstructionList #= heap ArrayList<String>();
         this.nativeOpTierList #= heap ArrayList<String>();
@@ -180,6 +184,25 @@ public final class KernelManifest {
                     m.accessStreamingList.add(flag);
                 }
                 ai = ai + 1;
+            }
+        }
+
+        Optional<JsonArray> unOpt = o.getArray("unstated");
+        if (unOpt.isPresent()) {
+            JsonArray un = unOpt.get();
+            int32 nu = un.count();
+            int32 ui = 0;
+            while (ui < nu) {
+                JsonValue uv = un.get(ui);
+                if (uv != null && uv.kind() == JsonValue.OBJECT) {
+                    JsonObject e = uv.object();
+                    m.unstatedParamList.add(KernelManifest.str(e, "param"));
+                    Optional<int32> checks = e.getInt("checks");
+                    int32 kept = 0;
+                    if (checks.isPresent()) { kept = checks.get(); }
+                    m.unstatedChecksList.add(kept);
+                }
+                ui = ui + 1;
             }
         }
 
@@ -319,6 +342,15 @@ public final class KernelManifest {
     public String accessMode(int32 i) { return this.accessModeList.get(i); }
     /** True when entry `i`'s loads and stores were lowered non-temporal (§6.3). */
     public boolean accessStreaming(int32 i) { return this.accessStreamingList.get(i) != 0; }
+
+    // ---- buffers that state no extent and are bounds-checked at each access ---- //
+
+    /** Number of buffer parameters with no `@Extent` that this build checks at each access. */
+    public int32 unstatedCount() { return this.unstatedParamList.count(); }
+    /** Parameter name of entry `i` (VIEW). */
+    public String unstatedParam(int32 i) { return this.unstatedParamList.get(i); }
+    /** How many checks entry `i`'s buffer was left with. */
+    public int32 unstatedChecks(int32 i) { return this.unstatedChecksList.get(i); }
 
     // ---- native ops (xpu-kernel-adaptor 4A.2.6): what each cooperative verb lowered to ---- //
 

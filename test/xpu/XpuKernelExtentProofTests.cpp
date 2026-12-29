@@ -12,6 +12,8 @@
 
 #include "cajeta/xpu/core/XpuAttributes.h"
 #include "cajeta/xpu/cpu/CpuRegistration.h"
+#include "cajeta/xpu/amd/AmdgpuRegistration.h"
+#include "cajeta/xpu/core/KernelManifest.h"
 
 #include "cajeta/compile/Compiler.h"
 #include "cajeta/compile/CajetaModule.h"
@@ -165,6 +167,33 @@ public class M {
                 out[t] = x[xi];
             }
         }
+    }
+    // `pooled` with nothing stated of `x`.
+    @Kernel public static void pooledUnstated(KernelBuffer<int32> out, KernelBuffer<int32> x,
+                                              uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < n * c * oh * ow) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 p = q / oh;
+            int32 ih = (int32) y - pad;
+            int32 iw = (int32) xx - pad;
+            if (ih >= 0 && ih < (int32) h && iw >= 0 && iw < (int32) wd) {
+                uint32 xi = (p * h + (uint32) ih) * wd + (uint32) iw;
+                out[t] = x[xi];
+            }
+        }
+    }
+    // A plain map. Vectorized, its accesses are under the kernel's own test, lane by lane, and so are its checks.
+    @Kernel public static void mapped(KernelBuffer<int32> out, KernelBuffer<int32> a, KernelBuffer<int32> b, uint32 n) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) { out[i] = a[i] + b[i]; }
+    }
+    @Kernel public static void mappedStated(@Extent(n) KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> a,
+                                            @Extent(n) KernelBuffer<int32> b, uint32 n) {
+        uint32 i = KernelThread.globalIdX();
+        if (i < n) { out[i] = a[i] + b[i]; }
     }
     // Every `p0`-th element from `p1`, `len` of them.
     @Kernel public static void strided(KernelBuffer<int32> out, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
@@ -333,6 +362,28 @@ unsigned checksOn(const std::string& kernel, unsigned argument) {
         for (size_t at = body.find(call); at != std::string::npos; at = body.find(call, at + 1)) ++n;
     }
     return n;
+}
+
+// The buffers the cpu build of `kernel` lists as unstated and checked at each access, as "a,b".
+std::string unstatedOf(const std::string& kernel) {
+    static std::vector<cajeta::xpu::KernelManifest> all;
+    if (all.empty()) {
+        Compiler compiler;
+        auto module = compileForInspection(compiler, kRows);
+        std::vector<MethodPtr> kernels;
+        for (auto& [k, m] : module->getStructures()["test.M"]->getMethods())
+            if (m && cajeta::xpu::isKernel(*m)) kernels.push_back(m);
+        llvm::LLVMContext ctx;
+        llvm::Module host("xpu_extent_unstated_host", ctx);
+        cajeta::xpu::cpu::emitKernelRegistration(kernels, host, "", &all);
+    }
+    for (const cajeta::xpu::KernelManifest& m : all) {
+        if (m.kernel != "test.M." + kernel) continue;
+        std::string out;
+        for (auto& u : m.unstated) out += (out.empty() ? "" : ",") + u.param + (u.checks ? "" : "?");
+        return out;
+    }
+    return "no manifest";
 }
 
 class XpuKernelExtentProof : public ::testing::Test {
@@ -515,4 +566,40 @@ TEST(XpuKernelExtentProofOnHip, theTwinsStayCheckedOnTheDevice) {
     EXPECT_EQ(onDevice("stridedLooseSum"), kRefusedAtSync);
     EXPECT_EQ(onDevice("mixedAt", uint32_t(60)), kRefusedAtSync);
     EXPECT_EQ(onDevice("mixedAt", uint32_t(0)), (3 * 3 + 1) * 5 + 2);
+}
+
+// 6.3: a buffer with no extent that is checked at each access is listed in the kernel's manifest; stated and
+// shown, it is not. A buffer whose extent is stated and not shown is not listed either: it has said its size.
+TEST(XpuKernelExtentUnstated, theManifestListsABufferCheckedAtEachAccessWithNoExtent) {
+    // On the cpu `out[t]` is not listed: its check is made once, before the loop over the block's items.
+    EXPECT_EQ(unstatedOf("pooledUnstated"), "x");
+    EXPECT_EQ(unstatedOf("pooled"), "");
+    EXPECT_EQ(unstatedOf("pooledUntested"), "");
+    // A plain map is listed whole: its vector loop checks each buffer at every step, under the kernel's test.
+    EXPECT_EQ(unstatedOf("mapped"), "out,a,b");
+    EXPECT_EQ(unstatedOf("mappedStated"), "");
+    EXPECT_EQ(checksOn("mappedStated", 0) + checksOn("mappedStated", 1) + checksOn("mappedStated", 2), 0u);
+}
+
+// The same list from the device code, with the device checks asked for.
+TEST(XpuKernelExtentUnstated, theDeviceBuildListsTheSame) {
+    CAJETA_SKIP_IF_NO_HIP();
+    ASSERT_NE(onHip().jit, nullptr);
+    setenv("CAJETA_XPU_GPU_CHECKS", "1", 1);
+    Compiler compiler;
+    auto module = compileForInspection(compiler, kRows);
+    std::vector<MethodPtr> kernels;
+    for (auto& [k, m] : module->getStructures()["test.M"]->getMethods())
+        if (m && cajeta::xpu::isKernel(*m) && (m->getName() == "pooled" || m->getName() == "pooledUnstated")) kernels.push_back(m);
+    llvm::LLVMContext ctx;
+    llvm::Module host("xpu_extent_unstated_device_host", ctx);
+    std::vector<cajeta::xpu::KernelManifest> all;
+    cajeta::xpu::amd::emitKernelRegistration(kernels, host, "gfx1151", {}, &all);
+    unsetenv("CAJETA_XPU_GPU_CHECKS");
+    ASSERT_EQ(all.size(), 2u);
+    for (const cajeta::xpu::KernelManifest& m : all) {
+        std::string listed;
+        for (auto& u : m.unstated) listed += (listed.empty() ? "" : ",") + u.param;
+        EXPECT_EQ(listed, m.kernel == "test.M.pooled" ? "out" : "out,x") << m.kernel;
+    }
 }

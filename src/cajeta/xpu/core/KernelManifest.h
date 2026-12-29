@@ -88,6 +88,10 @@ namespace xpu {
         // What each buffer parameter is stated to hold, `@Extent(e)`, as written.
         struct Extent { std::string param, extent; };
         std::vector<Extent> extents;
+        // The buffer parameters with no stated extent that this build left bounds checks on at each access:
+        // inside a loop on the cpu, any on a device (kernel-buffer-extents spec 6.3).
+        struct Unstated { std::string param; unsigned checks = 0; };
+        std::vector<Unstated> unstated;
         bool restartable = false;
         bool drainsDevice = false;
         // False until derived — the conservative reading, never a claim.

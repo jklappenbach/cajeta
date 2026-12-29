@@ -518,7 +518,13 @@ std::vector<ArchHsaco> assembleHsacoPerArch(
         auto clone = llvm::CloneModule(deviceModule);   // assembleHsaco mutates
         std::vector<uint8_t> hsaco = assembleHsaco(*clone, *tm, arch);
         if (hsaco.empty()) return {};
-        out.push_back({arch, std::move(hsaco)});
+        out.push_back({arch, std::move(hsaco), {}});
+        for (llvm::Function& f : *clone)
+            for (unsigned k = 0; k < f.arg_size(); ++k) {
+                unsigned n = 0;
+                llvm::Attribute kept = f.getFnAttribute("cajeta.xpu.checks." + std::to_string(k));
+                if (kept.isValid() && !kept.getValueAsString().getAsInteger(10, n)) out.back().checks[f.getName().str()][k] = n;
+            }
     }
     return out;
 }

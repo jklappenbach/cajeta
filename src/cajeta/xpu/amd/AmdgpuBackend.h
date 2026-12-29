@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <map>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -57,6 +58,8 @@ namespace amd {
     struct ArchHsaco {
         std::string arch;
         std::vector<uint8_t> hsaco;
+        // With the device checks: the checks each kernel was left with, by argument.
+        std::map<std::string, std::map<unsigned, unsigned>> checks;
     };
     std::vector<ArchHsaco> assembleHsacoPerArch(
         llvm::Module& deviceModule, const std::vector<std::string>& arches);

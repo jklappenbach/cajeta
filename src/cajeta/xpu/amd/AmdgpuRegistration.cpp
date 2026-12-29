@@ -296,6 +296,9 @@ namespace amd {
                         archPinned = *pinnedWaves * m.waveWidth.value_or(32u);
                     fillOccupancy(m, ah.arch, archPinned);
                     applyAccess(m, access);
+                    if (auto kept = ah.checks.find(entryName); kept != ah.checks.end())
+                        for (auto& [param, n] : unstatedBuffers(method, ctx, kept->second, m.target))
+                            m.unstated.push_back({param, n});
                     applyNativeOps(m, kfn);
                     warnIfSpilling(m, softwareCoopTileBytesOf(kfn));
                     applyCost(m, method);

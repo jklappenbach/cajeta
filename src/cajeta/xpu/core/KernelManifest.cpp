@@ -228,6 +228,16 @@ namespace xpu {
             }
             root["extents"] = std::move(extents);
         }
+        if (!m.unstated.empty()) {
+            llvm::json::Array unstated;
+            for (const KernelManifest::Unstated& u : m.unstated) {
+                llvm::json::Object o;
+                o["param"] = u.param;
+                o["checks"] = (int64_t) u.checks;
+                unstated.push_back(std::move(o));
+            }
+            root["unstated"] = std::move(unstated);
+        }
         // Always present, so a kernel that should carry an mma and shows an
         // empty list is a visible absence rather than an omitted key.
         llvm::json::Array nativeOps;

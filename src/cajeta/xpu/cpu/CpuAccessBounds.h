@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <map>
 #include <cstdint>
 
 namespace llvm { class Function; }
@@ -25,6 +26,10 @@ namespace cajeta::xpu::cpu {
     // bytes in the launch's lengths.
     unsigned checkBufferAccesses(llvm::Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems,
                                  bool trap, bool ownMemory, uint64_t arrayArgs = 0, uint64_t wordArgs = 0);
+
+    // The checks a cpu block still makes at each access, by argument: those inside a loop that is not the
+    // checked copy a proof before the loop left behind.
+    std::map<unsigned, unsigned> checksLeftInLoops(llvm::Function& block);
 
     // Marks, as `cajeta.xpu.extent.shown.<argument>`, each buffer argument of `kernel` whose every access is
     // shown under the extent the kernel states of it. `kernel` is scalar code with its helpers inlined and its

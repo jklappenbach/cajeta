@@ -4,6 +4,8 @@
 #include "cajeta/xpu/core/DeclarationCheck.h"
 #include "cajeta/xpu/core/KernelExtent.h"
 
+#include "llvm/IR/CFG.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/Utils/Local.h"
@@ -1668,6 +1670,26 @@ private:
 unsigned showOwnArrays(Function& wrapper, unsigned realArgs, unsigned blockSizes, unsigned mostItems, bool trap) {
     static const bool note = std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE") != nullptr;
     return AccessBounds(wrapper, realArgs, blockSizes, mostItems, trap, /*ownMemory=*/true, note).showArrays();
+}
+
+std::map<unsigned, unsigned> checksLeftInLoops(Function& block) {
+    std::map<unsigned, unsigned> out;
+    DominatorTree dt(block);
+    LoopInfo li(dt);
+    for (Instruction& in : instructions(block)) {
+        auto* call = dyn_cast<CallInst>(&in);
+        if (!call || !call->getCalledFunction() || call->getCalledFunction()->getName() != "__cajeta_xpu_cpu_bounds_fault")
+            continue;
+        auto* arg = dyn_cast<ConstantInt>(call->getArgOperand(0));
+        if (!arg || arg->isNegative()) continue;
+        for (BasicBlock* from : predecessors(call->getParent())) {
+            bool counted = li.getLoopFor(from) != nullptr;
+            for (Loop* loop = li.getLoopFor(from); loop; loop = loop->getParentLoop())
+                if (findOptionMDForLoop(loop, "cajeta.loop.checked")) counted = false;
+            if (counted) ++out[(unsigned) arg->getZExtValue()];
+        }
+    }
+    return out;
 }
 
 unsigned showStatedExtents(Function& kernel) {

@@ -6,8 +6,10 @@
 #include "cajeta/method/Method.h"
 
 #include <cstdint>
+#include <map>
+#include <utility>
 
-namespace llvm { class Function; class Instruction; class Module; class Value; }
+namespace llvm { class Function; class Instruction; class LLVMContext; class Module; class Value; }
 #include <optional>
 #include <string>
 #include <vector>
@@ -48,6 +50,12 @@ namespace cajeta::xpu {
     // The bytes an argument of `fn` is stated to hold, worked out before `at` from the function's own
     // arguments, below zero as zero; null when the argument states nothing.
     llvm::Value* statedBytes(llvm::Function& fn, unsigned argument, llvm::Instruction* at);
+
+    // Of `checks`, the checks a build left on each argument of `kernel` at each access, those on a buffer that
+    // states no extent, by parameter. With CAJETA_XPU_UNSTATED set, each is also printed, for `target`.
+    std::vector<std::pair<std::string, unsigned>> unstatedBuffers(const MethodPtr& kernel, llvm::LLVMContext& ctx,
+                                                                  const std::map<unsigned, unsigned>& checks,
+                                                                  const std::string& target);
 
     // For each of `kernels` that states an extent and is built with bounds checks: a host function that a
     // launch holds the statements with, registered under the kernel's name. Once a kernel a module.
