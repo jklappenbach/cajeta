@@ -258,6 +258,86 @@ public class M {
         uint32 p = KernelThread.globalIdX();
         if (p < n) { out[p] = x[p % w]; }
     }
+    // The example of docs/xpu/README.md, as written there.
+    @Kernel
+    public static void rowSums(@Extent(rows) KernelBuffer<float32> out,
+                               @Extent(rows * cols) KernelBuffer<float32> x,
+                               uint32 rows, uint32 cols) {
+        uint32 r = KernelThread.globalIdX();
+        if (r < rows) {
+            float32 acc = 0.0f;
+            uint32 c = 0;
+            while (c < cols) { acc = acc + x[r * cols + c]; c = c + 1; }
+            out[r] = acc;
+        }
+    }
+    // A row taken a chunk at a time: the run is the smaller of what is left and the chunk.
+    @Kernel public static void chunked(KernelBuffer<int32> out, @Extent(n * c) KernelBuffer<int32> x,
+                                       uint32 n, uint32 c, uint32 chunk) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) {
+            int32 acc = 0;
+            uint32 c0 = 0;
+            while (c0 < c) {
+                uint32 cn = c - c0;
+                if (cn > chunk) { cn = chunk; }
+                uint32 cl = 0;
+                while (cl < cn) { acc = acc + x[p * c + c0 + cl]; cl = cl + 1; }
+                c0 = c0 + cn;
+            }
+            out[p] = acc;
+        }
+    }
+    // The run one longer than what is left.
+    @Kernel public static void chunkedOver(KernelBuffer<int32> out, @Extent(n * c) KernelBuffer<int32> x,
+                                           uint32 n, uint32 c, uint32 chunk) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) {
+            int32 acc = 0;
+            uint32 c0 = 0;
+            while (c0 < c) {
+                uint32 cn = c - c0 + 1;
+                if (cn > chunk) { cn = chunk; }
+                uint32 cl = 0;
+                while (cl < cn) { acc = acc + x[p * c + c0 + cl]; cl = cl + 1; }
+                c0 = c0 + cn;
+            }
+            out[p] = acc;
+        }
+    }
+    // A place set under the test the read is under.
+    @Kernel public static void gated(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n) {
+        uint32 p = KernelThread.globalIdX();
+        boolean active = p < n;
+        uint32 at = n;
+        if (active) { at = p; }
+        if (active) { out[p] = x[at]; }
+    }
+    // The same place read whether or not the test held: it may be `n`.
+    @Kernel public static void gatedOpen(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n) {
+        uint32 p = KernelThread.globalIdX();
+        boolean active = p < n;
+        uint32 at = n;
+        if (active) { at = p; }
+        int32 v = x[at];
+        if (active) { out[p] = v; }
+    }
+    // Four elements at a time.
+    @Kernel public static void quads(KernelBuffer<int32> out, @Extent(n * 4) KernelBuffer<int32> x, uint32 n) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) {
+            Vector<int32,4> v = x.vload<4>(p * 4);
+            out[p] = v.x + v.y + v.z + v.w;
+        }
+    }
+    // One element short of the last four.
+    @Kernel public static void quadsShort(KernelBuffer<int32> out, @Extent(n * 4 - 1) KernelBuffer<int32> x, uint32 n) {
+        uint32 p = KernelThread.globalIdX();
+        if (p < n) {
+            Vector<int32,4> v = x.vload<4>(p * 4);
+            out[p] = v.x + v.y + v.z + v.w;
+        }
+    }
     // Every `p0`-th element from `p1`, `len` of them.
     @Kernel public static void strided(KernelBuffer<int32> out, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
                                        uint32 p0, uint32 p1, uint32 len) {
@@ -406,6 +486,45 @@ public class M {
         out.download(v);
         return v[3] * 100 + v[15];
     }
+    // Four rows of five, element e holding e: the last row is 15 to 19.
+    public static int32 rowSumsLast() {
+        float32[] v = heap float32[20];
+        for (int64 e = 0; e < 20; ++e) { v[e] = (float32) e; }
+        KernelBuffer<float32> x #= heap KernelBuffer<float32>((uint64) 20);
+        x.upload(v);
+        KernelBuffer<float32> out #= heap KernelBuffer<float32>((uint64) 4);
+        KernelStream s #= KernelStream.current();
+        try { rowSums.launch(s, grid: [1], block: [4])(out, x, 4, 5); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument", "states", "'rowSums'"); }
+        float32[] got = heap float32[4];
+        out.download(got);
+        return (int32) got[3];
+    }
+    // Four rows of five in chunks of two: the last row is 15 to 19.
+    public static int32 chunkedLast() {
+        KernelBuffer<int32> x #= M.counting(32);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { chunked.launch(s, grid: [1], block: [4])(out, x, 4, 5, 2); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument", "states", "'chunked'"); }
+        return M.last(out);
+    }
+    public static int32 gatedLast() {
+        KernelBuffer<int32> x #= M.counting(8);
+        KernelBuffer<int32> out #= heap KernelBuffer<int32>((uint64) 4);
+        KernelStream s #= KernelStream.current();
+        try { gated.launch(s, grid: [1], block: [8])(out, x, 4); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument", "states", "'gated'"); }
+        return M.last(out);
+    }
+    public static int32 quadsLast() {
+        KernelBuffer<int32> x #= M.counting(16);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { quads.launch(s, grid: [1], block: [4])(out, x, 4); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument", "states", "'quads'"); }
+        return M.last(out);
+    }
     public static int32 mixedAt(uint32 other) {
         KernelBuffer<int32> x #= M.counting(80);
         KernelBuffer<int32> out #= M.counting(4);
@@ -545,6 +664,25 @@ TEST_F(XpuKernelExtentProof, aGenericKernelStatesExtentsToo) {
 TEST_F(XpuKernelExtentProof, aKernelWithABarrierIsShownAsWritten) {
     EXPECT_EQ(checksOn("staged", 1), 0u);
     EXPECT_EQ(run("stagedLast"), 400);
+}
+
+// 2.8: the documentation's example compiles, is shown whole, and sums its rows.
+TEST_F(XpuKernelExtentProof, theDocumentedExampleIsShown) {
+    EXPECT_EQ(checksOn("rowSums", 0) + checksOn("rowSums", 1), 0u);
+    EXPECT_EQ(run("rowSumsLast"), 15 + 16 + 17 + 18 + 19);
+}
+
+// The library's forms past the spec's three, each with its twin that must stay checked.
+TEST_F(XpuKernelExtentProof, theSmallerOfTwoAGatedPlaceAndAWideLoadAreShown) {
+    EXPECT_EQ(checksOn("chunked", 1), 0u);
+    EXPECT_EQ(run("chunkedLast"), 15 + 16 + 17 + 18 + 19);
+    EXPECT_GT(checksOn("chunkedOver", 1), 0u) << "a run one longer than what is left";
+    EXPECT_EQ(checksOn("gated", 1), 0u);
+    EXPECT_EQ(run("gatedLast"), 3);
+    EXPECT_GT(checksOn("gatedOpen", 1), 0u) << "the place is read where it may be the extent";
+    EXPECT_EQ(checksOn("quads", 1), 0u);
+    EXPECT_EQ(run("quadsLast"), 12 + 13 + 14 + 15);
+    EXPECT_GT(checksOn("quadsShort", 1), 0u) << "one element short of the last four";
 }
 
 // 5.2: the parts of an item's counter, by `/` and `%`, under the factors of what the counter was tested under.

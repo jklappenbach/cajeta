@@ -166,6 +166,17 @@ same way: an access past an end is not made, the kernel goes on, and
 the next `KernelStream.sync()` raises naming the kernel. The cpu
 backend names the argument and the place as well.
 
+A kernel's buffer parameter can state what it holds, `@Extent(n * m)`.
+Under `on` and `trap` a launch works the extent out once, on the host,
+whatever the backend, and a buffer that holds fewer elements raises
+`XpuLaunchException` before anything runs. An access to that buffer is
+then held to the extent, not to the buffer's length: an index inside the
+buffer and past the extent is refused too. A buffer whose every index the
+compiler shows under its extent gets no check, on the cpu and on amdgpu
+with `CAJETA_XPU_GPU_CHECKS=1`. Under `off` an extent is not worked out.
+`CAJETA_XPU_UNSTATED=1` at build lists each buffer that states no extent
+and is checked at each access.
+
 - Debug default: `on`. It is the most user-visible source of "why
   did my program crash?", so keep it loud.
 - Release default: `on`. Bounds violations are real bugs even in

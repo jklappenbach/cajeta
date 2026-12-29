@@ -97,6 +97,57 @@ verbs (`Workgroup.reduce`, `Workgroup.scan`), the integer dot products
 kernels in [llm.md](kernels-llm.md) and [xgboost.md](kernels-xgboost.md) are
 written in.
 
+A kernel can state how many elements of a buffer it may touch, with
+`@Extent` on the parameter, in the kernel's own integer parameters:
+
+```cajeta
+@Kernel
+public static void rowSums(@Extent(rows) KernelBuffer<float32> out,
+                           @Extent(rows * cols) KernelBuffer<float32> x,
+                           uint32 rows, uint32 cols) {
+    uint32 r = KernelThread.globalIdX();
+    if (r < rows) {
+        float32 acc = 0.0f;
+        uint32 c = 0;
+        while (c < cols) { acc = acc + x[r * cols + c]; c = c + 1; }
+        out[r] = acc;
+    }
+}
+```
+
+The extent is made of the kernel's integer parameters, a class template's
+integer parameters, whole numbers, `+`, `-`, `*` and parentheses. A launch
+works it out once on the host. A buffer that holds fewer elements raises
+`XpuLaunchException` naming the kernel, the parameter, the extent and the
+buffer's elements, and nothing runs.
+
+Where the compiler shows every index of a buffer under its stated extent,
+the buffer is not bounds-checked at all. It reads the kernel's own tests.
+These are shown:
+
+- a row-major index whose parts are each tested under their size,
+  `x[(p * h + i) * w + j]` inside `if (i < h && j < w)` or loops to `h` and
+  `w`. A signed part needs both tests, `i >= 0 && i < (int32) h`;
+- the parts of a counter, `t % ow` and `t / ow`, where `t` is tested under
+  a product that holds `ow`;
+- a strided index `offset + i * stride` for `i` under `count`, against
+  `@Extent(offset + (count - 1) * stride + 1)`;
+- the same through the smaller of two bounds, a difference that cannot
+  wrap, and a value set under the test the access is under.
+
+An index the compiler cannot show stays checked, against the stated extent
+instead of the buffer's length. What stops a proof is usually one of
+these: the index is a signed 32-bit value (`int32 xi`; keep it in a
+`uint32`), a test is signed where the index is unsigned (`o + 1 < oc` is a
+signed compare in a kernel; name `o + 1` in a `uint32` first), a remainder
+is by a size nothing shows above zero, or the index comes from the
+workgroup's position, which only the launch's grid bounds. Building with
+`CAJETA_XPU_CPU_BOUNDS_WHY=<part of the kernel's name>` prints, for each
+access not shown, the index, the extent and what was left that nothing
+bounds. `CAJETA_XPU_UNSTATED=1` lists every buffer that states no extent
+and is checked at each access, and a kernel's manifest carries the same
+list.
+
 Three things about this surface make adaptation possible.
 
 The wave width is a query. `Group.width()` is the lane count of the wave the
@@ -149,6 +200,7 @@ author and half are measured from its compiled code.
 
 | annotation | what it tells the toolchain |
 |---|---|
+| `@Extent(e)` on a `KernelBuffer` parameter | how many elements of that buffer the kernel may touch, in the kernel's own integer parameters. A launch with a smaller buffer raises `XpuLaunchException` and runs nothing; a buffer whose every index is shown under its extent is not bounds-checked |
 | `@Occupancy(maxThreads = N)` | the kernel's structural launch ceiling, so the backend budgets registers for the true block rather than a worst-case 1024 threads. On the cpu a launch with a larger block raises `XpuLaunchException` and runs nothing |
 | `@Occupancy(maxWaves = N)` | the same bound in waves, for a kernel written as N waves whose thread count follows the wave width (256 threads at wave 32, 512 at wave 64) |
 | `@Occupancy(maxRegisters = N)`, `minResident = N` | explicit register and residency pins; a spilling kernel's remedy (NVPTX honours all four; AMD has no register pin; Vulkan's workgroup size is a specialisation constant and the annotation is a no-op there) |
