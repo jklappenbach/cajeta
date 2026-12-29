@@ -97,6 +97,17 @@ public static void max2d<E>(KernelBuffer<E> out, KernelBuffer<E> argmax,
   template's integer parameters, integer constants, `+`, `-`, `*` and
   parentheses, it is accepted. Division, `min` and `max` are not: nothing in
   §5 needs them yet.
+- **2.9** When `e` calls `P.extent(a, b, ...)`, where `P` is a class, usually
+  the piece a type parameter names, and `extent` is a static `@Device`
+  method whose body is one `return` of an expression 2.2 accepts over its own
+  integer parameters, the call stands for that expression with its arguments
+  put in. A kernel generic over its view states `@Extent(V.extent(n, p0,
+  p1))`, and each view says what it reads: `Rows` returns `n`, `Strided`
+  returns `p1 + (n - 1) * p0 + 1`. (Julian 2026-12-29: "View supplies it
+  (Recommended)"; not chosen: "Leave them unstated".)
+- **2.10** When the method 2.9 names is missing, is not static, takes or
+  returns anything but integers, or has a body that is not one such
+  `return`, compilation fails naming the method.
 - **2.3** When `e` names anything else, such as a buffer, a local or a
   floating-point parameter, compilation fails naming it.
 - **2.4** When `@Extent` is on a parameter that is not a `KernelBuffer`, or on
@@ -205,14 +216,74 @@ report", "Compiler only".
   switch on its build prints it.
 - **6.4** When the two 128-wide block tiles that spill with the device checks
   run without a spill, the amdgpu default can be asked of Julian again.
+- **6.6** When a kernel states extents, it states all of its buffers' that
+  can be stated, together. On gfx1151 a kernel with one buffer shown and
+  another still checked ran slower than with both checked (measured
+  2026-12-29, op-relu 1.065 against 1.008).
+- **6.7** When this work is done, the tile kernels state their grids (§8)
+  and their buffers' extents, and the view-generic pattern kernels state
+  theirs through their views (2.9).
 
-## 6. The kernels library
+## 8. Stating a grid
 
-*To be written with §7.3.*
+Julian 2026-12-29: "State the grid (Recommended)". Not chosen: "Test in the
+kernel", "Leave tiles checked". Found in unit 9: a tile's indexes come from
+its workgroup's position, which no test in the kernel bounds; the launch's
+grid does. In each of the two block tiles that spill on amdgpu with the
+device checks, about 155 of 170 checks are of this kind.
+
+```cajeta
+@Kernel
+@Grid(x = ((m + 127) / 128) * ((n + 127) / 128) * used)
+public static void tile(@Extent(used * m * n) KernelBuffer<E> c, ...,
+                        uint32 m, uint32 n, uint32 k, uint32 kChunk, uint32 used, ...) {
+    uint32 ntiles = (n + 127) / 128;
+    uint32 tilesAll = ((m + 127) / 128) * ntiles;
+    uint32 sp = Workgroup.x() / tilesAll;
+```
+
+- **8.1** When a kernel carries `@Grid(x = e)`, with `y = e` and `z = e` as
+  it needs, it may be launched over at most that many workgroups in each
+  stated dimension. A dimension not stated is not held.
+- **8.2** When `e` is made of the kernel's integer parameters, a class
+  template's integer parameters, integer constants, `+`, `-`, `*`, `/` and
+  parentheses, it is accepted. `/` is whole-number division, as in a kernel;
+  a grid is a count of tiles, and a count of tiles is a division.
+- **8.3** When `e` names anything else, or `@Grid` is on a method that is
+  not a kernel, or a dimension is given twice, compilation fails naming it.
+- **8.4** When a launch's grid is larger than a stated dimension, or the
+  dimension's value does not fit 64 bits, divides by zero or is below zero,
+  the launch raises `XpuLaunchException` naming the kernel, the dimension,
+  what was stated and the grid passed, and nothing runs. It is worked out
+  once, on the host, whatever the backend, with the extents (3.5), and not
+  at all when bounds checking is off (3.3).
+- **8.5** When a kernel states a grid dimension, the compiler takes the
+  workgroup's number in that dimension as under it: `Workgroup.x()` is
+  under `x`. The stated expression is worked out as the kernel would work it
+  out, so a value the kernel computes the same way is the same value to the
+  proof (`tilesAll` above).
+- **8.6** When a kernel declares its largest block, `@Occupancy(maxThreads =
+  N)`, the compiler takes a thread's number in its block as under `N`. (The
+  launch already holds the block to it.)
+- **8.7** When an index is shown under its buffer's extent with the help of
+  8.5 or 8.6, the access gets no check (4.1), and each has a test of a
+  kernel that must stay checked: one that reads a tile past the stated grid,
+  and one whose block is not declared.
+- **8.8** When a kernel's signature is shown in documentation, to a driver
+  or in its manifest, its stated grid is part of it.
 
 ## 7. Open questions
 
-None. Settled with Julian 2026-12-28: the spelling (§2), the index forms (§5),
+Settled with Julian 2026-12-29, after unit 9: a kernel states its grid (§8);
+a view supplies the extent of what it reads (2.9); in a kernel a literal
+takes the other operand's reading (open-defects D-32 (3): "Follow the other
+operand (Recommended)"; not chosen: "Same, subtraction stays signed", "Leave
+it"); and the library goes on stating extents family by family, whole kernels
+at a time ("State extents, family by family (Recommended)"; not chosen:
+"Teach the loop proof", "Both, loop proof first", "Neither for now"). §8 and
+2.9 are Claude's drafts of those decisions, for approval.
+
+Settled with Julian 2026-12-28: the spelling (§2), the index forms (§5),
 the kernels library's part (§6), what a kept check compares with (4.2), the
 strided extent (5.3), kernels only (2.4) and where the report lives (6.3). The
 operators of 2.2 follow from 5.3 and are Claude's proposal, for approval with
