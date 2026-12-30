@@ -142,11 +142,7 @@ struct ExtentProof::Impl {
                 // A thread's lane in its wave, counted from the wave's mask: under the wave's width.
                 if (id->getIntrinsicID() == Intrinsic::amdgcn_mbcnt_hi && id->arg_size() == 2)
                     if (auto* low = dyn_cast<IntrinsicInst>(id->getArgOperand(1)); low && low->getIntrinsicID() == Intrinsic::amdgcn_mbcnt_lo) {
-                        StringRef features = f.getFnAttribute("target-features").getValueAsString();
-                        unsigned wave = features.contains("+wavefrontsize32") && !features.contains("+wavefrontsize64") ? 32 : 64;
-                        if (f.hasFnAttribute("cajeta.xpu.wave") && !features.contains("wavefrontsize"))
-                            if (f.getFnAttribute("cajeta.xpu.wave").getValueAsString().getAsInteger(10, wave) || wave == 0) wave = 64;
-                        always.push_back({CmpInst::ICMP_ULT, id, ConstantInt::get(id->getType(), wave)});
+                        always.push_back({CmpInst::ICMP_ULT, id, ConstantInt::get(id->getType(), deviceWaveWidth(f))});
                     }
             }
         }
@@ -712,6 +708,14 @@ struct ExtentProof::Impl {
         return false;
     }
 };
+
+unsigned deviceWaveWidth(const Function& f) {
+    StringRef features = f.getFnAttribute("target-features").getValueAsString();
+    unsigned wave = features.contains("+wavefrontsize32") && !features.contains("+wavefrontsize64") ? 32 : 64;
+    if (f.hasFnAttribute("cajeta.xpu.wave") && !features.contains("wavefrontsize"))
+        if (f.getFnAttribute("cajeta.xpu.wave").getValueAsString().getAsInteger(10, wave) || wave == 0) wave = 64;
+    return wave;
+}
 
 ExtentProof::ExtentProof(Function& f, DominatorTree& dt, LoopInfo& li, ScalarEvolution& se)
     : impl(std::make_unique<Impl>(f, dt, li, se)) {}

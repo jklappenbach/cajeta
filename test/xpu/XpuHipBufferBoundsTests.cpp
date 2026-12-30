@@ -59,6 +59,23 @@ public class B {
         Barrier.workgroup();
         out[(int64) t] = s[(int64) (t + off)] + pad[(int64) t];
     }
+    // A shared array read in a loop at a place made of a row and a column, as a tile reads what it staged.
+    @Kernel public static void staged(KernelBuffer<int32> out, uint32 row, uint32 n) {
+        Shared<int32> s = shared int32[32];
+        Shared<int32> pad = shared int32[64];
+        uint32 t = KernelThread.x();
+        s[(int64) t] = 1;
+        s[(int64) (t + 16)] = 1;
+        pad[(int64) t] = 1000;
+        pad[(int64) (t + 16)] = 1000;
+        pad[(int64) (t + 32)] = 1000;
+        pad[(int64) (t + 48)] = 1000;
+        Barrier.workgroup();
+        int32 sum = 0;
+        uint32 k = 0;
+        while (k < n) { sum = sum + s[(int64) (row * 8 + k)]; k = k + 1; }
+        out[(int64) t] = sum;
+    }
     @Kernel public static void kept(KernelBuffer<int32> out, uint32 off) {
         Shared<int32> s = shared int32[16];
         Shared<int32> pad = shared int32[64];
@@ -192,6 +209,30 @@ public class B {
         if (h[0] != 100) { r = r + 1000; }
         return r;
     }
+    /**
+     * `n` elements of row `row` of a 32-element shared array of ones beside one of thousands: 100 + their sum,
+     * or what the refusal said, plus 1000 when a sum holds anything that is not one of the array's own.
+     */
+    public static int32 stagedSum(uint32 row, uint32 n) {
+        KernelBuffer<int32> out #= B.of(16, 0, 0);
+        KernelStream s #= KernelStream.current();
+        int32 r = 100;
+        boolean refused = false;
+        try {
+            staged.launch(s, grid: [1], block: [16])(out, row, n);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            r = B.said(e, "would pass the end", "it was not made", "'staged'");
+            refused = true;
+        }
+        int32[] got = heap int32[16];
+        out.download(got);
+        int32 outside = 0;
+        for (int64 j = 0; j < 16; ++j) { if (got[j] != (int32) n) { outside = outside + 1; } }
+        if (!refused) { r = r + got[0]; }
+        if (outside > 0) { r = r + 1000; }
+        return r;
+    }
     /** A block of `n` of a kernel that declares 16: 100 + what the first work item read, or what the refusal said. */
     public static int32 rankedOf(uint32 n) {
         KernelBuffer<int32> out #= B.of(64, 0, 0);
@@ -299,6 +340,17 @@ TEST(XpuHipBufferBounds, aSharedArrayIsCheckedAgainstItsDeclaredSize) {
     EXPECT_EQ(scratchAt(0), 116);
     EXPECT_EQ(scratchAt(1), kRefusedNamingAll);
     EXPECT_EQ(scratchAt(0), 116);
+}
+
+// A read past a shared array, at a place made in a loop, raises and reads the array's own elements.
+TEST(XpuHipBufferBounds, aReadPastASharedArrayInALoopRaisesAndReadsNothingOutside) {
+    CAJETA_SKIP_IF_NO_HIP();
+    auto jit = built();
+    ASSERT_NE(jit, nullptr);
+    auto stagedSum = jit->lookup<int32_t (*)(uint32_t, uint32_t)>("stagedSum");
+    EXPECT_EQ(stagedSum(3, 8), 108);
+    EXPECT_EQ(stagedSum(3, 9), kRefusedNamingAll);
+    EXPECT_EQ(stagedSum(3, 8), 108);
 }
 
 // A write past a shared array goes to spare bytes, not to the array's own start.

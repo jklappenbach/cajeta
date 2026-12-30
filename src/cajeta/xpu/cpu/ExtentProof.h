@@ -18,6 +18,9 @@ namespace llvm {
 
 namespace cajeta::xpu::cpu {
 
+    // The lanes in a wave of device kernel `f`, 64 where its build does not say.
+    unsigned deviceWaveWidth(const llvm::Function& f);
+
     // Works on a kernel's scalar code, before its loops are vectorized, where the kernel's own tests still
     // stand around its accesses. An index is taken at its largest: each of its parts at the most the tests,
     // loops, divisions and remainders around it allow. It is shown when that is under the stated extent

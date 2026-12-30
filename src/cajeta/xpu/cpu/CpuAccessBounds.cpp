@@ -186,6 +186,13 @@ private:
                     const unsigned most = deviceBlockItems(*ii->getFunction());
                     return most && w >= 11 ? both(ConstantRange(APInt(w, 0), APInt(w, most))) : out;
                 }
+                // The lanes below a lane in the low half of its wave: under 32 where a wave is 32 wide.
+                case Intrinsic::amdgcn_mbcnt_lo: {
+                    auto* from = dyn_cast<ConstantInt>(ii->getArgOperand(1));
+                    if (!from || !from->isZero() || w < 6 || deviceWaveWidth(*ii->getFunction()) != 32) return out;
+                    if (xpuFault("bounds-lanes-loose")) return out;
+                    return both(ConstantRange(APInt(w, 0), APInt(w, 32)));
+                }
                 case Intrinsic::umin: return both(of(ii->getArgOperand(0), depth + 1).umin(of(ii->getArgOperand(1), depth + 1)));
                 case Intrinsic::umax: return both(of(ii->getArgOperand(0), depth + 1).umax(of(ii->getArgOperand(1), depth + 1)));
                 case Intrinsic::smin: return both(of(ii->getArgOperand(0), depth + 1).smin(of(ii->getArgOperand(1), depth + 1)));
@@ -369,6 +376,7 @@ public:
                            << ", lane " << g.root.lane << (g.ptr->stripPointerCasts() == owner(g.first.at) ? "" : ", not from its start")
                            << "\n";
                     ranges.tell(g.root.value, 1, 7);
+                    tellSteps(g.ptr, owner(g.first.at), ranges);
                 }
                 return shown;
             });
@@ -402,14 +410,18 @@ public:
             }
         for (const Group& g : groups) check(g);
         for (const Run& r : runs) checkRun(r);
-        // How many checks each buffer argument was left with, for whoever reads the build.
+        // How many checks each buffer argument and the kernel's own arrays were left with, for the build's reader.
         std::map<unsigned, unsigned> kept;
-        for (const Group& g : groups)
-            if (auto* arg = dyn_cast_or_null<Argument>(g.first.fork || g.first.kept || g.first.lanes || g.first.handle
-                                                           ? nullptr : owner(g.first.at));
-                arg && !itemSlots(arg))
-                ++kept[arg->getArgNo()];
-        for (auto& [arg, n] : kept) f.addFnAttr("cajeta.xpu.checks." + std::to_string(arg), std::to_string(n));
+        unsigned own = 0;
+        for (const Group& g : groups) {
+            if (g.first.fork || g.first.kept || g.first.lanes || g.first.handle) continue;
+            Value* of = owner(g.first.at);
+            if (auto* arg = dyn_cast_or_null<Argument>(of)) kept[arg->getArgNo()] += !itemSlots(arg);
+            else if (of && ownBytes(of)) ++own;
+        }
+        for (auto& [arg, n] : kept)
+            if (n) f.addFnAttr("cajeta.xpu.checks." + std::to_string(arg), std::to_string(n));
+        if (own) f.addFnAttr("cajeta.xpu.checks.own", std::to_string(own));
         if (record) {
             cast<Instruction>(lengths)->eraseFromParent();
             reportAtReturns();
@@ -618,6 +630,17 @@ public:
         ConstantRange off = sum(sum(*under, scaled), ConstantRange(g.low));
         if (wraps || off.isEmptySet() || off.isFullSet() || off.getSignedMin().isNegative()) return false;
         return off.getUnsignedMax().ult(APInt(64, *size) - span + 1);
+    }
+
+    // Prints each step between `base` and `p` with its range, for whoever asks why an access stays checked.
+    void tellSteps(Value* p, Value* base, Ranges& ranges) {
+        for (unsigned hops = 0; hops < 16 && p != base; ++hops) {
+            auto* gep = dyn_cast<GEPOperator>(p);
+            if (!gep) { errs() << "    step" << *p << "\n"; return; }
+            errs() << "    step" << *gep << "\n";
+            for (Value* v : gep->indices()) if (!isa<Constant>(v)) ranges.tell(v, 2, 8);
+            p = gep->getPointerOperand();
+        }
     }
 
     // The range of `p`'s distance from `base`, reached through offsets and casts; none when it is not known.
@@ -1570,16 +1593,16 @@ private:
             narrow = wide ? home.isSignedIntN(64)
                           : g.root.form == Form::Signed ? home.isSignedIntN(32) : !home.isNegative() && home.isIntN(32);
         }
-        // Reads of a buffer from an address made in several steps: the bytes from the buffer's start are chosen,
-        // theirs or the ones that land the group at the start, so that no second address is held for the choice.
-        if (!narrow && reads && buffer && isa<Argument>(base) && !xpuFault("bounds-wide-by-address")) {
+        // Reads from an address made in several steps, a buffer's or the kernel's own memory's: the bytes from the
+        // owner's start are chosen, theirs or the ones that land the group at the start, so no second address is held.
+        if (!narrow && reads && (buffer ? isa<Argument>(base) : fitsOwn) && !xpuFault("bounds-wide-by-address")) {
             ++movedByIndex;
             keepFault(b, bad);
             Value* shared = g.ptr;
             if (part) shared = b.CreateGEP(b.getInt8Ty(), g.ptr, b.CreateMul(widened(part), ConstantInt::get(index, g.scale.sextOrTrunc(w))));
             Value* bytes = b.CreateSub(b.CreatePtrToInt(shared, index), b.CreatePtrToInt(base, index));
             Value* chosen = b.CreateSelect(bad, ConstantInt::get(index, (-g.low).sextOrTrunc(w)), bytes, "bounds.bytes");
-            Value* from = b.CreateSelect(b.CreateICmpNE(most, b.getInt64(0)), base, sink, "bounds.base");
+            Value* from = buffer ? b.CreateSelect(b.CreateICmpNE(most, b.getInt64(0)), base, sink, "bounds.base") : base;
             for (const Access* a : all)
                 retarget(a, b.CreateGEP(b.getInt8Ty(), from, b.CreateAdd(chosen, ConstantInt::get(index, a->fixed, /*IsSigned=*/true))));
             return true;

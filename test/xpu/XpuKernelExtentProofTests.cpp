@@ -848,16 +848,17 @@ struct OnHip {
     std::string code;
 };
 
-OnHip& onHip() {
-    static OnHip made;
-    if (made.jit) return made;
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("cajeta_extent_hip_" + std::to_string(getpid()));
+// `program`'s class `cls` built for hip with the device checks, with its device code.
+OnHip builtOnHip(const char* program, const char* cls, const char* tag) {
+    OnHip made;
+    const std::filesystem::path dir = std::filesystem::temp_directory_path()
+        / ("cajeta_extent_hip_" + std::string(tag) + std::to_string(getpid()));
     std::filesystem::create_directories(dir);
     setenv("CAJETA_XPU_GPU_CHECKS", "1", 1);
     setenv("CAJETA_XPU_DUMP_BC", dir.string().c_str(), 1);
     CajetaJit::Options o;
     o.xpuBackends = {cajeta::xpu::Backend::Amdgpu};
-    made.jit = CajetaJit::compile(kRows, "test.M", o);
+    made.jit = CajetaJit::compile(program, cls, o);
     unsetenv("CAJETA_XPU_DUMP_BC");
     unsetenv("CAJETA_XPU_GPU_CHECKS");
     for (auto& entry : std::filesystem::directory_iterator(dir)) {
@@ -872,10 +873,15 @@ OnHip& onHip() {
     return made;
 }
 
-// How many checks the device code of `kernel` was left with on its argument `argument`, as its build recorded
-// them; -1 when the kernel is not in the code.
-int checksOnDevice(const std::string& kernel, unsigned argument) {
-    const std::string& code = onHip().code;
+OnHip& onHip() {
+    static OnHip made;
+    if (!made.jit) made = builtOnHip(kRows, "test.M", "rows_");
+    return made;
+}
+
+// How many checks `code`'s device kernel `kernel` was left with on `what`, an argument's number or `own` for
+// the kernel's own arrays, as its build recorded them; -1 when the kernel is not in the code.
+int checksIn(const std::string& code, const std::string& kernel, const std::string& what) {
     for (size_t at = code.find("\ndefine "); at != std::string::npos; at = code.find("\ndefine ", at + 1)) {
         const size_t line = code.find('\n', at + 1);
         const size_t named = code.find(kernel, at);
@@ -889,12 +895,56 @@ int checksOnDevice(const std::string& kernel, unsigned argument) {
         const size_t attrs = code.find("\nattributes #" + number + " = {", line);
         if (attrs == std::string::npos) return -1;
         const std::string all = code.substr(attrs, code.find('\n', attrs + 1) - attrs);
-        const std::string key = "\"cajeta.xpu.checks." + std::to_string(argument) + "\"=\"";
+        const std::string key = "\"cajeta.xpu.checks." + what + "\"=\"";
         const size_t found = all.find(key);
         return found == std::string::npos ? 0 : std::stoi(all.substr(found + key.size()));
     }
     return -1;
 }
+
+int checksOnDevice(const std::string& kernel, unsigned argument) {
+    return checksIn(onHip().code, kernel, std::to_string(argument));
+}
+
+// A matrix's rows scaled from a shared array: each lane reads the rows it holds, two apart from its half of
+// the wave. With sixteen factors every read is inside; with fifteen the last row's is one past.
+const char* kRowsOfAMatrix = R"CJ(package test;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.CooperativeMatrix;
+import cajeta.xpu.Kernel;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+public class R {
+    @Kernel(targets = {"gpu"})
+    public static void scaled(KernelBuffer<float32> y) {
+        Shared<float32> rowF = shared float32[16];
+        Shared<float32> colF = shared float32[16];
+        uint32 t = KernelThread.x();
+        rowF[t % 16] = 1.0f;
+        colF[t % 16] = 2.0f;
+        Barrier.workgroup();
+        CooperativeMatrix<float32,16,16,2> acc;
+        acc.splat(0.0f);
+        acc.rank1Accum(rowF, colF);
+        acc.store(y, 0, 0, 16);
+    }
+    @Kernel(targets = {"gpu"})
+    public static void scaledShort(KernelBuffer<float32> y) {
+        Shared<float32> rowF = shared float32[15];
+        Shared<float32> colF = shared float32[16];
+        uint32 t = KernelThread.x();
+        rowF[t % 15] = 1.0f;
+        colF[t % 16] = 2.0f;
+        Barrier.workgroup();
+        CooperativeMatrix<float32,16,16,2> acc;
+        acc.splat(0.0f);
+        acc.rank1Accum(rowF, colF);
+        acc.store(y, 0, 0, 16);
+    }
+    public static int32 run() { return 1; }
+}
+)CJ";
 
 template <typename... A> int32_t onDevice(const char* name, A... a) {
     return onHip().jit->lookup<int32_t (*)(A...)>(name)(a...);
@@ -934,6 +984,22 @@ TEST(XpuKernelExtentProofOnHip, aTileIsShownByItsGridAndItsBlockOnTheDevice) {
     EXPECT_GT(checksOnDevice("tiledAnyGrid", 0), 0);
     EXPECT_GT(checksOnDevice("tiledAnyBlock", 0), 0);
     EXPECT_EQ(onDevice("tiledOverEnds"), kRefusedAtSync);
+}
+
+// A lane's rows of a matrix come from its place in its wave, which is under the wave's width: a shared array
+// that holds every row is read with no check, and one a row short keeps its check.
+TEST(XpuKernelExtentProofOnHip, aMatrixsRowsOfASharedArrayNeedNoCheck) {
+    CAJETA_SKIP_IF_NO_HIP();
+    OnHip made = builtOnHip(kRowsOfAMatrix, "test.R", "matrix_");
+    ASSERT_NE(made.jit, nullptr);
+    EXPECT_EQ(checksIn(made.code, "scaled", "own"), 0);
+    EXPECT_GT(checksIn(made.code, "scaledShort", "own"), 0);
+    // Without the wave's width the same read is one past as far as the build can tell.
+    setenv("CAJETA_XPU_FAULT", "bounds-lanes-loose", 1);
+    OnHip loose = builtOnHip(kRowsOfAMatrix, "test.R", "matrix_loose_");
+    unsetenv("CAJETA_XPU_FAULT");
+    ASSERT_NE(loose.jit, nullptr);
+    EXPECT_GT(checksIn(loose.code, "scaled", "own"), 0);
 }
 
 // Their twins stay checked and raise at the sync. Each overrun is inside the buffer it is made on.
