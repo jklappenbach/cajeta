@@ -513,13 +513,51 @@ public:
         return showExtentsHeld(all, fam, why && f.getName().contains(why));
     }
 
+    // The blocks the kernel can reach: a branch or a switch on a number goes one way only, and so does one on a
+    // join that every way in found so far hands the same number.
+    SmallPtrSet<BasicBlock*, 32> reachedBlocks() {
+        SmallPtrSet<BasicBlock*, 32> out;
+        std::set<std::pair<BasicBlock*, BasicBlock*>> taken;
+        SmallVector<BasicBlock*, 32> work{&f.getEntryBlock()};
+        auto fixed = [&](Value* on, BasicBlock* in) -> ConstantInt* {
+            if (auto* number = dyn_cast<ConstantInt>(on)) return number;
+            auto* join = dyn_cast<PHINode>(on);
+            if (!join || join->getParent() != in) return nullptr;
+            ConstantInt* one = nullptr;
+            for (unsigned k = 0; k < join->getNumIncomingValues(); ++k) {
+                if (!taken.count({join->getIncomingBlock(k), in})) continue;
+                auto* number = dyn_cast<ConstantInt>(join->getIncomingValue(k));
+                if (!number || (one && one->getValue() != number->getValue())) return nullptr;
+                one = number;
+            }
+            return one;
+        };
+        while (!work.empty()) {
+            BasicBlock* bb = work.pop_back_val();
+            out.insert(bb);
+            Instruction* end = bb->getTerminator();
+            SmallVector<BasicBlock*, 4> next;
+            auto* br = dyn_cast<BranchInst>(end);
+            auto* sw = dyn_cast<SwitchInst>(end);
+            ConstantInt* on = br && br->isConditional() ? fixed(br->getCondition(), bb) : sw ? fixed(sw->getCondition(), bb) : nullptr;
+            if (on && br) next.push_back(br->getSuccessor(on->isZero() ? 1 : 0));
+            else if (on && sw) next.push_back(sw->findCaseValue(on)->getCaseSuccessor());
+            else next.append(succ_begin(bb), succ_end(bb));
+            for (BasicBlock* to : next)
+                if (taken.insert({bb, to}).second) work.push_back(to);
+        }
+        return out;
+    }
+
     unsigned showExtentsHeld(ArrayRef<Access> all, FunctionAnalysisManager& fam, bool told) {
         ExtentProof proof(f, fam.getResult<DominatorTreeAnalysis>(f), fam.getResult<LoopAnalysis>(f),
                           fam.getResult<ScalarEvolutionAnalysis>(f));
         std::map<Argument*, bool> buffers;
+        const SmallPtrSet<BasicBlock*, 32> reached = reachedBlocks();
         for (const Access& a : all) {
             auto* arg = dyn_cast_or_null<Argument>(a.fork || a.kept || a.lanes || a.handle ? nullptr : owner(a.at));
             if (!arg || !f.hasFnAttribute("cajeta.xpu.extent." + std::to_string(arg->getArgNo()))) continue;
+            if (!reached.count(a.in->getParent())) continue;
             auto [it, fresh] = buffers.try_emplace(arg, reachedOnlyByAccesses(arg));
             if (!it->second) continue;
             std::string why;

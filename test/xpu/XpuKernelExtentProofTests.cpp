@@ -418,6 +418,122 @@ public class M {
         uint32 r = 0;
         while (r < 4) { c[(m0 + r) * n + n0 + t] = (int32) (wg + 1); r = r + 1; }
     }
+    // Ragged tiles of four by four in planes, a plane a slice of the grid: a whole tile is stored four wide
+    // under `m0 + 4 <= m`, an edge tile element by element under its own tests.
+    @Kernel @Occupancy(maxThreads = 4) @Grid(x = ((m + 3) / 4) * ((n + 3) / 4) * slices)
+    public static void planed(@Extent(slices * m * n) KernelBuffer<int32> c, uint32 m, uint32 n, uint32 slices) {
+        uint32 t = KernelThread.x();
+        uint32 ntiles = (n + 3) / 4;
+        uint32 tilesAll = ((m + 3) / 4) * ntiles;
+        uint32 sp = Workgroup.x() / tilesAll;
+        uint32 wid = Workgroup.x() - sp * tilesAll;
+        uint32 plane = sp * m * n;
+        uint32 mi = wid / ntiles;
+        uint32 nj = wid - mi * ntiles;
+        uint32 m0 = mi * 4;
+        uint32 n0 = nj * 4;
+        uint32 r = m0 + t;
+        int32 v = (int32) (Workgroup.x() + 1);
+        if (m0 + 4 <= m && n0 + 4 <= n) { c.vstore(plane + r * n + n0, heap Vector<int32,4>(v, v, v, v)); }
+        else {
+            uint32 j = 0;
+            while (j < 4) {
+                uint32 q = n0 + j;
+                if (r < m && q < n) { c[plane + r * n + q] = v; }
+                j = j + 1;
+            }
+        }
+    }
+    // The whole tile's test leaves out its columns: the four-wide store may pass a row's end.
+    @Kernel @Occupancy(maxThreads = 4) @Grid(x = ((m + 3) / 4) * ((n + 3) / 4) * slices)
+    public static void planedOpen(@Extent(slices * m * n) KernelBuffer<int32> c, uint32 m, uint32 n, uint32 slices) {
+        uint32 t = KernelThread.x();
+        uint32 ntiles = (n + 3) / 4;
+        uint32 tilesAll = ((m + 3) / 4) * ntiles;
+        uint32 sp = Workgroup.x() / tilesAll;
+        uint32 wid = Workgroup.x() - sp * tilesAll;
+        uint32 plane = sp * m * n;
+        uint32 mi = wid / ntiles;
+        uint32 nj = wid - mi * ntiles;
+        uint32 m0 = mi * 4;
+        uint32 n0 = nj * 4;
+        uint32 r = m0 + t;
+        int32 v = (int32) (Workgroup.x() + 1);
+        if (m0 + 4 <= m) { c.vstore(plane + r * n + n0, heap Vector<int32,4>(v, v, v, v)); }
+        else {
+            uint32 j = 0;
+            while (j < 4) {
+                uint32 q = n0 + j;
+                if (r < m && q < n) { c[plane + r * n + q] = v; }
+                j = j + 1;
+            }
+        }
+    }
+    // A place tested four from the end. As an eighth of something `at + 4` cannot wrap, and the test bounds `at`.
+    @Kernel public static void eighth(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 from) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 at = from / 8;
+        if (g == 0 && at + 4 <= n) { Vector<int32,4> v = x.vload<4>(at); out[0] = v.x + v.w; }
+    }
+    // The place handed in whole: `at + 4` may wrap to a small number, and then the test says nothing of `at`.
+    @Kernel public static void handed(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 at) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && at + 4 <= n) { Vector<int32,4> v = x.vload<4>(at); out[0] = v.x + v.w; }
+    }
+    // A column tested as a sum and placed term by term: worked out at one width, both wrap together.
+    @Kernel public static void summed(@Extent(m * n) KernelBuffer<int32> c, uint32 m, uint32 n, uint32 r, uint32 q0, uint32 qd) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && r < m && q0 + qd < n) { c[r * n + q0 + qd] = 7; }
+    }
+    // The tested sum times the rows, term by term.
+    @Kernel public static void summedTimes(@Extent(m * n) KernelBuffer<int32> c, uint32 m, uint32 n, uint32 r, uint32 q0, uint32 qd) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && r < m && q0 + qd < n) { c[q0 * m + qd * m + r] = 7; }
+    }
+    // The same test with the place summed after widening: the test's sum may wrap where the place does not.
+    @Kernel public static void summedWide(@Extent(m * n) KernelBuffer<int32> c, uint32 m, uint32 n, uint32 r, uint32 q0, uint32 qd) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && r < m && q0 + qd < n) { c[(int64) (r * n) + (int64) q0 + (int64) qd] = 7; }
+    }
+    @Device static int32 none() { return 0; }
+    // A write behind a test that is never true in this kernel is not one of its accesses.
+    @Kernel public static void never(@Extent(n) KernelBuffer<int32> x, uint32 n, uint32 i) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0) {
+            if (M.none() == 1) { x[n + i] = 1; }
+            if (i < n) { x[i] = 5; }
+        }
+    }
+    // A place with bits cleared is at most the place; with bits set it may be past it.
+    @Kernel public static void rounded(@Extent(n) KernelBuffer<int32> x, uint32 n, uint32 i, int32 up) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && i < n) {
+            if (up == 0) { x[i & 4294967292] = 3; }
+        }
+    }
+    @Kernel public static void roundedUp(@Extent(n) KernelBuffer<int32> x, uint32 n, uint32 i, int32 up) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && i < n) {
+            if (up == 0) { x[i & 4294967292] = 3; }
+            if (up == 1) { x[i | 3] = 3; }
+        }
+    }
+    // The test that is never true joined to one that may be: still never reached.
+    @Kernel public static void neverBoth(@Extent(n) KernelBuffer<int32> x, uint32 n, uint32 i) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0) {
+            if (M.none() == 1 && i < n) { x[n + i] = 1; }
+            if (i < n) { x[i] = 5; }
+        }
+    }
+    // The same with the test handed in: it may be true.
+    @Kernel public static void sometimes(@Extent(n) KernelBuffer<int32> x, uint32 n, uint32 i, int32 which) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0) {
+            if (which == 1) { x[n + i] = 1; }
+            if (i < n) { x[i] = 5; }
+        }
+    }
     // Every `p0`-th element from `p1`, `len` of them.
     @Kernel public static void strided(KernelBuffer<int32> out, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
                                        uint32 p0, uint32 p1, uint32 len) {
@@ -632,6 +748,68 @@ public class M {
         c.download(v);
         return v[63] * 10 + v[0] + 1000 * v[64];
     }
+    // Two planes of 6 by 10 in a buffer of 128: twelve tiles, the last two rows and the last two columns ragged.
+    public static int32 planedEnds() {
+        KernelBuffer<int32> c #= M.zeros(128);
+        KernelStream s #= KernelStream.current();
+        try { planed.launch(s, grid: [12], block: [4])(c, 6, 10, 2); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 0", "states", "'planed'"); }
+        int32[] v = heap int32[128];
+        c.download(v);
+        return v[0] + 10 * v[59] + 100 * v[119] + 10000 * v[120];
+    }
+    // Eight stated of sixteen, read four wide at `from / 8`.
+    public static int32 eighthAt(uint32 from) {
+        KernelBuffer<int32> x #= M.counting(16);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { eighth.launch(s, grid: [1], block: [4])(out, x, 8, from); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "'eighth'"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
+    }
+    // Three rows of four over twelve counted: elements 9 and 11 after a write at row 2, column `q0 + qd`.
+    public static int32 summedAt(int32 which, uint32 q0, uint32 qd) {
+        KernelBuffer<int32> c #= M.counting(12);
+        KernelStream s #= KernelStream.current();
+        try {
+            if (which == 0) { summed.launch(s, grid: [1], block: [4])(c, 3, 4, 2, q0, qd); }
+            if (which == 1) { summedWide.launch(s, grid: [1], block: [4])(c, 3, 4, 2, q0, qd); }
+            if (which == 2) { summedTimes.launch(s, grid: [1], block: [4])(c, 3, 4, 2, q0, qd); }
+            s.sync();
+        } catch (XpuLaunchException e) { return 0 - M.said(e, "argument 0", "states", "'summedWide'"); }
+        int32[] v = heap int32[12];
+        c.download(v);
+        return v[9] + 100 * v[11];
+    }
+    // Eight counted: element `i` after `never` (0) or `sometimes` with its test off (1) or on (2).
+    public static int32 neverAt(int32 which, uint32 i) {
+        KernelBuffer<int32> x #= M.counting(8);
+        KernelStream s #= KernelStream.current();
+        try {
+            if (which == 0) { never.launch(s, grid: [1], block: [4])(x, 8, i); }
+            if (which == 1) { sometimes.launch(s, grid: [1], block: [4])(x, 8, i, 0); }
+            if (which == 2) { sometimes.launch(s, grid: [1], block: [4])(x, 8, i, 1); }
+            if (which == 3) { neverBoth.launch(s, grid: [1], block: [4])(x, 8, i); }
+            if (which == 4) { rounded.launch(s, grid: [1], block: [4])(x, 6, i, 0); }
+            if (which == 5) { roundedUp.launch(s, grid: [1], block: [4])(x, 6, i, 1); }
+            s.sync();
+        } catch (XpuLaunchException e) { return 0 - M.said(e, "argument 0", "states", "refused"); }
+        int32[] v = heap int32[8];
+        x.download(v);
+        return v[i];
+    }
+    public static int32 handedAt(uint32 at) {
+        KernelBuffer<int32> x #= M.counting(16);
+        KernelBuffer<int32> out #= M.counting(4);
+        KernelStream s #= KernelStream.current();
+        try { handed.launch(s, grid: [1], block: [4])(out, x, 8, at); s.sync(); }
+        catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "'handed'"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
+    }
     // Two workgroups of 32: the last element is thread 31's.
     public static int32 lanedLast() {
         KernelBuffer<int32> c #= M.zeros(96);
@@ -817,6 +995,23 @@ TEST_F(XpuKernelExtentProof, aTileIsShownByItsGridAndItsBlock) {
     EXPECT_GT(checksOn("tiledAnyBlock", 0), 0u) << "no block declared";
 }
 
+// 8.5 with ragged tiles in planes: the plane under the grid's slices, a whole tile under `m0 + 4 <= m`.
+TEST_F(XpuKernelExtentProof, aRaggedTileInPlanesIsShown) {
+    EXPECT_EQ(checksOn("planed", 0), 0u);
+    EXPECT_EQ(run("planedEnds"), 1 + 10 * 6 + 100 * 12);
+    EXPECT_GT(checksOn("planedOpen", 0), 0u) << "its whole tile is not tested against the columns";
+}
+
+// A test of a place plus a number bounds the place only where the sum cannot wrap.
+TEST_F(XpuKernelExtentProof, aPlacePlusANumberTestedBoundsThePlaceWhereItCannotWrap) {
+    EXPECT_EQ(checksOn("eighth", 1), 0u);
+    EXPECT_EQ(run("eighthAt", uint32_t(32)), 4 + 7);
+    EXPECT_EQ(run("eighthAt", uint32_t(40)), 0) << "five and four is past eight: the kernel's own test keeps it out";
+    EXPECT_GT(checksOn("handed", 1), 0u) << "the place may be so large that four more wraps";
+    EXPECT_EQ(run("handedAt", uint32_t(4)), 4 + 7);
+    EXPECT_EQ(run("handedAt", uint32_t(4294967294u)), kRefused);
+}
+
 // 5.2: the parts of an item's counter, by `/` and `%`, under the factors of what the counter was tested under.
 TEST_F(XpuKernelExtentProof, thePartsOfACounterNeedNoCheck) {
     EXPECT_EQ(checksOn("pooled", 1), 0u);
@@ -984,6 +1179,61 @@ TEST(XpuKernelExtentProofOnHip, aTileIsShownByItsGridAndItsBlockOnTheDevice) {
     EXPECT_GT(checksOnDevice("tiledAnyGrid", 0), 0);
     EXPECT_GT(checksOnDevice("tiledAnyBlock", 0), 0);
     EXPECT_EQ(onDevice("tiledOverEnds"), kRefusedAtSync);
+}
+
+// A test of a sum bounds the same terms of a place worked out at the sum's width, where both wrap together.
+TEST_F(XpuKernelExtentProof, aSumTestedBoundsItsTermsInAPlaceOfTheSameWidth) {
+    EXPECT_EQ(checksOn("summed", 0), 0u);
+    EXPECT_EQ(run("summedAt", 0, uint32_t(1), uint32_t(2)), 9 + 100 * 7);
+    EXPECT_EQ(run("summedAt", 0, uint32_t(2), uint32_t(2)), 9 + 100 * 11) << "column four of four: the kernel's own test keeps it out";
+    EXPECT_EQ(run("summedAt", 0, uint32_t(4294967295u), uint32_t(2)), 7 + 100 * 11) << "the sum and the place both wrap to column one";
+    EXPECT_EQ(checksOn("summedTimes", 0), 0u);
+    // Column three of row two, column-major: element 3 * 3 + 2 is 11.
+    EXPECT_EQ(run("summedAt", 2, uint32_t(1), uint32_t(2)), 9 + 100 * 7);
+    EXPECT_GT(checksOn("summedWide", 0), 0u) << "widened first, the place does not wrap with the test";
+    EXPECT_EQ(run("summedAt", 1, uint32_t(1), uint32_t(2)), 9 + 100 * 7);
+    EXPECT_EQ(run("summedAt", 1, uint32_t(4294967295u), uint32_t(2)), kRefusedOfArgument0);
+}
+
+// An access a kernel cannot reach is not held against its buffer.
+TEST_F(XpuKernelExtentProof, anAccessBehindATestThatIsNeverTrueIsNotCounted) {
+    EXPECT_EQ(checksOn("never", 0), 0u);
+    EXPECT_EQ(run("neverAt", 0, uint32_t(3)), 5);
+    EXPECT_EQ(checksOn("neverBoth", 0), 0u);
+    EXPECT_EQ(run("neverAt", 3, uint32_t(3)), 5);
+    EXPECT_GT(checksOn("sometimes", 0), 0u) << "its test is handed in";
+    EXPECT_EQ(run("neverAt", 1, uint32_t(3)), 5);
+    EXPECT_EQ(run("neverAt", 2, uint32_t(3)), kRefusedOfArgument0);
+}
+
+
+// A place rounded down to a vector's width, as a stated alignment rounds it, is under what the place is under.
+TEST_F(XpuKernelExtentProof, aPlaceWithBitsClearedIsAtMostThePlace) {
+    EXPECT_EQ(checksOn("rounded", 0), 0u);
+    EXPECT_EQ(run("neverAt", 4, uint32_t(4)), 3) << "five of six, rounded down to four";
+    EXPECT_GT(checksOn("roundedUp", 0), 0u) << "bits set may pass the end";
+    EXPECT_EQ(run("neverAt", 5, uint32_t(4)), kRefusedOfArgument0) << "four with its low bits set is seven, past six";
+}
+
+// The ragged tile in planes and the tested place plus a number, on the device.
+TEST(XpuKernelExtentProofOnHip, aRaggedTileInPlanesIsShownOnTheDevice) {
+    CAJETA_SKIP_IF_NO_HIP();
+    ASSERT_NE(onHip().jit, nullptr);
+    EXPECT_EQ(checksOnDevice("planed", 0), 0);
+    EXPECT_EQ(onDevice("planedEnds"), 1 + 10 * 6 + 100 * 12);
+    EXPECT_GT(checksOnDevice("planedOpen", 0), 0);
+    EXPECT_EQ(checksOnDevice("eighth", 1), 0);
+    EXPECT_EQ(onDevice("eighthAt", uint32_t(32)), 4 + 7);
+    EXPECT_GT(checksOnDevice("handed", 1), 0);
+    EXPECT_EQ(onDevice("handedAt", uint32_t(4)), 4 + 7);
+    EXPECT_EQ(checksOnDevice("summed", 0), 0);
+    EXPECT_EQ(onDevice("summedAt", 0, uint32_t(1), uint32_t(2)), 9 + 100 * 7);
+    EXPECT_EQ(checksOnDevice("summedTimes", 0), 0);
+    EXPECT_GT(checksOnDevice("summedWide", 0), 0);
+    EXPECT_EQ(checksOnDevice("never", 0), 0);
+    EXPECT_EQ(onDevice("neverAt", 0, uint32_t(3)), 5);
+    EXPECT_EQ(checksOnDevice("neverBoth", 0), 0);
+    EXPECT_GT(checksOnDevice("sometimes", 0), 0);
 }
 
 // A lane's rows of a matrix come from its place in its wave, which is under the wave's width: a shared array

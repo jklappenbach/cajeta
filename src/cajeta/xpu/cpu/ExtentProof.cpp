@@ -104,6 +104,9 @@ struct ExtentProof::Impl {
     std::set<Sum> tried;
     unsigned budget = 0;
     std::optional<Sum> stuck;
+    // What the tests on the way say of a part through a sum: `scale * part` is under `under`.
+    struct Scaled { unsigned name; int64_t scale; Sum under; };
+    std::optional<std::vector<Scaled>> scaled;
 
     // Values worked out the same way from the same values are one value: the first of them stands for all.
     std::map<Value*, Value*> stands;
@@ -454,7 +457,9 @@ struct ExtentProof::Impl {
             if (fact.pred == CmpInst::ICMP_UGT) high = fact.left;
             if (!high) continue;
             auto bound = atMostOf(high, 0);
-            if (bound && !bound->empty() && dividedBy(*bound, v)) return true;
+            if (!bound || bound->empty()) continue;
+            if (dividedBy(*bound, v)) return true;
+            if (auto made = madeOf(*bound); made && !made->empty() && dividedBy(*made, v)) return true;
         }
         return false;
     }
@@ -596,6 +601,10 @@ struct ExtentProof::Impl {
                 auto made = apart(in, 0);
                 if (made && *made != part(in)) take(made, false);
             }
+            // With bits cleared a value only falls.
+            if (op == Instruction::And)
+                for (unsigned k = 0; k < 2; ++k)
+                    if (isa<ConstantInt>(in->getOperand(k))) take(atMostOf(in->getOperand(1 - k), 0), false);
             if (auto* least = dyn_cast<IntrinsicInst>(in); least && least->getIntrinsicID() == Intrinsic::umin) {
                 take(atMostOf(least->getArgOperand(0), 0), false);
                 take(atMostOf(least->getArgOperand(1), 0), false);
@@ -651,6 +660,185 @@ struct ExtentProof::Impl {
         return bounded[name] = std::move(kept);
     }
 
+    // The largest number `v` holds at the access: what its making allows, or a bound of it at its parts' largest.
+    std::optional<uint64_t> mostOf(Value* v) {
+        auto made = [&](Value* p) -> std::optional<uint64_t> {
+            if (!se.isSCEVable(p->getType())) return std::nullopt;
+            const APInt most = se.getUnsignedRange(se.getSCEV(p)).getUnsignedMax();
+            return most.getActiveBits() <= 62 ? std::optional<uint64_t>(most.getZExtValue()) : std::nullopt;
+        };
+        std::optional<uint64_t> out = made(v);
+        const Sum whole = part(v);
+        for (const Sum& bound : std::vector<Sum>(under(whole.begin()->first[0]))) {
+            std::optional<uint64_t> sum = 0;
+            for (auto& [names, n] : bound) {
+                std::optional<uint64_t> product = n < 0 ? std::nullopt : std::optional<uint64_t>((uint64_t) n);
+                for (unsigned name : names) {
+                    auto factor = made(parts[name]);
+                    uint64_t next = 0;
+                    if (!product || !factor || __builtin_mul_overflow(*product, *factor, &next)) { product.reset(); break; }
+                    product = next;
+                }
+                uint64_t next = 0;
+                if (!sum || !product || __builtin_add_overflow(*sum, *product, &next)) { sum.reset(); break; }
+                sum = next;
+            }
+            if (!sum) continue;
+            const uint64_t most = *sum ? *sum - 1 : 0;
+            if (!out || most < *out) out = most;
+        }
+        return out;
+    }
+
+    // `v` as `scale * of + plus` by its own making, through sums and products with numbers; `v` itself otherwise.
+    void linearOf(Value* v, Value*& of, uint64_t& scale, uint64_t& plus, bool& fits, unsigned depth) {
+        auto* in = dyn_cast<BinaryOperator>(v);
+        auto* by = in ? dyn_cast<ConstantInt>(in->getOperand(1)) : nullptr;
+        const unsigned op = in ? in->getOpcode() : 0;
+        if (!by || depth > 8 || by->getValue().getActiveBits() > 31
+                || (op != Instruction::Add && op != Instruction::Mul && op != Instruction::Shl)) {
+            of = v; scale = 1; plus = 0;
+            return;
+        }
+        linearOf(in->getOperand(0), of, scale, plus, fits, depth + 1);
+        const uint64_t n = by->getZExtValue();
+        if (op == Instruction::Add) { fits = fits && !__builtin_add_overflow(plus, n, &plus); return; }
+        const uint64_t times = op == Instruction::Mul ? n : uint64_t(1) << std::min<uint64_t>(n, 31);
+        fits = fits && (op == Instruction::Mul || n < 31) && !__builtin_mul_overflow(scale, times, &scale)
+            && !__builtin_mul_overflow(plus, times, &plus);
+    }
+
+    // The tests on the way that put a sum of a part under something, `scale * part + plus <= high`, where the
+    // sum at the part's largest fits its type: one that wraps is small whatever the part is.
+    const std::vector<Scaled>& scaledTests() {
+        if (scaled) return *scaled;
+        scaled.emplace();
+        const std::vector<Fact> facts = knownAt(at->getParent()).facts;
+        for (const Fact& fact : facts) {
+            Value *low = fact.left, *high = fact.right;
+            CmpInst::Predicate pred = fact.pred;
+            if (pred == CmpInst::ICMP_UGT || pred == CmpInst::ICMP_UGE) { std::swap(low, high); pred = CmpInst::getSwappedPredicate(pred); }
+            if (pred != CmpInst::ICMP_ULT && pred != CmpInst::ICMP_ULE) continue;
+            Value* of = nullptr;
+            uint64_t scale = 1, plus = 0, top = 0;
+            bool fits = true;
+            linearOf(low, of, scale, plus, fits, 0);
+            if (!fits || (scale == 1 && plus == 0) || !of->getType()->isIntegerTy() || scale > (uint64_t(1) << 31)) continue;
+            auto most = mostOf(of);
+            const unsigned bits = of->getType()->getIntegerBitWidth();
+            if (!most || __builtin_mul_overflow(*most, scale, &top) || __builtin_add_overflow(top, plus, &top)) continue;
+            if (bits < 64 && (top >> bits) != 0) continue;
+            if (bits >= 64 && top > (uint64_t(1) << 62)) continue;
+            auto bound = atMostOf(high, 0);
+            // `scale * part <= high - plus`, one less where the test is strict; kept as what it is under.
+            auto under = bound ? added(*bound, number((int64_t) plus + (pred == CmpInst::ICMP_ULT ? 1 : 0) - 1), -1) : std::nullopt;
+            if (under) scaled->push_back({part(of).begin()->first[0], (int64_t) scale, *under});
+        }
+        return *scaled;
+    }
+
+    // `v` as its own width works it out: sums, products and shifts by a number of that width taken apart, down
+    // to what a test speaks of or something is divided by, and every other value one part. The number `v` holds
+    // is the sum's less whole wraps of the width. `whole` takes `v` apart though a test speaks of it.
+    std::optional<Sum> wrapped(Value* v, Type* width, bool whole, unsigned depth) {
+        if (isa<ConstantInt>(v)) return exactly(v, depth);
+        auto* in = dyn_cast<BinaryOperator>(v);
+        if (!in || in->getType() != width || depth >= 40) return part(v);
+        if (!whole && (isTested(v) || divisors.count(same(v)))) return part(v);
+        const unsigned op = in->getOpcode();
+        if (op == Instruction::Add || op == Instruction::Mul) {
+            auto a = wrapped(in->getOperand(0), width, false, depth + 1), b = wrapped(in->getOperand(1), width, false, depth + 1);
+            if (!a || !b) return std::nullopt;
+            return op == Instruction::Add ? added(*a, *b, 1) : multiplied(*a, *b);
+        }
+        if (op == Instruction::Shl)
+            if (auto* by = dyn_cast<ConstantInt>(in->getOperand(1)); by && by->getValue().ult(30)) {
+                auto a = wrapped(in->getOperand(0), width, false, depth + 1);
+                return a ? multiplied(*a, number(int64_t(1) << by->getZExtValue())) : std::nullopt;
+            }
+        return part(v);
+    }
+
+    // `sum` with `terms` times a product standing as `whole` times it, wherever `sum` holds all of `terms`
+    // that many times over; none when it holds them nowhere.
+    std::optional<Sum> gathered(Sum sum, const Sum& terms, const Sum& whole) {
+        const auto& [lead, leadCount] = *terms.begin();
+        bool any = false;
+        for (unsigned round = 0; round < 16; ++round) {
+            bool moved = false;
+            for (auto& [names, n] : sum) {
+                if (n < leadCount || !std::includes(names.begin(), names.end(), lead.begin(), lead.end())) continue;
+                Product rest;
+                std::set_difference(names.begin(), names.end(), lead.begin(), lead.end(), std::back_inserter(rest));
+                int64_t most = n / leadCount;
+                std::vector<Product> held;
+                for (auto& [term, count] : terms) {
+                    Product with = rest;
+                    with.insert(with.end(), term.begin(), term.end());
+                    std::sort(with.begin(), with.end());
+                    auto it = sum.find(with);
+                    most = std::min(most, it == sum.end() ? 0 : it->second / count);
+                    held.push_back(with);
+                }
+                if (most < 1) continue;
+                auto away = multiplied(terms, Sum{{rest, most}}), stood = multiplied(whole, Sum{{rest, most}});
+                auto less = away ? added(sum, *away, -1) : std::nullopt;
+                auto next = less && stood ? added(*less, *stood, 1) : std::nullopt;
+                if (!next) return std::nullopt;
+                sum = *next;
+                any = moved = true;
+                break;
+            }
+            if (!moved) break;
+        }
+        return any ? std::optional<Sum>(sum) : std::nullopt;
+    }
+
+    // Whether the access at element `fixed + scale * step` is under `extent` with each sum a test on the way
+    // speaks of standing for its terms in `step`. The step and the sum are worked out at one width, so the
+    // step wraps by whatever its terms wrap by, and is at most what it comes to with the tested sum in.
+    bool shownByTestedSums(Value* step, int64_t scale, int64_t fixed, const Sum& extent, int64_t elements) {
+        Value* root = step;
+        while (auto* cast = dyn_cast<CastInst>(root)) {
+            if (!isa<ZExtInst>(cast) && !(isa<SExtInst>(cast) && testedNotNegative(cast->getOperand(0)))) break;
+            root = cast->getOperand(0);
+        }
+        Type* width = root->getType();
+        auto ring = wrapped(root, width, true, 0);
+        if (!ring) return false;
+        bool any = false;
+        const std::vector<Fact> facts = knownAt(at->getParent()).facts;
+        for (const Fact& fact : facts)
+            for (bool swap : {false, true}) {
+                const CmpInst::Predicate pred = swap ? CmpInst::getSwappedPredicate(fact.pred) : fact.pred;
+                auto* low = dyn_cast<BinaryOperator>(swap ? fact.right : fact.left);
+                if (pred != CmpInst::ICMP_ULT && pred != CmpInst::ICMP_ULE) continue;
+                if (!low || low->getOpcode() != Instruction::Add || low->getType() != width) continue;
+                auto terms = wrapped(low, width, true, 0);
+                if (!terms || terms->size() < 2) continue;
+                if (auto next = gathered(*ring, *terms, part(low))) {
+                    ring = next;
+                    any = true;
+                }
+            }
+        if (!any) return false;
+        std::optional<Sum> index = number(fixed);
+        for (auto& [names, n] : *ring) {
+            auto count = times(n, scale);
+            std::optional<Sum> product = count ? std::optional<Sum>(number(*count)) : std::nullopt;
+            for (unsigned name : names) {
+                auto factor = atMostOf(parts[name], 0);
+                product = product && factor ? multiplied(*product, *factor) : std::nullopt;
+            }
+            index = index && product ? added(*index, *product, 1) : std::nullopt;
+        }
+        auto room = index ? added(extent, *index, -1) : std::nullopt;
+        auto left = room ? added(*room, number(elements), -1) : std::nullopt;
+        budget = 20000;
+        stuck.reset();
+        return left && neverBelowZero(*left);
+    }
+
     // Whether `left` is at least zero whatever its parts are: each product taken away is replaced by what it
     // is at most, one part at a time, until nothing is taken away. Which part first matters, so each is tried.
     bool neverBelowZero(const Sum& left) {
@@ -678,6 +866,20 @@ struct ExtentProof::Impl {
                 }
                 auto whole = atMostOf(quotient->getOperand(0), 0);
                 auto swapped = whole ? multiplied(*whole, Sum{{rest, times}}) : std::nullopt;
+                auto without = added(left, Sum{{names, n}}, -1);
+                auto next = swapped && without ? added(*without, *swapped, 1) : std::nullopt;
+                if (!next) continue;
+                moved = true;
+                if (neverBelowZero(*next)) return true;
+            }
+            // A part a test bounds through a sum: `scale * part` gives way to what it is under, less one.
+            for (const Scaled& test : std::vector<Scaled>(scaledTests())) {
+                auto found = std::find(names.begin(), names.end(), test.name);
+                if (found == names.end() || n % test.scale != 0) continue;
+                Product rest = names;
+                rest.erase(rest.begin() + (found - names.begin()));
+                auto most = added(test.under, number(1), -1);
+                auto swapped = most ? multiplied(*most, Sum{{rest, n / test.scale}}) : std::nullopt;
                 auto without = added(left, Sum{{names, n}}, -1);
                 auto next = swapped && without ? added(*without, *swapped, 1) : std::nullopt;
                 if (!next) continue;
@@ -734,6 +936,7 @@ bool ExtentProof::shows(Instruction* in, Value* at, uint64_t bytes, Argument* bu
     my.bounding.clear();
     my.tried.clear();
     my.stuck.reset();
+    my.scaled.reset();
     my.budget = 20000;
     // The access is whole elements from an index: `buffer + index * elementBytes`, the index a sum of steps.
     if (why) {
@@ -748,10 +951,14 @@ bool ExtentProof::shows(Instruction* in, Value* at, uint64_t bytes, Argument* bu
     }
     const DataLayout& dl = my.f.getParent()->getDataLayout();
     Sum index;
+    Value* lone = nullptr;
+    int64_t loneScale = 0, loneFixed = 0;
+    unsigned offsets = 0, addresses = 0;
     // Each step from the buffer's start, through as many offsets as the address takes.
     for (Value* from = at->stripPointerCasts(); from != buffer;) {
         auto* gep = dyn_cast<GEPOperator>(from);
         if (!gep) return false;
+        ++addresses;
         SmallMapVector<Value*, APInt, 4> steps;
         APInt fixed(64, 0);
         if (dl.getIndexTypeSizeInBits(gep->getType()) != 64 || !gep->collectOffset(dl, 64, steps, fixed)) return false;
@@ -760,6 +967,9 @@ bool ExtentProof::shows(Instruction* in, Value* at, uint64_t bytes, Argument* bu
         for (auto& [step, scale] : steps) {
             if (!sum || !step->getType()->isIntegerTy(64) || scale.isNegative() || scale.urem(elementBytes) != 0) return false;
             if (scale.getActiveBits() > 62) return false;
+            lone = ++offsets == 1 && steps.size() == 1 ? step : nullptr;
+            loneScale = (int64_t) (scale.getZExtValue() / elementBytes);
+            loneFixed = (int64_t) (fixed.getZExtValue() / elementBytes);
             auto stepped = my.atMostOf(step, 0);
             auto scaled = stepped ? multiplied(*stepped, number((int64_t) (scale.getZExtValue() / elementBytes))) : std::nullopt;
             sum = scaled ? added(*sum, *scaled, 1) : std::nullopt;
@@ -772,7 +982,8 @@ bool ExtentProof::shows(Instruction* in, Value* at, uint64_t bytes, Argument* bu
     // Shown when the extent, less the index, less the elements the access takes, is never below zero.
     auto room = added(*extent, index, -1);
     auto left = room ? added(*room, number((int64_t) (bytes / elementBytes)), -1) : std::nullopt;
-    const bool shown = left && my.neverBelowZero(*left);
+    bool shown = left && my.neverBelowZero(*left);
+    if (!shown && lone && offsets == 1 && addresses == 1) shown = my.shownByTestedSums(lone, loneScale, loneFixed, *extent, (int64_t) (bytes / elementBytes));
     if (!shown && why) {
         raw_string_ostream os(*why);
         os << "index " << my.said(index) << "; extent " << my.said(*extent);
