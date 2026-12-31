@@ -103,10 +103,26 @@ struct ExtentProof::Impl {
     std::set<unsigned> bounding;
     std::set<Sum> tried;
     unsigned budget = 0;
+    // How many replacements deep the search is, and the most it goes: bounds that lead to each other never end.
+    unsigned deep = 0;
+    static constexpr unsigned kDeepest = 48, kShallow = 8;
+    unsigned deepest = kDeepest;
+    // The parts that gave way on the way down, each with the parts its bound spoke of.
+    std::vector<std::pair<unsigned, std::set<unsigned>>> gave;
     std::optional<Sum> stuck;
     // What the tests on the way say of a part through a sum: `scale * part` is under `under`.
     struct Scaled { unsigned name; int64_t scale; Sum under; };
     std::optional<std::vector<Scaled>> scaled;
+
+    // A value by its making as a number and counts of values, true up to whole `1 << bits`s.
+    struct Residue {
+        std::map<Value*, uint64_t> of;
+        uint64_t plus = 0;
+        unsigned bits = kStepBits;
+    };
+    static constexpr unsigned kStepBits = 12;
+    std::map<Value*, Residue> residues;
+    SmallPtrSet<PHINode*, 8> walking;
 
     // Values worked out the same way from the same values are one value: the first of them stands for all.
     std::map<Value*, Value*> stands;
@@ -240,6 +256,86 @@ struct ExtentProof::Impl {
         return out;
     }
 
+    // `a + sign * times * b` of two residues.
+    Residue mixed(Residue a, const Residue& b, uint64_t times, bool add) {
+        const uint64_t mask = (uint64_t(1) << kStepBits) - 1;
+        const uint64_t by = add ? times & mask : (0 - times) & mask;
+        for (auto& [v, n] : b.of)
+            if (((a.of[v] += n * by) &= mask) == 0) a.of.erase(v);
+        a.plus = (a.plus + b.plus * by) & mask;
+        a.bits = std::min(a.bits, std::min<unsigned>(kStepBits, b.bits + (times ? (unsigned) __builtin_ctzll(times) : kStepBits)));
+        return a;
+    }
+
+    // How many low bits of every count and of the number in `r` are zero, and at most how many `r` is true to.
+    unsigned zeros(const Residue& r) {
+        unsigned out = r.bits;
+        for (auto& [v, n] : r.of) out = std::min<unsigned>(out, (unsigned) __builtin_ctzll(n));
+        if (r.plus) out = std::min<unsigned>(out, (unsigned) __builtin_ctzll(r.plus));
+        return out;
+    }
+
+    // `v` as a residue: sums, differences, products and shifts by numbers taken apart; a counter, or a join,
+    // standing as what every way in hands it, up to the steps the ways differ by. One value otherwise.
+    Residue residueOf(Value* v, unsigned depth) {
+        const uint64_t mask = (uint64_t(1) << kStepBits) - 1;
+        if (auto* c = dyn_cast<ConstantInt>(v)) return Residue{{}, c->getValue().getLoBits(kStepBits).getZExtValue() & mask, kStepBits};
+        const Residue whole{{{same(v), 1}}, 0, kStepBits};
+        auto* in = dyn_cast<Instruction>(v);
+        if (!in || depth > 24 || !in->getType()->isIntegerTy() || in->getType()->getIntegerBitWidth() < kStepBits) return whole;
+        const bool keep = walking.empty();
+        if (keep)
+            if (auto it = residues.find(v); it != residues.end()) return it->second;
+        Residue out = whole;
+        const unsigned op = in->getOpcode();
+        if (op == Instruction::Add || op == Instruction::Sub) {
+            out = mixed(residueOf(in->getOperand(0), depth + 1), residueOf(in->getOperand(1), depth + 1), 1, op == Instruction::Add);
+        } else if (op == Instruction::Mul) {
+            Residue a = residueOf(in->getOperand(0), depth + 1), b = residueOf(in->getOperand(1), depth + 1);
+            if (b.of.empty() && b.bits == kStepBits) out = mixed(Residue{}, a, b.plus, true);
+            else if (a.of.empty() && a.bits == kStepBits) out = mixed(Residue{}, b, a.plus, true);
+        } else if (op == Instruction::Shl) {
+            if (auto* by = dyn_cast<ConstantInt>(in->getOperand(1)))
+                out = mixed(Residue{}, residueOf(in->getOperand(0), depth + 1), by->getValue().ult(kStepBits) ? uint64_t(1) << by->getZExtValue() : 0, true);
+        } else if (isa<ZExtInst>(in) || isa<SExtInst>(in) || isa<TruncInst>(in) || isa<FreezeInst>(in)) {
+            Value* from = in->getOperand(0);
+            if (from->getType()->isIntegerTy() && from->getType()->getIntegerBitWidth() >= kStepBits) out = residueOf(from, depth + 1);
+        } else if (auto* phi = dyn_cast<PHINode>(in); phi && walking.insert(phi).second) {
+            std::optional<Residue> start;
+            unsigned bits = kStepBits;
+            for (unsigned k = 0; k < phi->getNumIncomingValues() && bits; ++k) {
+                Residue way = residueOf(phi->getIncomingValue(k), depth + 1);
+                if (way.of.count(phi)) bits = std::min(bits, zeros(mixed(way, Residue{{{phi, 1}}, 0, kStepBits}, 1, false)));
+                else if (!start) { start = way; bits = std::min(bits, way.bits); }
+                else bits = std::min(bits, zeros(mixed(way, *start, 1, false)));
+            }
+            walking.erase(phi);
+            bool held = start && bits > 0;
+            // What it starts from, up to the steps: the same value at the join and after only where it is worked
+            // out before.
+            if (held) {
+                const uint64_t low = (uint64_t(1) << bits) - 1;
+                start->plus &= low;
+                for (auto it = start->of.begin(); it != start->of.end();)
+                    it = ((it->second &= low) == 0) ? start->of.erase(it) : std::next(it);
+            }
+            if (held)
+                for (auto& [term, n] : start->of) {
+                    auto* made = dyn_cast<Instruction>(term);
+                    held = held && (!made || (made->getParent() != phi->getParent() && dt.dominates(made->getParent(), phi->getParent())));
+                }
+            if (held) { out = *start; out.bits = bits; }
+        }
+        if (keep) residues[v] = out;
+        return out;
+    }
+
+    // The step `low` and `high` are whole numbers of apart, a power of two: under `high`, `low` is that far under.
+    int64_t stepsApart(Value* low, Value* high) {
+        if (!low->getType()->isIntegerTy() || low->getType() != high->getType() || low->getType()->getIntegerBitWidth() < kStepBits) return 1;
+        return int64_t(1) << zeros(mixed(residueOf(high, 0), residueOf(low, 0), 1, false));
+    }
+
     // What holds on entry to `bb`: the tests of the branches it can only be reached through.
     const Known& knownAt(const BasicBlock* bb) {
         auto [it, fresh] = known.try_emplace(bb);
@@ -267,9 +363,13 @@ struct ExtentProof::Impl {
             holds(b, truth, out, depth + 1);
             return;
         }
-        if (auto* cmp = dyn_cast<ICmpInst>(cond))
-            out.facts.push_back({truth ? cmp->getPredicate() : cmp->getInversePredicate(), same(cmp->getOperand(0)),
-                                 same(cmp->getOperand(1))});
+        if (auto* cmp = dyn_cast<ICmpInst>(cond)) {
+            const CmpInst::Predicate pred = truth ? cmp->getPredicate() : cmp->getInversePredicate();
+            out.facts.push_back({pred, same(cmp->getOperand(0)), same(cmp->getOperand(1))});
+            if (CmpInst::isEquality(pred) ? pred == CmpInst::ICMP_NE : CmpInst::isStrictPredicate(pred))
+                for (unsigned side = 0; side < 2; ++side)
+                    if (auto* phi = dyn_cast<PHINode>(cmp->getOperand(side))) cameBy(phi, cmp->getOperand(1 - side), out);
+        }
         // A joined test (`a && b` true, `a || b` false) that only one way in can give, and not round a loop:
         // that way was taken, so what held there holds, and its own value is the one asked about.
         if (auto* phi = dyn_cast<PHINode>(cond)) {
@@ -285,6 +385,22 @@ struct ExtentProof::Impl {
             out.facts.insert(out.facts.end(), there.facts.begin(), there.facts.end());
             out.truths.insert(out.truths.end(), there.truths.begin(), there.truths.end());
             holds(phi->getIncomingValue(only), truth, out, depth + 1);
+        }
+    }
+
+    // A join of two ways tested strictly to one side of `v`, the value one way hands it, was reached the other
+    // way: what held on that way holds. `v` is worked out before the join, and the join is not a loop's.
+    void cameBy(PHINode* phi, Value* v, Known& out) {
+        auto* made = dyn_cast<Instruction>(v);
+        if (phi->getNumIncomingValues() != 2 || li.isLoopHeader(phi->getParent()) || isa<PHINode>(v)) return;
+        if (made && (made->getParent() == phi->getParent() || !dt.dominates(made->getParent(), phi->getParent()))) return;
+        for (unsigned k = 0; k < 2; ++k) {
+            if (same(phi->getIncomingValue(k)) != same(v) || same(phi->getIncomingValue(1 - k)) == same(v)) continue;
+            BasicBlock* from = phi->getIncomingBlock(1 - k);
+            if (dt.dominates(phi->getParent(), from) || dt.dominates(phi->getParent(), phi->getIncomingBlock(k))) return;
+            const Known there = knownOn(from, phi->getParent());
+            out.facts.insert(out.facts.end(), there.facts.begin(), there.facts.end());
+            out.truths.insert(out.truths.end(), there.truths.begin(), there.truths.end());
         }
     }
 
@@ -345,6 +461,21 @@ struct ExtentProof::Impl {
         return before && from->getSingleSuccessor() == to && depth < 4 && notTaken(before, from, depth + 1);
     }
 
+    // Whether a test on the way to the access puts the join `phi` strictly to one side of `v`, a value worked
+    // out before the join: the way in that hands `v` was then not the one taken.
+    bool testedUnlike(PHINode* phi, Value* v) {
+        auto* made = dyn_cast<Instruction>(v);
+        if (isa<PHINode>(v) || (made && (made->getParent() == phi->getParent() || !dt.dominates(made->getParent(), phi->getParent())))) return false;
+        v = same(v);
+        for (const Fact& fact : knownAt(at->getParent()).facts) {
+            if (!(fact.left == phi && fact.right == v) && !(fact.left == v && fact.right == phi)) continue;
+            if (fact.pred == CmpInst::ICMP_ULT || fact.pred == CmpInst::ICMP_UGT || fact.pred == CmpInst::ICMP_NE
+                    || fact.pred == CmpInst::ICMP_SLT || fact.pred == CmpInst::ICMP_SGT)
+                return true;
+        }
+        return false;
+    }
+
     // The one value a join that is not a loop's holds at the access, when the tests on the way rule out the
     // others. The tests are the same ones the join was reached by: nothing between is gone round again.
     Value* onlyLive(PHINode* phi) {
@@ -353,7 +484,7 @@ struct ExtentProof::Impl {
         for (unsigned k = 0; k < phi->getNumIncomingValues(); ++k) {
             BasicBlock* from = phi->getIncomingBlock(k);
             if (dt.dominates(phi->getParent(), from)) return nullptr;
-            if (notTaken(from, phi->getParent(), 0)) continue;
+            if (notTaken(from, phi->getParent(), 0) || testedUnlike(phi, phi->getIncomingValue(k))) continue;
             if (live && live != phi->getIncomingValue(k)) return nullptr;
             live = phi->getIncomingValue(k);
         }
@@ -363,7 +494,13 @@ struct ExtentProof::Impl {
     // Whether `sub`'s second operand is at most its first where it is worked out, so that it does not wrap.
     bool neverBelow(BinaryOperator* sub) {
         Value *from = sub->getOperand(0), *taken = sub->getOperand(1);
-        if (atMost(knownAt(sub->getParent()).facts, taken, from)) return true;
+        const std::vector<Fact>& there = knownAt(sub->getParent()).facts;
+        if (atMost(there, taken, from)) return true;
+        // Worked out on the way to the access, its operands are what the tests at the access speak of.
+        if (at && dt.dominates(sub->getParent(), at->getParent()) && atMost(knownAt(at->getParent()).facts, taken, from)) return true;
+        // What is taken is itself a difference, of something at most `from`.
+        if (auto* less = dyn_cast<BinaryOperator>(taken); less && less->getOpcode() == Instruction::Sub && less != sub)
+            if ((same(less->getOperand(0)) == same(from) || atMost(there, less->getOperand(0), from)) && neverBelow(less)) return true;
         return se.isSCEVable(from->getType())
             && se.isKnownPredicateAt(CmpInst::ICMP_ULE, se.getSCEV(taken), se.getSCEV(from), sub);
     }
@@ -401,9 +538,22 @@ struct ExtentProof::Impl {
         return apart(in, depth);
     }
 
+    // The value `product` rounds down, when it is `(whole / by) * by` with `by` a number: at most `whole`.
+    Value* roundedDown(Instruction* product) {
+        for (unsigned side = 0; side < 2; ++side) {
+            auto* quotient = dyn_cast<BinaryOperator>(product->getOperand(side));
+            auto* by = dyn_cast<ConstantInt>(product->getOperand(1 - side));
+            if (quotient && by && !by->isZero() && quotient->getOpcode() == Instruction::UDiv && quotient->getOperand(1) == by)
+                return quotient->getOperand(0);
+        }
+        return nullptr;
+    }
+
     // `in` from its operands, one level; one part when it is not a form taken apart.
     std::optional<Sum> apart(Instruction* in, unsigned depth) {
         const unsigned op = in->getOpcode();
+        if (op == Instruction::Mul)
+            if (Value* whole = roundedDown(in)) return atMostOf(whole, depth + 1);
         if (op == Instruction::Add || op == Instruction::Mul) {
             auto a = atMostOf(in->getOperand(0), depth + 1), b = atMostOf(in->getOperand(1), depth + 1);
             if (!a || !b) return std::nullopt;
@@ -451,6 +601,17 @@ struct ExtentProof::Impl {
     // value is tested under, which at zero would be zero and under which nothing is.
     bool aboveZero(Value* v) {
         if (auto* c = dyn_cast<ConstantInt>(v)) return !c->isZero();
+        // A count of whole `by`s between two places, the lower tested under the higher and at least `by` under it.
+        if (auto* count = dyn_cast<BinaryOperator>(v); count && count->getOpcode() == Instruction::UDiv)
+            if (auto* by = dyn_cast<ConstantInt>(count->getOperand(1)); by && !by->isZero() && by->getValue().getActiveBits() <= kStepBits)
+                if (auto* less = dyn_cast<BinaryOperator>(count->getOperand(0)); less && less->getOpcode() == Instruction::Sub) {
+                    Value *high = same(less->getOperand(0)), *low = same(less->getOperand(1));
+                    for (const Fact& fact : knownAt(at->getParent()).facts) {
+                        const bool up = fact.pred == CmpInst::ICMP_ULT && fact.left == low && fact.right == high;
+                        const bool down = fact.pred == CmpInst::ICMP_UGT && fact.left == high && fact.right == low;
+                        if ((up || down) && stepsApart(low, high) >= (int64_t) by->getZExtValue()) return true;
+                    }
+                }
         for (const Fact& fact : knownAt(at->getParent()).facts) {
             Value* high = nullptr;
             if (fact.pred == CmpInst::ICMP_ULT) high = fact.right;
@@ -538,6 +699,11 @@ struct ExtentProof::Impl {
         return out;
     }
 
+    // `bound` less all but one of a step: what a value a whole number of `step`s under `bound`'s value is under.
+    std::optional<Sum> aStepUnder(std::optional<Sum> bound, int64_t step) {
+        return bound && step > 1 ? added(*bound, number(step - 1), -1) : bound;
+    }
+
     // Sums the part `name` is under on the way to the access: from a test, a loop's bound, a remainder, a
     // division, the smaller of two, or what it is made of.
     const std::vector<Sum>& under(unsigned name) {
@@ -560,7 +726,7 @@ struct ExtentProof::Impl {
             const bool strict = pred == CmpInst::ICMP_ULT || pred == CmpInst::ICMP_SLT;
             if (!strict && pred != CmpInst::ICMP_ULE && pred != CmpInst::ICMP_SLE) continue;
             if (CmpInst::isSigned(pred) && !testedNotNegative(v)) continue;
-            take(atMostOf(right, 0), strict);
+            take(aStepUnder(atMostOf(right, 0), strict ? stepsApart(v, right) : 1), strict);
         }
         // What the value's own making allows it: a lane's number, a masked or shifted value, a counted loop.
         if (se.isSCEVable(v->getType())) {
@@ -632,17 +798,18 @@ struct ExtentProof::Impl {
                             if (!loop->isLoopInvariant(bound) || bound->getType() != phi->getType()) continue;
                             if (!se.isSCEVable(phi->getType())) continue;
                             if (!se.isKnownPredicateAt(CmpInst::ICMP_ULT, se.getSCEV(phi), se.getSCEV(bound), at)) continue;
-                            take(atMostOf(bound, 0), true);
+                            take(aStepUnder(atMostOf(bound, 0), stepsApart(phi, bound)), true);
                         }
                     }
-                } else if (phi->getNumIncomingValues() == 2) {
+                } else {
                     // The smaller of two: each way in brings its value only where it is at most the other.
-                    for (unsigned k = 0; k < 2; ++k) {
+                    for (unsigned k = 0; k < 2 && phi->getNumIncomingValues() == 2; ++k) {
                         Value *mine = phi->getIncomingValue(k), *other = phi->getIncomingValue(1 - k);
                         if (dt.dominates(phi->getParent(), phi->getIncomingBlock(k))) continue;
                         if (atMost(knownOn(phi->getIncomingBlock(k), phi->getParent()).facts, mine, other))
                             take(atMostOf(other, 0), false);
                     }
+                    for (const Sum& bound : underEveryWayIn(phi)) take(bound, true);
                 }
             }
         }
@@ -658,6 +825,79 @@ struct ExtentProof::Impl {
         }
         if (least) kept.insert(kept.begin(), number(*least));
         return bounded[name] = std::move(kept);
+    }
+
+    // Sums a join that is not a loop's is under: what one way in is tested under as it comes, or is under at
+    // the access, where every other way in is tested under it too or is shown under it.
+    std::vector<Sum> underEveryWayIn(PHINode* phi) {
+        std::vector<Sum> out, offered;
+        const unsigned ways = phi->getNumIncomingValues();
+        if (ways < 2 || ways > 4) return out;
+        std::vector<std::vector<Sum>> tested(ways);
+        for (unsigned k = 0; k < ways; ++k) {
+            BasicBlock* from = phi->getIncomingBlock(k);
+            if (dt.dominates(phi->getParent(), from)) return out;
+            Value* mine = same(phi->getIncomingValue(k));
+            if (isa<ConstantInt>(mine)) continue;
+            for (const Fact& fact : knownOn(from, phi->getParent()).facts) {
+                CmpInst::Predicate pred = fact.pred;
+                Value *left = fact.left, *right = fact.right;
+                if (right == mine) { std::swap(left, right); pred = CmpInst::getSwappedPredicate(pred); }
+                if (left != mine || (pred != CmpInst::ICMP_ULT && pred != CmpInst::ICMP_ULE)) continue;
+                auto* made = dyn_cast<Instruction>(right);
+                if (made && !dt.dominates(made, phi->getParent())) continue;
+                auto bound = aStepUnder(atMostOf(right, 0), pred == CmpInst::ICMP_ULT ? stepsApart(mine, right) : 1);
+                if (bound && pred == CmpInst::ICMP_ULE) bound = added(*bound, number(1), 1);
+                if (bound) tested[k].push_back(*bound);
+            }
+            offered.insert(offered.end(), tested[k].begin(), tested[k].end());
+            const std::vector<Sum> here = under(part(mine).begin()->first[0]);
+            offered.insert(offered.end(), here.begin(), here.end());
+        }
+        for (const Sum& bound : offered) {
+            if (std::find(out.begin(), out.end(), bound) != out.end()) continue;
+            bool every = true;
+            for (unsigned k = 0; k < ways && every; ++k) {
+                if (std::find(tested[k].begin(), tested[k].end(), bound) != tested[k].end()) continue;
+                Value* mine = phi->getIncomingValue(k);
+                auto most = atMostOf(mine, 0);
+                auto room = most ? added(bound, *most, -1) : std::nullopt;
+                auto left = room ? added(*room, number(1), -1) : std::nullopt;
+                every = left && shownAside(*left);
+                auto* fixed = dyn_cast<ConstantInt>(mine);
+                if (!every && fixed && fixed->isZero()) every = aboveZeroSum(bound);
+            }
+            if (every) out.push_back(bound);
+        }
+        return out;
+    }
+
+    // Whether `sum` is above zero at the access: nothing taken away, and a product in it of parts all above zero.
+    bool aboveZeroSum(const Sum& sum) {
+        bool any = false;
+        for (auto& [names, n] : sum) {
+            if (n < 0) return false;
+            any = any || (n > 0 && std::all_of(names.begin(), names.end(), [&](unsigned name) { return aboveZero(parts[name]); }));
+        }
+        return any;
+    }
+
+    // `neverBelowZero` of a question asked while another is being worked out, on a small share of its search.
+    bool shownAside(const Sum& left) {
+        const unsigned whole = budget, share = std::min(budget, 400u), depth = deep, most = deepest;
+        const std::optional<Sum> kept = stuck;
+        std::vector<std::pair<unsigned, std::set<unsigned>>> way;
+        way.swap(gave);
+        budget = share;
+        deep = 0;
+        deepest = kDeepest;
+        const bool shown = neverBelowZero(left);
+        budget = whole - (share - budget);
+        deep = depth;
+        deepest = most;
+        way.swap(gave);
+        stuck = kept;
+        return shown;
     }
 
     // The largest number `v` holds at the access: what its making allows, or a bound of it at its parts' largest.
@@ -708,6 +948,20 @@ struct ExtentProof::Impl {
             && !__builtin_mul_overflow(plus, times, &plus);
     }
 
+    // What a count of whole `by`s in `from - taken` being above zero says: `taken + by <= from`, where the
+    // difference cannot wrap.
+    std::optional<Scaled> countedAboveZero(Value* count) {
+        auto* whole = dyn_cast<BinaryOperator>(count);
+        auto* by = whole && whole->getOpcode() == Instruction::UDiv ? dyn_cast<ConstantInt>(whole->getOperand(1)) : nullptr;
+        auto* less = by ? dyn_cast<BinaryOperator>(whole->getOperand(0)) : nullptr;
+        if (!less || less->getOpcode() != Instruction::Sub || by->isZero() || by->getValue().getActiveBits() > 30) return std::nullopt;
+        if (!neverBelow(less)) return std::nullopt;
+        auto bound = atMostOf(less->getOperand(0), 0);
+        auto under = bound ? added(*bound, number((int64_t) by->getZExtValue() - 1), -1) : std::nullopt;
+        if (!under) return std::nullopt;
+        return Scaled{part(less->getOperand(1)).begin()->first[0], 1, *under};
+    }
+
     // The tests on the way that put a sum of a part under something, `scale * part + plus <= high`, where the
     // sum at the part's largest fits its type: one that wraps is small whatever the part is.
     const std::vector<Scaled>& scaledTests() {
@@ -719,6 +973,10 @@ struct ExtentProof::Impl {
             CmpInst::Predicate pred = fact.pred;
             if (pred == CmpInst::ICMP_UGT || pred == CmpInst::ICMP_UGE) { std::swap(low, high); pred = CmpInst::getSwappedPredicate(pred); }
             if (pred != CmpInst::ICMP_ULT && pred != CmpInst::ICMP_ULE) continue;
+            if (auto* none = dyn_cast<ConstantInt>(low); none && (pred == CmpInst::ICMP_ULT ? none->isZero() : none->isOne())) {
+                if (auto counted = countedAboveZero(high)) scaled->push_back(*counted);
+                continue;
+            }
             Value* of = nullptr;
             uint64_t scale = 1, plus = 0, top = 0;
             bool fits = true;
@@ -729,7 +987,7 @@ struct ExtentProof::Impl {
             if (!most || __builtin_mul_overflow(*most, scale, &top) || __builtin_add_overflow(top, plus, &top)) continue;
             if (bits < 64 && (top >> bits) != 0) continue;
             if (bits >= 64 && top > (uint64_t(1) << 62)) continue;
-            auto bound = atMostOf(high, 0);
+            auto bound = aStepUnder(atMostOf(high, 0), pred == CmpInst::ICMP_ULT ? stepsApart(low, high) : 1);
             // `scale * part <= high - plus`, one less where the test is strict; kept as what it is under.
             auto under = bound ? added(*bound, number((int64_t) plus + (pred == CmpInst::ICMP_ULT ? 1 : 0) - 1), -1) : std::nullopt;
             if (under) scaled->push_back({part(of).begin()->first[0], (int64_t) scale, *under});
@@ -834,17 +1092,54 @@ struct ExtentProof::Impl {
         }
         auto room = index ? added(extent, *index, -1) : std::nullopt;
         auto left = room ? added(*room, number(elements), -1) : std::nullopt;
-        budget = 20000;
-        stuck.reset();
-        return left && neverBelowZero(*left);
+        return left && searched(*left);
+    }
+
+    // `neverBelowZero(left)` searched to the full depth, and a few replacements deep where that ran out of steps:
+    // a wrong first step that goes deep is given up sooner there.
+    bool searched(const Sum& left) {
+        for (unsigned most : {kDeepest, kShallow}) {
+            tried.clear();
+            gave.clear();
+            stuck.reset();
+            deep = 0;
+            deepest = most;
+            budget = 20000;
+            if (neverBelowZero(left)) return true;
+            if (budget != 0) break;
+        }
+        return false;
+    }
+
+    // Whether giving `name` way to `bound` goes round: the bound speaks of a part that, on the way down, gave way
+    // to a bound that spoke of `name`.
+    bool goesRound(unsigned name, const Sum& bound) {
+        for (auto& [earlier, spoke] : gave) {
+            if (!spoke.count(name)) continue;
+            for (auto& [names, n] : bound)
+                if (std::find(names.begin(), names.end(), earlier) != names.end()) return true;
+        }
+        return false;
+    }
+
+    // `neverBelowZero(next)`, one step on from `name` having given way to `bound`.
+    bool onward(unsigned name, const Sum& bound, const Sum& next) {
+        std::set<unsigned> spoke;
+        for (auto& [names, n] : bound) spoke.insert(names.begin(), names.end());
+        gave.emplace_back(name, std::move(spoke));
+        const bool shown = neverBelowZero(next);
+        gave.pop_back();
+        return shown;
     }
 
     // Whether `left` is at least zero whatever its parts are: each product taken away is replaced by what it
     // is at most, one part at a time, until nothing is taken away. Which part first matters, so each is tried.
     bool neverBelowZero(const Sum& left) {
         if (std::all_of(left.begin(), left.end(), [](const auto& term) { return term.second >= 0; })) return true;
-        if (budget == 0 || !tried.insert(left).second) return false;
+        if (budget == 0 || deep >= deepest || !tried.insert(left).second) return false;
         --budget;
+        ++deep;
+        struct Back { unsigned& deep; ~Back() { --deep; } } back{deep};
         bool moved = false;
         for (auto& [names, n] : left) {
             if (n >= 0) continue;
@@ -864,13 +1159,17 @@ struct ExtentProof::Impl {
                     if (held == rest.end()) continue;
                     rest.erase(held);
                 }
-                auto whole = atMostOf(quotient->getOperand(0), 0);
-                auto swapped = whole ? multiplied(*whole, Sum{{rest, times}}) : std::nullopt;
-                auto without = added(left, Sum{{names, n}}, -1);
-                auto next = swapped && without ? added(*without, *swapped, 1) : std::nullopt;
-                if (!next) continue;
-                moved = true;
-                if (neverBelowZero(*next)) return true;
+                // To what it is at most, taken apart, and to the very value, which a term elsewhere may hold.
+                const std::optional<Sum> apart = atMostOf(quotient->getOperand(0), 0), whole = part(quotient->getOperand(0));
+                for (const std::optional<Sum>* to : {&apart, &whole}) {
+                    if (to == &whole && apart == whole) continue;
+                    auto swapped = *to ? multiplied(**to, Sum{{rest, times}}) : std::nullopt;
+                    auto without = added(left, Sum{{names, n}}, -1);
+                    auto next = swapped && without ? added(*without, *swapped, 1) : std::nullopt;
+                    if (!next) continue;
+                    moved = true;
+                    if (neverBelowZero(*next)) return true;
+                }
             }
             // A part a test bounds through a sum: `scale * part` gives way to what it is under, less one.
             for (const Scaled& test : std::vector<Scaled>(scaledTests())) {
@@ -878,13 +1177,14 @@ struct ExtentProof::Impl {
                 if (found == names.end() || n % test.scale != 0) continue;
                 Product rest = names;
                 rest.erase(rest.begin() + (found - names.begin()));
+                if (goesRound(test.name, test.under)) continue;
                 auto most = added(test.under, number(1), -1);
                 auto swapped = most ? multiplied(*most, Sum{{rest, n / test.scale}}) : std::nullopt;
                 auto without = added(left, Sum{{names, n}}, -1);
                 auto next = swapped && without ? added(*without, *swapped, 1) : std::nullopt;
                 if (!next) continue;
                 moved = true;
-                if (neverBelowZero(*next)) return true;
+                if (onward(test.name, test.under, *next)) return true;
             }
             unsigned last = ~0u;
             for (size_t k = 0; k < names.size(); ++k) {
@@ -896,13 +1196,14 @@ struct ExtentProof::Impl {
                 for (const Sum& bound : std::vector<Sum>(under(name))) {
                     // name <= bound - 1, the rest is at least zero and n is below it: n * name * rest is at
                     // least n * (bound - 1) * rest.
+                    if (goesRound(name, bound)) continue;
                     auto most = added(bound, number(1), -1);
                     auto swapped = most ? multiplied(*most, Sum{{rest, n}}) : std::nullopt;
                     auto without = added(left, Sum{{names, n}}, -1);
                     auto next = swapped && without ? added(*without, *swapped, 1) : std::nullopt;
                     if (!next) continue;
                     moved = true;
-                    if (neverBelowZero(*next)) return true;
+                    if (onward(name, bound, *next)) return true;
                 }
             }
         }
@@ -935,6 +1236,8 @@ bool ExtentProof::shows(Instruction* in, Value* at, uint64_t bytes, Argument* bu
     my.bounded.clear();
     my.bounding.clear();
     my.tried.clear();
+    my.gave.clear();
+    my.deep = 0;
     my.stuck.reset();
     my.scaled.reset();
     my.budget = 20000;
@@ -982,7 +1285,7 @@ bool ExtentProof::shows(Instruction* in, Value* at, uint64_t bytes, Argument* bu
     // Shown when the extent, less the index, less the elements the access takes, is never below zero.
     auto room = added(*extent, index, -1);
     auto left = room ? added(*room, number((int64_t) (bytes / elementBytes)), -1) : std::nullopt;
-    bool shown = left && my.neverBelowZero(*left);
+    bool shown = left && my.searched(*left);
     if (!shown && lone && offsets == 1 && addresses == 1) shown = my.shownByTestedSums(lone, loneScale, loneFixed, *extent, (int64_t) (bytes / elementBytes));
     if (!shown && why) {
         raw_string_ostream os(*why);

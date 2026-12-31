@@ -534,6 +534,170 @@ public class M {
             if (i < n) { x[i] = 5; }
         }
     }
+    // A slab chosen by turning: its place, plus a turn that is none or a remainder, taken back by the count once past it.
+    @Kernel public static void turned(@Extent(n) KernelBuffer<int32> x, uint32 n, uint32 i, uint32 w, int32 turn) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && n > 0 && i < n) {
+            uint32 r = 0;
+            if (turn == 1) { r = w % n; }
+            uint32 s = i + r;
+            if (s >= n) { s = s - n; }
+            x[s] = 9;
+        }
+    }
+    // The turn handed in whole: taken back once, the place may still be past the count.
+    @Kernel public static void turnedOpen(@Extent(n) KernelBuffer<int32> x, uint32 n, uint32 i, uint32 w, int32 turn) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && n > 0 && i < n) {
+            uint32 r = 0;
+            if (turn == 1) { r = w; }
+            uint32 s = i + r;
+            if (s >= n) { s = s - n; }
+            x[s] = 9;
+        }
+    }
+    // Slabs of four counted between two places in order: with one or more the first fits, and each is under the end.
+    @Kernel public static void slabbed(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 beg, uint32 end) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && end <= n && beg < end) {
+            uint32 slabs = (end - beg) / 4;
+            if (slabs > 0) {
+                Vector<int32,4> first = x.vload<4>(beg);
+                int32 acc = first.x + first.w;
+                uint32 s = 0;
+                while (s < slabs) { Vector<int32,4> v = x.vload<4>(beg + 4 * s); acc = acc + v.x + v.w; s = s + 1; }
+                out[0] = acc;
+            }
+        }
+    }
+    // The places not tested in order: their difference may wrap, and its count says nothing of them.
+    @Kernel public static void slabbedOpen(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 beg, uint32 end) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && end <= n) {
+            uint32 slabs = (end - beg) / 4;
+            if (slabs > 0) { Vector<int32,4> first = x.vload<4>(beg); out[0] = first.x + first.w; }
+        }
+    }
+    // A chunk from a place, cut off at the end, in slabs of four: each bound of the place and of the end leads to the other.
+    @Kernel public static void cutOff(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 beg, uint32 chunk) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 end = beg + chunk;
+        if (end > n) { end = n; }
+        if (g == 0 && beg < end) {
+            uint32 slabs = (end - beg) / 4;
+            if (slabs > 0) { Vector<int32,4> first = x.vload<4>(beg); out[0] = first.x + first.w; }
+        }
+    }
+    // The same read one further on: nothing shows it, and the search for it has to end.
+    @Kernel public static void cutOffOver(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 beg, uint32 chunk) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 end = beg + chunk;
+        if (end > n) { end = n; }
+        if (g == 0 && beg < end) {
+            uint32 slabs = (end - beg) / 4;
+            if (slabs > 0) { Vector<int32,4> first = x.vload<4>(beg + 1); out[0] = first.x + first.w; }
+        }
+    }
+    // A chunk cut off at the end and rounded down to whole fours from its place, walked four at a time: a step
+    // tested under the rounded end is a whole step under it.
+    @Kernel public static void stepped(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 beg, uint32 chunk) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 end = beg + chunk;
+        if (end > n) { end = n; }
+        boolean wide = g == 0 && beg < end;
+        uint32 full = beg;
+        if (wide) { full = beg + ((end - beg) / 4) * 4; }
+        uint32 k0 = beg;
+        if (full > beg) {
+            Vector<int32,4> first = x.vload<4>(beg);
+            int32 acc = first.x + first.w;
+            while (k0 < full) {
+                uint32 next = k0 + 4;
+                boolean more = next < full;
+                if (more) { Vector<int32,4> v = x.vload<4>(next); acc = acc + v.x + v.w; }
+                k0 = next;
+            }
+            out[0] = acc;
+        }
+    }
+    // The end rounded down to whole twos: a step of four under it may be two short of four.
+    @Kernel public static void steppedOdd(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 beg, uint32 chunk) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 end = beg + chunk;
+        if (end > n) { end = n; }
+        boolean wide = g == 0 && beg < end;
+        uint32 full = beg;
+        if (wide) { full = beg + ((end - beg) / 2) * 2; }
+        uint32 k0 = beg;
+        if (full > beg + 2) {
+            int32 acc = 0;
+            while (k0 < full) {
+                uint32 next = k0 + 4;
+                boolean more = next < full;
+                if (more) { Vector<int32,4> v = x.vload<4>(next); acc = acc + v.x + v.w; }
+                k0 = next;
+            }
+            out[0] = acc;
+        }
+    }
+    // The same walk with each step turned by a whole number of fours under the count and taken back past the end.
+    @Kernel public static void rolled(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 beg, uint32 chunk, uint32 w) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 end = beg + chunk;
+        if (end > n) { end = n; }
+        boolean wide = g == 0 && beg < end;
+        uint32 full = beg;
+        if (wide) { full = beg + ((end - beg) / 4) * 4; }
+        uint32 k0 = beg;
+        uint32 slabs = (full - beg) / 4;
+        uint32 turn = 0;
+        if (slabs > 0 && chunk >= n) { turn = (w % slabs) * 4; }
+        if (full > beg) {
+            Vector<int32,4> first = x.vload<4>(beg + turn);
+            int32 acc = first.x + first.w;
+            while (k0 < full) {
+                uint32 next = k0 + 4;
+                boolean more = next < full;
+                uint32 kn = next + turn;
+                if (kn >= full) { kn = kn - (full - beg); }
+                if (more) { Vector<int32,4> v = x.vload<4>(kn); acc = acc + v.x + v.w; }
+                k0 = next;
+            }
+            out[0] = acc;
+        }
+    }
+    // A turn of up to the whole count: the first read may start at the rounded end.
+    @Kernel public static void rolledOver(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 beg, uint32 chunk, uint32 w) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 end = beg + chunk;
+        if (end > n) { end = n; }
+        boolean wide = g == 0 && beg < end;
+        uint32 full = beg;
+        if (wide) { full = beg + ((end - beg) / 4) * 4; }
+        uint32 slabs = (full - beg) / 4;
+        uint32 turn = 0;
+        if (slabs > 0 && chunk >= n) { turn = (w % (slabs + 1)) * 4; }
+        if (full > beg) {
+            Vector<int32,4> first = x.vload<4>(beg + turn);
+            out[0] = first.x + first.w;
+        }
+    }
+    // A place only the wide way tests, read where the end is past the start: the end is then the wide way's.
+    @Kernel public static void cameWide(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 i, uint32 beg, uint32 end) {
+        uint32 g = KernelThread.globalIdX();
+        boolean wide = g == 0 && beg < end && i < n;
+        uint32 full = beg;
+        if (wide) { full = end; }
+        if (full > beg) { out[0] = x[i]; }
+    }
+    // Read where the end is at or past the start: either way may have been taken.
+    @Kernel public static void cameEither(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 i, uint32 beg, uint32 end) {
+        uint32 g = KernelThread.globalIdX();
+        boolean wide = g == 0 && beg < end && i < n;
+        uint32 full = beg;
+        if (wide) { full = end; }
+        if (full >= beg) { out[0] = x[i]; }
+    }
     // Every `p0`-th element from `p1`, `len` of them.
     @Kernel public static void strided(KernelBuffer<int32> out, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
                                        uint32 p0, uint32 p1, uint32 len) {
@@ -799,6 +963,69 @@ public class M {
         int32[] v = heap int32[8];
         x.download(v);
         return v[i];
+    }
+    // Eight zeros: where the nine landed after `turned` (0) or `turnedOpen` (1) from place `i` with turn `w`.
+    public static int32 turnedAt(int32 which, uint32 i, uint32 w) {
+        KernelBuffer<int32> x #= M.zeros(8);
+        KernelStream s #= KernelStream.current();
+        try {
+            if (which == 0) { turned.launch(s, grid: [1], block: [4])(x, 8, i, w, 1); }
+            if (which == 1) { turnedOpen.launch(s, grid: [1], block: [4])(x, 8, i, w, 1); }
+            s.sync();
+        } catch (XpuLaunchException e) { return 0 - M.said(e, "argument 0", "states", "refused"); }
+        int32[] v = heap int32[8];
+        x.download(v);
+        int32 at = 0 - 1;
+        for (int32 e = 0; e < 8; ++e) { if (v[e] == 9) { at = e; } }
+        return at;
+    }
+    // Sixteen counted, twelve stated: `slabbed` (0) or `slabbedOpen` (1) between `beg` and `end`; `cutOff` (2) or
+    // `cutOffOver` (3) from `beg` for a chunk of `end`.
+    public static int32 slabbedAt(int32 which, uint32 beg, uint32 end) {
+        KernelBuffer<int32> x #= M.counting(16);
+        KernelBuffer<int32> out #= M.zeros(4);
+        KernelStream s #= KernelStream.current();
+        try {
+            if (which == 0) { slabbed.launch(s, grid: [1], block: [4])(out, x, 12, beg, end); }
+            if (which == 1) { slabbedOpen.launch(s, grid: [1], block: [4])(out, x, 12, beg, end); }
+            if (which == 2) { cutOff.launch(s, grid: [1], block: [4])(out, x, 12, beg, end); }
+            if (which == 3) { cutOffOver.launch(s, grid: [1], block: [4])(out, x, 12, beg, end); }
+            s.sync();
+        } catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "refused"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
+    }
+    // Sixteen counted, twelve stated: `stepped` (0), `steppedOdd` (1), `rolled` (2) or `rolledOver` (3) from `beg`
+    // for `chunk`, turned by `w`.
+    public static int32 steppedAt(int32 which, uint32 beg, uint32 chunk, uint32 w) {
+        KernelBuffer<int32> x #= M.counting(16);
+        KernelBuffer<int32> out #= M.zeros(4);
+        KernelStream s #= KernelStream.current();
+        try {
+            if (which == 0) { stepped.launch(s, grid: [1], block: [4])(out, x, 12, beg, chunk); }
+            if (which == 1) { steppedOdd.launch(s, grid: [1], block: [4])(out, x, 12, beg, chunk); }
+            if (which == 2) { rolled.launch(s, grid: [1], block: [4])(out, x, 12, beg, chunk, w); }
+            if (which == 3) { rolledOver.launch(s, grid: [1], block: [4])(out, x, 12, beg, chunk, w); }
+            s.sync();
+        } catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "refused"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
+    }
+    // Sixteen counted, twelve stated: element `i` through `cameWide` (0) or `cameEither` (1), from one to two.
+    public static int32 cameAt(int32 which, uint32 i) {
+        KernelBuffer<int32> x #= M.counting(16);
+        KernelBuffer<int32> out #= M.zeros(4);
+        KernelStream s #= KernelStream.current();
+        try {
+            if (which == 0) { cameWide.launch(s, grid: [1], block: [4])(out, x, 12, i, 1, 2); }
+            if (which == 1) { cameEither.launch(s, grid: [1], block: [4])(out, x, 12, i, 1, 2); }
+            s.sync();
+        } catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "refused"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
     }
     public static int32 handedAt(uint32 at) {
         KernelBuffer<int32> x #= M.counting(16);
@@ -1215,6 +1442,71 @@ TEST_F(XpuKernelExtentProof, aPlaceWithBitsClearedIsAtMostThePlace) {
     EXPECT_EQ(run("neverAt", 5, uint32_t(4)), kRefusedOfArgument0) << "four with its low bits set is seven, past six";
 }
 
+// A value that is one thing or another by a test is under what each of them is under.
+TEST_F(XpuKernelExtentProof, aJoinIsUnderWhatEveryWayInIsUnder) {
+    EXPECT_EQ(checksOn("turned", 0), 0u);
+    EXPECT_EQ(run("turnedAt", 0, uint32_t(5), uint32_t(6)), 3) << "five and six taken back by eight";
+    EXPECT_EQ(run("turnedAt", 0, uint32_t(1), uint32_t(14)), 7);
+    EXPECT_EQ(run("turnedAt", 0, uint32_t(9), uint32_t(1)), -1) << "place nine of eight: the kernel's own test keeps it out";
+    EXPECT_GT(checksOn("turnedOpen", 0), 0u) << "a turn of any size is past the count after one taking back";
+    EXPECT_EQ(run("turnedAt", 1, uint32_t(5), uint32_t(6)), 3);
+    EXPECT_EQ(run("turnedAt", 1, uint32_t(5), uint32_t(20)), kRefusedOfArgument0) << "five and twenty less eight is seventeen";
+}
+
+// A count of slabs between two places that is above zero puts the first place a slab under the second.
+TEST_F(XpuKernelExtentProof, aCountOfSlabsAboveZeroBoundsThePlaceCountedFrom) {
+    EXPECT_EQ(checksOn("slabbed", 1), 0u);
+    EXPECT_EQ(run("slabbedAt", 0, uint32_t(2), uint32_t(11)), 7 + 7 + 15) << "two slabs from two: the ends of the first, then of each";
+    EXPECT_EQ(run("slabbedAt", 0, uint32_t(9), uint32_t(12)), 0) << "three left is no slab";
+    EXPECT_EQ(run("slabbedAt", 0, uint32_t(11), uint32_t(4)), 0) << "out of order: the kernel's own test keeps it out";
+    EXPECT_GT(checksOn("slabbedOpen", 1), 0u) << "out of order the difference wraps to a large count";
+    EXPECT_EQ(run("slabbedAt", 1, uint32_t(2), uint32_t(11)), 7);
+    EXPECT_EQ(run("slabbedAt", 1, uint32_t(11), uint32_t(4)), kRefused) << "eleven to fourteen is past twelve";
+}
+
+// Two bounds that each lead to the other are followed only so far: the search ends, shown or not.
+TEST_F(XpuKernelExtentProof, aSearchThatGoesRoundEnds) {
+    EXPECT_EQ(checksOn("cutOff", 1), 0u);
+    EXPECT_EQ(run("slabbedAt", 2, uint32_t(8), uint32_t(100)), 8 + 11) << "a chunk of a hundred cut off at twelve";
+    EXPECT_EQ(run("slabbedAt", 2, uint32_t(10), uint32_t(100)), 0) << "two left is no slab";
+    EXPECT_GT(checksOn("cutOffOver", 1), 0u) << "one further on may pass the end";
+    EXPECT_EQ(run("slabbedAt", 3, uint32_t(4), uint32_t(100)), 5 + 8);
+    EXPECT_EQ(run("slabbedAt", 3, uint32_t(8), uint32_t(100)), kRefused) << "nine to twelve is past twelve";
+}
+
+// A join of two ways tested strictly unlike what one hands it was reached the other way, and what that way
+// tested holds at the access.
+TEST_F(XpuKernelExtentProof, aJoinTestedUnlikeOneWayWasReachedTheOther) {
+    EXPECT_EQ(checksOn("cameWide", 1), 0u);
+    EXPECT_EQ(run("cameAt", 0, uint32_t(5)), 5);
+    EXPECT_EQ(run("cameAt", 0, uint32_t(13)), 0) << "thirteen of twelve is not the wide way: nothing is read";
+    EXPECT_GT(checksOn("cameEither", 1), 0u) << "at or past the start is either way";
+    EXPECT_EQ(run("cameAt", 1, uint32_t(5)), 5);
+    EXPECT_EQ(run("cameAt", 1, uint32_t(13)), kRefused);
+}
+
+// A counter that steps by fours from a place, tested under an end that is whole fours from the same place, is
+// four under it; an end the kernel tests past its start is the rounded one.
+TEST_F(XpuKernelExtentProof, aStepTestedUnderAnEndInTheSameStepsIsAWholeStepUnderIt) {
+    EXPECT_EQ(checksOn("stepped", 1), 0u);
+    EXPECT_EQ(run("steppedAt", 0, uint32_t(2), uint32_t(100), uint32_t(0)), 7 + 15) << "two fours from two: ten is the rounded end";
+    EXPECT_EQ(run("steppedAt", 0, uint32_t(0), uint32_t(7), uint32_t(0)), 3) << "one four of seven";
+    EXPECT_EQ(run("steppedAt", 0, uint32_t(10), uint32_t(100), uint32_t(0)), 0) << "two left is no four";
+    EXPECT_GT(checksOn("steppedOdd", 1), 0u) << "an end in twos leaves a step of four two short";
+    EXPECT_EQ(run("steppedAt", 1, uint32_t(0), uint32_t(8), uint32_t(0)), 4 + 7);
+    EXPECT_EQ(run("steppedAt", 1, uint32_t(2), uint32_t(100), uint32_t(0)), kRefused) << "ten to thirteen is past twelve";
+}
+
+// The walk turned by whole fours under the count, each step taken back past the rounded end, stays under it.
+TEST_F(XpuKernelExtentProof, aTurnedStepStaysUnderTheRoundedEnd) {
+    EXPECT_EQ(checksOn("rolled", 1), 0u);
+    EXPECT_EQ(run("steppedAt", 2, uint32_t(0), uint32_t(100), uint32_t(4)), 11 + 19 + 3) << "from four, then eight, then back to nought";
+    EXPECT_EQ(run("steppedAt", 2, uint32_t(0), uint32_t(8), uint32_t(1)), 3 + 11) << "a chunk under the count is not turned";
+    EXPECT_GT(checksOn("rolledOver", 1), 0u) << "a turn of the whole count starts at the end";
+    EXPECT_EQ(run("steppedAt", 3, uint32_t(0), uint32_t(100), uint32_t(1)), 4 + 7);
+    EXPECT_EQ(run("steppedAt", 3, uint32_t(0), uint32_t(100), uint32_t(3)), kRefused) << "twelve to fifteen is past twelve";
+}
+
 // The ragged tile in planes and the tested place plus a number, on the device.
 TEST(XpuKernelExtentProofOnHip, aRaggedTileInPlanesIsShownOnTheDevice) {
     CAJETA_SKIP_IF_NO_HIP();
@@ -1234,6 +1526,21 @@ TEST(XpuKernelExtentProofOnHip, aRaggedTileInPlanesIsShownOnTheDevice) {
     EXPECT_EQ(onDevice("neverAt", 0, uint32_t(3)), 5);
     EXPECT_EQ(checksOnDevice("neverBoth", 0), 0);
     EXPECT_GT(checksOnDevice("sometimes", 0), 0);
+    EXPECT_EQ(checksOnDevice("turned", 0), 0);
+    EXPECT_EQ(onDevice("turnedAt", 0, uint32_t(5), uint32_t(6)), 3);
+    EXPECT_GT(checksOnDevice("turnedOpen", 0), 0);
+    EXPECT_EQ(checksOnDevice("slabbed", 1), 0);
+    EXPECT_EQ(onDevice("slabbedAt", 0, uint32_t(2), uint32_t(11)), 7 + 7 + 15);
+    EXPECT_GT(checksOnDevice("slabbedOpen", 1), 0);
+    EXPECT_EQ(checksOnDevice("stepped", 1), 0);
+    EXPECT_EQ(onDevice("steppedAt", 0, uint32_t(2), uint32_t(100), uint32_t(0)), 7 + 15);
+    EXPECT_GT(checksOnDevice("steppedOdd", 1), 0);
+    EXPECT_EQ(checksOnDevice("rolled", 1), 0);
+    EXPECT_EQ(onDevice("steppedAt", 2, uint32_t(0), uint32_t(100), uint32_t(4)), 11 + 19 + 3);
+    EXPECT_GT(checksOnDevice("rolledOver", 1), 0);
+    EXPECT_EQ(checksOnDevice("cameWide", 1), 0);
+    EXPECT_EQ(onDevice("cameAt", 0, uint32_t(5)), 5);
+    EXPECT_GT(checksOnDevice("cameEither", 1), 0);
 }
 
 // A lane's rows of a matrix come from its place in its wave, which is under the wave's width: a shared array

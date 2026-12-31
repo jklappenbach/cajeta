@@ -510,7 +510,13 @@ public:
         pb.registerModuleAnalyses(mam); pb.registerCGSCCAnalyses(cam); pb.registerFunctionAnalyses(fam);
         pb.registerLoopAnalyses(lam); pb.crossRegisterProxies(lam, fam, cam, mam);
         const char* why = std::getenv("CAJETA_XPU_CPU_BOUNDS_WHY");
-        return showExtentsHeld(all, fam, why && f.getName().contains(why));
+        const bool told = why && f.getName().contains(why);
+        if (told && std::getenv("CAJETA_XPU_CPU_BOUNDS_IR")) {
+            std::error_code ec;
+            raw_fd_ostream out(std::getenv("CAJETA_XPU_CPU_BOUNDS_IR"), ec);
+            if (!ec) f.print(out);
+        }
+        return showExtentsHeld(all, fam, told);
     }
 
     // The blocks the kernel can reach: a branch or a switch on a number goes one way only, and so does one on a
