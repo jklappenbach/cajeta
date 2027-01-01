@@ -105,6 +105,33 @@ public class M {
 }
 )CJ";
 
+// Eight shared arrays, each written before a barrier and read after it.
+const char* kManySrc = R"CJ(
+package test;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Barrier;
+public class M {
+    @Kernel
+    public static void many(KernelBuffer<float32> out) {
+        Shared<float32> s0 = shared float32[4];
+        Shared<float32> s1 = shared float32[4];
+        Shared<float32> s2 = shared float32[4];
+        Shared<float32> s3 = shared float32[4];
+        Shared<float32> s4 = shared float32[4];
+        Shared<float32> s5 = shared float32[4];
+        Shared<float32> s6 = shared float32[4];
+        Shared<float32> s7 = shared float32[4];
+        uint32 tid = KernelThread.x();
+        if (tid < 4) { s0[tid] = 1.0f; s1[tid] = 2.0f; s2[tid] = 3.0f; s3[tid] = 4.0f; s4[tid] = 5.0f; s5[tid] = 6.0f; s6[tid] = 7.0f; s7[tid] = 8.0f; }
+        Barrier.workgroup();
+        if (tid < 4) { out[tid] = s0[tid] + s1[tid] + s2[tid] + s3[tid] + s4[tid] + s5[tid] + s6[tid] + s7[tid]; }
+    }
+    public static int32 run() { return 0; }
+}
+)CJ";
+
 } // namespace
 
 TEST(XpuCpuFissionSlotInit, aUniformSlotNoWorkItemWroteIsZeroNotUndef) {
@@ -117,4 +144,16 @@ TEST(XpuCpuFissionSlotInit, aUniformSlotNoWorkItemWroteIsZeroNotUndef) {
     std::smatch m;
     EXPECT_FALSE(std::regex_search(body, m, undefSlot))
         << "a uniform slot reaches a phi as undef: " << m.str(0);
+}
+
+// A block's shared arrays get their stack buffers in the order the kernel declares them, whatever their addresses
+// in the compiler (open-defects D-33: past four, the order followed the addresses and differed between builds).
+TEST(XpuCpuFissionSharedOrder, aBlocksSharedBuffersAreInDeclarationOrder) {
+    const std::string ir = compileToIr(kManySrc, "test.M.run");
+    const std::string body = functionBody(ir, "__cajeta_xpu_cpu_block.test.M.many");
+    ASSERT_FALSE(body.empty()) << "no cpu block function for M.many in the IR";
+    std::regex blk(R"(%[\w.]*_(s[0-7])\.blk = alloca)");
+    std::string order;
+    for (std::sregex_iterator it(body.begin(), body.end(), blk), end; it != end; ++it) order += (*it)[1].str() + " ";
+    EXPECT_EQ(order, "s0 s1 s2 s3 s4 s5 s6 s7 ");
 }

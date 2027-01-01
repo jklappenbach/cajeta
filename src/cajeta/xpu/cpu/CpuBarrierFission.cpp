@@ -1709,7 +1709,10 @@ void fissionBarrierKernel(llvm::Function* linked, llvm::Function* wrapper,
                 if (seen.insert(op).second) work.push_back(op);
         }
     }
-    for (llvm::GlobalVariable* gv : sharedGlobals) {
+    llvm::SmallVector<llvm::GlobalVariable*, 8> sharedInOrder;
+    for (llvm::GlobalVariable& gv : wrapper->getParent()->globals())
+        if (sharedGlobals.count(&gv)) sharedInOrder.push_back(&gv);
+    for (llvm::GlobalVariable* gv : sharedInOrder) {
         llvm::AllocaInst* buf;
         if (gv->hasInitializer()) {
             // Static `shared T[N]`: a per-block [N x T] stack buffer.
