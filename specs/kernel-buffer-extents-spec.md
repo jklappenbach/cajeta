@@ -1,8 +1,8 @@
 # Kernel buffer extents
 
 Status: **approved** 2026-12-28 (Julian, "Approve, write the plan"); §8, 2.9,
-6.6 and 6.7 added and approved 2026-12-29; 5.4 reworded 2027-01-01. **Draft,
-for approval:** §9, 2.11, 5.7 to 5.12, 6.8 and 6.9 (2027-01-01). Origin:
+6.6 and 6.7 added and approved 2026-12-29; 5.4 reworded, and §9, 2.11, 5.7 to
+5.12, 6.8 and 6.9 added and approved, 2027-01-01 (Julian, "Approve."). Origin:
 open-defects D-22 (kernel bounds checks). Plan: `agents/kernel-buffer-extents-plan.md`.
 Julian 2026-12-28, asked what to work on next: "Spec: kernels state their sizes
 (Recommended)". Decided with Julian the same day: the extent is spelled on the
@@ -110,7 +110,7 @@ public static void max2d<E>(KernelBuffer<E> out, KernelBuffer<E> argmax,
 - **2.10** When the method 2.9 names is missing, is not static, takes or
   returns anything but integers, or has a body that is not one such
   `return`, compilation fails naming the method.
-- **2.11** (draft) When the expression a 2.9 method returns itself calls
+- **2.11** When the expression a 2.9 method returns itself calls
   such a method (`Blocks<P>.extent` returning `P.extent(rows, units)`), that
   call stands for its method's expression the same way, to any depth. A
   method that reaches itself fails compilation naming it (2.10).
@@ -206,8 +206,8 @@ today (4.2).
 - **5.6** When a part is off by one from its size (`i <= h`), the index is not
   shown and stays checked: each form has such a case in its tests (4.4).
 
-Draft, 2027-01-01. Ways of writing a kernel that are not shown, each with
-the way that is. Found restating `BlockGemvWave` (units 15.3 and 15.4): 5.7
+Added 2027-01-01 (Julian: "Approve."). Ways of writing a kernel that are not
+shown, each with the way that is. Found restating `BlockGemvWave` (units 15.3 and 15.4): 5.7
 to 5.10 needed no change to the proof, 5.11 and 5.12 are two forms added to
 it. Each has its pair in the tests (4.4).
 
@@ -269,13 +269,13 @@ report", "Compiler only".
 - **6.7** When this work is done, the tile kernels state their grids (§8)
   and their buffers' extents, and the view-generic pattern kernels state
   theirs through their views (2.9).
-- **6.8** (draft) When this work is done, the kernels over block storage
+- **6.8** When this work is done, the kernels over block storage
   (the pattern kernels over `Blocks` and `Blocks32`, `BlockGemvWave`,
   `BlockGemmCoopTile`, `Block32GemmTile`) take their sizes as 9.1 has it,
   state through their pieces (9.3), and have their buffers shown on the cpu
   and on amdgpu. They are measured as 6.2 has it, and llm's models are
   benched before each commit, since these kernels are llm's routes.
-- **6.9** (draft) When a kernel's launcher was all that stood between it and
+- **6.9** When a kernel's launcher was all that stood between it and
   a division by zero (`BlockGemvWave.wave` with a row of no blocks: its
   first loads are outside an empty buffer), the kernel tests for itself
   (5.7).
@@ -334,7 +334,7 @@ public static void tile(@Extent(used * m * n) KernelBuffer<E> c, ...,
 
 ## 9. A kernel is given its sizes
 
-Draft, 2027-01-01, for approval. Julian 2026-12-31: "Why can't kernels be
+Approved 2027-01-01 (Julian: "Approve."). Julian 2026-12-31: "Why can't kernels be
 defined for their size? And we can have hierarchical kernels, or at least
 parent-child m, where sizing defines the kernel space, and if we have needs to
 handle different sizes, that means we break each section of processing into
