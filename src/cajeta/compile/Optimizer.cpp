@@ -41,6 +41,7 @@
 #include "llvm/ADT/DepthFirstIterator.h"
 #include "cajeta/xpu/core/DeclarationCheck.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
+#include "llvm/Transforms/Vectorize/LoopVectorizationLegality.h"
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
 #include "llvm/Transforms/Vectorize/SLPVectorizer.h"
 
@@ -96,6 +97,23 @@ struct ScopedNoUnitStrideSpeculation {
         opt->setValue(false);
     }
     ~ScopedNoUnitStrideSpeculation() { if (opt) opt->setValue(was); }
+};
+
+// Holds LoopVectorize to fixed-width vectors while a kernel block is vectorized: its wave width and
+// its access checks count lanes when the kernel is built. Scoped like the switch above.
+struct ScopedFixedWidthVectors {
+    using Kind = llvm::LoopVectorizeHints::ScalableForceKind;
+    llvm::cl::opt<Kind>* opt = nullptr;
+    Kind was = llvm::LoopVectorizeHints::SK_Unspecified;
+    ScopedFixedWidthVectors() {
+        auto& opts = llvm::cl::getRegisteredOptions();
+        auto it = opts.find("scalable-vectorization");
+        if (it == opts.end()) return;
+        opt = static_cast<llvm::cl::opt<Kind>*>(it->second);
+        was = opt->getValue();
+        opt->setValue(llvm::LoopVectorizeHints::SK_FixedWidthOnly);
+    }
+    ~ScopedFixedWidthVectors() { if (opt) opt->setValue(was); }
 };
 
 // Blind the stride analysis to a power-of-two mask on a loop-varying value.
@@ -888,6 +906,7 @@ void vectorizeFunction(llvm::Function& f, llvm::TargetMachine* tm,
     fpm.addPass(llvm::LoopVectorizePass());           // the work-item loop → SIMD
     {
         ScopedNoUnitStrideSpeculation noSpeculation;
+        ScopedFixedWidthVectors fixedWidth;
         fpm.run(f, env.fam);
     }
     llvm::FunctionPassManager post;
