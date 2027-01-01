@@ -1,7 +1,8 @@
 # Kernel buffer extents
 
 Status: **approved** 2026-12-28 (Julian, "Approve, write the plan"); §8, 2.9,
-6.6 and 6.7 added and approved 2026-12-29. Origin:
+6.6 and 6.7 added and approved 2026-12-29; 5.4 reworded 2027-01-01. **Draft,
+for approval:** §9, 2.11, 5.7 to 5.10, 6.8 and 6.9 (2027-01-01). Origin:
 open-defects D-22 (kernel bounds checks). Plan: `agents/kernel-buffer-extents-plan.md`.
 Julian 2026-12-28, asked what to work on next: "Spec: kernels state their sizes
 (Recommended)". Decided with Julian the same day: the extent is spelled on the
@@ -109,6 +110,10 @@ public static void max2d<E>(KernelBuffer<E> out, KernelBuffer<E> argmax,
 - **2.10** When the method 2.9 names is missing, is not static, takes or
   returns anything but integers, or has a body that is not one such
   `return`, compilation fails naming the method.
+- **2.11** (draft) When the expression a 2.9 method returns itself calls
+  such a method (`Blocks<P>.extent` returning `P.extent(rows, units)`), that
+  call stands for its method's expression the same way, to any depth. A
+  method that reaches itself fails compilation naming it (2.10).
 - **2.3** When `e` names anything else, such as a buffer, a local or a
   floating-point parameter, compilation fails naming it.
 - **2.4** When `@Extent` is on a parameter that is not a `KernelBuffer`, or on
@@ -201,6 +206,28 @@ today (4.2).
 - **5.6** When a part is off by one from its size (`i <= h`), the index is not
   shown and stays checked: each form has such a case in its tests (4.4).
 
+Draft, 2027-01-01. Four ways of writing a kernel that are not shown, each
+with the way that is. Found restating `BlockGemvWave.wave` (unit 15.3): none
+needed a change to the proof. Each has its pair in the tests (4.4).
+
+- **5.7** A division before its test. When a kernel divides or takes a
+  remainder by a value it has not yet tested above zero, the result has no
+  bound: nothing stops at a zero divisor on a device. A test written after
+  the division does not help, since the compiler may drop it. With
+  everything that uses the quotient under `if (d > 0)`, the remainder is
+  under `d`.
+- **5.8** The tested value. When a kernel tests one expression and indexes
+  with another that equals it (`if (row0 + 1 < rows)` beside `y[o + 1]`),
+  the index is not shown. Named, tested and indexed by that name
+  (`ra = row0 + 1; if (ra < rows) { y[yOff + ra] ... }`), it is.
+- **5.9** A clamp. When a value is held to the last element through
+  `n - 1`, it is not shown: `n - 1` wraps at zero and is a value of its own
+  to the proof. Held by a test that falls back to a value already shown
+  under `n` (`if (r1 >= rows) { r1 = row0; }`), it is.
+- **5.10** A choice by arithmetic. When a kernel chooses between two places
+  by a sign bit or a mask, the place is not shown. Chosen by a comparison
+  (`if (bn < bpr) { bl = bn; }`), it is.
+
 ## 6. The kernels library
 
 Julian 2026-12-28: "Adopt, and report (Recommended)". Not chosen: "Adopt, no
@@ -227,6 +254,16 @@ report", "Compiler only".
 - **6.7** When this work is done, the tile kernels state their grids (§8)
   and their buffers' extents, and the view-generic pattern kernels state
   theirs through their views (2.9).
+- **6.8** (draft) When this work is done, the kernels over block storage
+  (the pattern kernels over `Blocks` and `Blocks32`, `BlockGemvWave`,
+  `BlockGemmCoopTile`, `Block32GemmTile`) take their sizes as 9.1 has it,
+  state through their pieces (9.3), and have their buffers shown on the cpu
+  and on amdgpu. They are measured as 6.2 has it, and llm's models are
+  benched before each commit, since these kernels are llm's routes.
+- **6.9** (draft) When a kernel's launcher was all that stood between it and
+  a division by zero (`BlockGemvWave.wave` with a row of no blocks: its
+  first loads are outside an empty buffer), the kernel tests for itself
+  (5.7).
 
 ## 8. Stating a grid
 
@@ -279,6 +316,85 @@ public static void tile(@Extent(used * m * n) KernelBuffer<E> c, ...,
   and one whose block is not declared.
 - **8.8** When a kernel's signature is shown in documentation, to a driver
   or in its manifest, its stated grid is part of it.
+
+## 9. A kernel is given its sizes
+
+Draft, 2027-01-01, for approval. Julian 2026-12-31: "Why can't kernels be
+defined for their size? And we can have hierarchical kernels, or at least
+parent-child m, where sizing defines the kernel space, and if we have needs to
+handle different sizes, that means we break each section of processing into
+different sizes and different kernels."; then "Maybe we have different
+classes of kernel?"; 2027-01-01: "Agree", to sizes in each buffer's own
+units, block pieces supplying their extent, and two classes. Withdrawn
+before it: "a piece may decline to state" (Claude's; it left the block
+kernels outside any statement, and on amdgpu they hold 13289 of the 20650
+checks kept on unstated buffers).
+
+Found in unit 15.3: a kernel over block storage that is given a count of
+values reaches its buffer's size only by a division, which 2.2 does not
+take. Given its row in blocks, the size is a product and the count of values
+is another.
+
+```cajeta
+@Kernel(targets = {"cpu"})
+public static void rows(@Extent(tokens * nrows * chunks) KernelBuffer<float32> part,
+                        @Extent(L.extent(nrows, lUnits)) KernelBuffer<A> w,
+                        @Extent(X.extent(tokens, L.values(lUnits))) KernelBuffer<B> x,
+                        KernelBuffer<int32> none, uint32 nrows, uint32 lUnits, uint32 chunks, uint32 tokens) {
+    uint32 ncols = L.values(lUnits);
+```
+
+### 9.1 Sizes in the buffer's own units
+
+- **9.1** When a kernel reads or writes a buffer, its parameters give that
+  buffer's size in the buffer's own storage units: rows and columns of
+  elements for dense storage, rows and blocks a row for block storage. A
+  count the kernel needs in other units (the values in a row) it works out
+  from them by multiplying. It is not given the count of values and left to
+  divide.
+- **9.2** When one of a kernel's counts follows from the others (`blocks`
+  from `tokens * nrows * chunks`), the kernel takes the others and works it
+  out. Two parameters that must agree are one that can be wrong.
+- **9.3** When a block piece (`Q4kBlock` and the rest) is read by a kernel or
+  through a view, the piece supplies `extent(rows, units)`, the bytes `rows`
+  rows of `units` blocks hold. A view supplies `values(units)`, the values a
+  row of `units` holds, and `extent(rows, units)`, what an operand of that
+  shape holds; a view over a piece returns the piece's (2.11). All are 2.9
+  methods.
+- **9.4** When a launcher goes on taking a count of values
+  (`runOn(..., rows, cols, ...)`), it works the units out on the host and
+  raises `XpuLaunchException`, before anything runs, for a count that is not
+  whole units. What calls the launcher does not change.
+- **9.5** When a kernel's parameters cannot state a buffer's size as 2.2 and
+  2.9 take it, the parameters change (9.1), or the part of the work that
+  reads that buffer becomes a kernel of its own, given that size. Leaving
+  the buffer unstated is not a way out, and neither is a piece that declines
+  to state.
+
+### 9.2 Two classes of access
+
+- **9.6** When an access's index is made of the kernel's parameters, its
+  thread's and workgroup's numbers, its own counters and numbers, the access
+  is placed by the kernel. When a value read from a buffer or from a shared
+  array reaches the index (an index buffer, a gather, a row's start), the
+  access is placed by data. The compiler tells the two apart; a kernel does
+  not declare which it is.
+- **9.7** When every access of a stated buffer is placed by the kernel, each
+  is to be shown (4.1). One that is not is reported by the compiler as a
+  warning naming the kernel, the argument and the line. It stays checked
+  (4.2) meanwhile, so nothing is unsafe; the warning says the kernel is
+  written in a way the proof does not follow (5.6 to 5.10), or the proof has
+  a gap.
+- **9.8** When a stated buffer has an access placed by data, the buffer keeps
+  its checks against the stated extent (4.2) and no warning is given. A
+  kernel that tests the value it read is shown like any other.
+- **9.9** When the kernels library's tests take their census (6.3), the
+  stated buffers not shown are listed under their class, beside the unstated
+  ones. The run does not fail for either.
+- **9.10** When the census lists no stated buffer that is placed by the
+  kernel and not shown, on the cpu and on amdgpu, Julian is asked whether
+  9.7's warning becomes an error. (Claude's proposal, a warning now and an
+  error later; Julian 2027-01-01: "Agree".)
 
 ## 7. Open questions
 
