@@ -521,6 +521,8 @@ struct ExtentProof::Impl {
         if (atMost(there, taken, from)) return true;
         // Worked out on the way to the access, its operands are what the tests at the access speak of.
         if (at && dt.dominates(sub->getParent(), at->getParent()) && atMost(knownAt(at->getParent()).facts, taken, from)) return true;
+        if (auto* k = dyn_cast<ConstantInt>(taken); k && at && dt.dominates(sub->getParent(), at->getParent())
+                && k->getValue().getActiveBits() <= 31 && atLeast(from) >= k->getZExtValue()) return true;
         // What is taken is itself a difference, of something at most `from`.
         if (auto* less = dyn_cast<BinaryOperator>(taken); less && less->getOpcode() == Instruction::Sub && less != sub)
             if ((same(less->getOperand(0)) == same(from) || atMost(there, less->getOperand(0), from)) && neverBelow(less)) return true;
@@ -1275,7 +1277,54 @@ struct ExtentProof::Impl {
                 }
             }
         }
+        if (byALeastCount(left, moved)) return true;
         if (!moved && !stuck) stuck = left;
+        return false;
+    }
+
+    // The least `v` holds at the access by a test on the way against a number: `v > c`, `v >= c` or `v != 0`.
+    uint64_t atLeast(Value* v) {
+        uint64_t least = 0;
+        v = same(v);
+        for (const Fact& fact : knownAt(at->getParent()).facts) {
+            Value *low = fact.left, *high = fact.right;
+            CmpInst::Predicate pred = fact.pred;
+            if (pred == CmpInst::ICMP_NE) {
+                auto* none = dyn_cast<ConstantInt>(low == v ? high : low);
+                if ((low == v || high == v) && none && none->isZero()) least = std::max<uint64_t>(least, 1);
+                continue;
+            }
+            if (pred == CmpInst::ICMP_UGT || pred == CmpInst::ICMP_UGE) { std::swap(low, high); pred = CmpInst::getSwappedPredicate(pred); }
+            if (pred != CmpInst::ICMP_ULT && pred != CmpInst::ICMP_ULE) continue;
+            auto* c = dyn_cast<ConstantInt>(low);
+            if (!c || high != v || c->getValue().getActiveBits() > 31) continue;
+            least = std::max<uint64_t>(least, c->getZExtValue() + (pred == CmpInst::ICMP_ULT ? 1 : 0));
+        }
+        return least;
+    }
+
+    // `left` with a stated count, in a product nothing is taken from, swapped for the least a test leaves it:
+    // the product is no smaller than that many of the rest.
+    bool byALeastCount(const Sum& left, bool& moved) {
+        for (auto& [names, n] : left) {
+            if (n <= 0) continue;
+            unsigned last = ~0u;
+            for (size_t k = 0; k < names.size(); ++k) {
+                const unsigned name = names[k];
+                if (name == last || !stated.count(parts[name])) continue;
+                last = name;
+                const uint64_t least = atLeast(parts[name]);
+                if (least == 0) continue;
+                Product rest = names;
+                rest.erase(rest.begin() + k);
+                auto swapped = multiplied(number((int64_t) least), Sum{{rest, n}});
+                auto without = added(left, Sum{{names, n}}, -1);
+                auto next = swapped && without ? added(*without, *swapped, 1) : std::nullopt;
+                if (!next) continue;
+                moved = true;
+                if (neverBelowZero(*next)) return true;
+            }
+        }
         return false;
     }
 };

@@ -24,6 +24,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -805,6 +806,58 @@ public class M {
             out[0] = acc;
         }
     }
+    // Up to three columns `stride` apart, each `rows` long, unrolled, each under a test of the count.
+    @Kernel public static void columns(KernelBuffer<int32> out, @Extent((n - 1) * stride + rows) KernelBuffer<int32> x, uint32 n, uint32 stride, uint32 rows, uint32 r) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && r < rows && n > 0) {
+            int32 acc = x[r];
+            if (n > 1) { acc = acc + x[stride + r]; }
+            if (n > 2) { acc = acc + x[2 * stride + r]; }
+            out[0] = acc;
+        }
+    }
+    // The same with the third column read where two are tested.
+    @Kernel public static void columnsOver(KernelBuffer<int32> out, @Extent((n - 1) * stride + rows) KernelBuffer<int32> x, uint32 n, uint32 stride, uint32 rows, uint32 r) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && r < rows && n > 0) {
+            int32 acc = x[r];
+            if (n > 1) { acc = acc + x[stride + r] + x[2 * stride + r]; }
+            out[0] = acc;
+        }
+    }
+    // Two columns read together, the second's offset held to the last column's by a test.
+    @Kernel public static void pairs(KernelBuffer<int32> out, @Extent((n - 1) * stride + rows) KernelBuffer<int32> x, uint32 n, uint32 stride, uint32 rows, uint32 r) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && r < rows && n > 0) {
+            uint64 st = (uint64) stride;
+            uint64 last = (uint64) (n - 1) * st;
+            uint64 o1 = st;
+            if (o1 > last) { o1 = last; }
+            out[0] = x[(int64) r] + x[(int64) o1 + (int64) r];
+        }
+    }
+    // The same with the offset held to one column past the last.
+    @Kernel public static void pairsOver(KernelBuffer<int32> out, @Extent((n - 1) * stride + rows) KernelBuffer<int32> x, uint32 n, uint32 stride, uint32 rows, uint32 r) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && r < rows && n > 0) {
+            uint64 st = (uint64) stride;
+            uint64 last = (uint64) n * st;
+            uint64 o1 = st;
+            if (o1 > last) { o1 = last; }
+            out[0] = x[(int64) r] + x[(int64) o1 + (int64) r];
+        }
+    }
+    // `pairs` with no test of the count: at none, one less wraps and the offset is held to nothing.
+    @Kernel public static void pairsUntested(KernelBuffer<int32> out, @Extent((n - 1) * stride + rows) KernelBuffer<int32> x, uint32 n, uint32 stride, uint32 rows, uint32 r) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0 && r < rows) {
+            uint64 st = (uint64) stride;
+            uint64 last = (uint64) (n - 1) * st;
+            uint64 o1 = st;
+            if (o1 > last) { o1 = last; }
+            out[0] = x[(int64) r] + x[(int64) o1 + (int64) r];
+        }
+    }
     // Every `p0`-th element from `p1`, `len` of them.
     @Kernel public static void strided(KernelBuffer<int32> out, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
                                        uint32 p0, uint32 p1, uint32 len) {
@@ -1148,6 +1201,24 @@ public class M {
         out.download(v);
         return v[0];
     }
+    // Twelve counted, `n` columns four apart and four long stated: row `r` of each through `columns` (0),
+    // `columnsOver` (1), `pairs` (2), `pairsOver` (3) or `pairsUntested` (4).
+    public static int32 columnsAt(int32 which, uint32 n, uint32 r) {
+        KernelBuffer<int32> x #= M.counting(12);
+        KernelBuffer<int32> out #= M.zeros(4);
+        KernelStream s #= KernelStream.current();
+        try {
+            if (which == 0) { columns.launch(s, grid: [1], block: [4])(out, x, n, 4, 4, r); }
+            if (which == 1) { columnsOver.launch(s, grid: [1], block: [4])(out, x, n, 4, 4, r); }
+            if (which == 2) { pairs.launch(s, grid: [1], block: [4])(out, x, n, 4, 4, r); }
+            if (which == 3) { pairsOver.launch(s, grid: [1], block: [4])(out, x, n, 4, 4, r); }
+            if (which == 4) { pairsUntested.launch(s, grid: [1], block: [4])(out, x, n, 4, 4, r); }
+            s.sync();
+        } catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "refused"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
+    }
     // Sixteen counted, one row of three blocks stated (twelve): row `r` from value `beg` for `chunk` through
     // `blockRow` (0) or `blockRowOver` (1).
     public static int32 blockRowAt(int32 which, uint32 r, uint32 beg, uint32 chunk) {
@@ -1462,6 +1533,7 @@ int checksIn(const std::string& code, const std::string& kernel, const std::stri
         if (named == std::string::npos || named > line) continue;
         const char after = code[named + kernel.size()];
         if (after != '(' && after != '"') continue;
+        if (std::isalnum(static_cast<unsigned char>(code[named - 1]))) continue;
         const size_t group = code.rfind(" #", line);
         if (group == std::string::npos || group < at) return -1;
         const std::string number = code.substr(group + 2, code.find(' ', group + 2) - group - 2);
@@ -1672,6 +1744,32 @@ TEST_F(XpuKernelExtentProof, aSteppedPlaceDividedIntoBlocksStaysInItsRow) {
     EXPECT_EQ(run("blockRowAt", 1, uint32_t(0), uint32_t(40), uint32_t(8)), kRefused) << "value forty rounds up to a fourth block";
 }
 
+// A stated count the kernel tests above a number is at least the next: columns read under `n > 0`, `n > 1`
+// and `n > 2` are inside `(n - 1) * stride + rows`.
+TEST_F(XpuKernelExtentProof, aStatedCountTestedAboveANumberIsAtLeastTheNext) {
+    EXPECT_EQ(checksOn("columns", 1), 0u);
+    EXPECT_EQ(run("columnsAt", 0, uint32_t(3), uint32_t(1)), 1 + 5 + 9);
+    EXPECT_EQ(run("columnsAt", 0, uint32_t(1), uint32_t(1)), 1);
+    EXPECT_EQ(run("columnsAt", 0, uint32_t(0), uint32_t(1)), 0) << "no columns: nothing is read";
+    EXPECT_GT(checksOn("columnsOver", 1), 0u) << "the third column under a test of two";
+    EXPECT_EQ(run("columnsAt", 1, uint32_t(3), uint32_t(1)), 1 + 5 + 9);
+    EXPECT_EQ(run("columnsAt", 1, uint32_t(2), uint32_t(1)), kRefused) << "the third column of two is past eight";
+}
+
+// 5.9: an offset held to the last column's by a test is inside the columns stated; held to one past, it is not.
+TEST_F(XpuKernelExtentProof, anOffsetHeldToTheLastColumnsByATestIsInside) {
+    EXPECT_EQ(checksOn("pairs", 1), 0u);
+    EXPECT_EQ(run("columnsAt", 2, uint32_t(2), uint32_t(1)), 1 + 5);
+    EXPECT_EQ(run("columnsAt", 2, uint32_t(1), uint32_t(1)), 1 + 1) << "one column: the second read is the first again";
+    EXPECT_EQ(run("columnsAt", 2, uint32_t(0), uint32_t(1)), 0);
+    EXPECT_GT(checksOn("pairsOver", 1), 0u);
+    EXPECT_EQ(run("columnsAt", 3, uint32_t(2), uint32_t(1)), 1 + 5);
+    EXPECT_EQ(run("columnsAt", 3, uint32_t(1), uint32_t(1)), kRefused) << "the second column of one is past four";
+    EXPECT_GT(checksOn("pairsUntested", 1), 0u) << "one less than a count not tested above zero may wrap";
+    EXPECT_EQ(run("columnsAt", 4, uint32_t(2), uint32_t(1)), 1 + 5);
+    EXPECT_EQ(run("columnsAt", 4, uint32_t(0), uint32_t(1)), kRefused) << "no columns state nothing";
+}
+
 // A counter that steps by fours from a place, tested under an end that is whole fours from the same place, is
 // four under it; an end the kernel tests past its start is the rounded one.
 TEST_F(XpuKernelExtentProof, aStepTestedUnderAnEndInTheSameStepsIsAWholeStepUnderIt) {
@@ -1744,6 +1842,22 @@ TEST(XpuKernelExtentProofOnHip, aMatrixsRowsOfASharedArrayNeedNoCheck) {
     unsetenv("CAJETA_XPU_FAULT");
     ASSERT_NE(loose.jit, nullptr);
     EXPECT_GT(checksIn(loose.code, "scaled", "own"), 0);
+}
+
+// A stated count tested above a number, and an offset held to the last column's, on the device; their twins
+// stay checked and are refused inside the twelve the test owns.
+TEST(XpuKernelExtentProofOnHip, aCountTestedAndAnOffsetHeldNeedNoCheckOnTheDevice) {
+    CAJETA_SKIP_IF_NO_HIP();
+    ASSERT_NE(onHip().jit, nullptr);
+    EXPECT_EQ(checksOnDevice("columns", 1), 0);
+    EXPECT_EQ(checksOnDevice("pairs", 1), 0);
+    EXPECT_EQ(onDevice("columnsAt", 0, uint32_t(3), uint32_t(1)), 1 + 5 + 9);
+    EXPECT_EQ(onDevice("columnsAt", 2, uint32_t(2), uint32_t(1)), 1 + 5);
+    EXPECT_EQ(onDevice("columnsAt", 2, uint32_t(1), uint32_t(1)), 1 + 1);
+    for (const char* kernel : {"columnsOver", "pairsOver", "pairsUntested"}) EXPECT_GT(checksOnDevice(kernel, 1), 0) << kernel;
+    EXPECT_EQ(onDevice("columnsAt", 1, uint32_t(2), uint32_t(1)), kRefusedAtSync);
+    EXPECT_EQ(onDevice("columnsAt", 3, uint32_t(1), uint32_t(1)), kRefusedAtSync);
+    EXPECT_EQ(onDevice("columnsAt", 4, uint32_t(0), uint32_t(1)), kRefusedAtSync);
 }
 
 // Their twins stay checked and raise at the sync. Each overrun is inside the buffer it is made on.
