@@ -2,7 +2,7 @@
 
 Status: **approved** 2026-12-28 (Julian, "Approve, write the plan"); §8, 2.9,
 6.6 and 6.7 added and approved 2026-12-29; 5.4 reworded 2027-01-01. **Draft,
-for approval:** §9, 2.11, 5.7 to 5.10, 6.8 and 6.9 (2027-01-01). Origin:
+for approval:** §9, 2.11, 5.7 to 5.12, 6.8 and 6.9 (2027-01-01). Origin:
 open-defects D-22 (kernel bounds checks). Plan: `agents/kernel-buffer-extents-plan.md`.
 Julian 2026-12-28, asked what to work on next: "Spec: kernels state their sizes
 (Recommended)". Decided with Julian the same day: the extent is spelled on the
@@ -206,9 +206,10 @@ today (4.2).
 - **5.6** When a part is off by one from its size (`i <= h`), the index is not
   shown and stays checked: each form has such a case in its tests (4.4).
 
-Draft, 2027-01-01. Four ways of writing a kernel that are not shown, each
-with the way that is. Found restating `BlockGemvWave.wave` (unit 15.3): none
-needed a change to the proof. Each has its pair in the tests (4.4).
+Draft, 2027-01-01. Ways of writing a kernel that are not shown, each with
+the way that is. Found restating `BlockGemvWave` (units 15.3 and 15.4): 5.7
+to 5.10 needed no change to the proof, 5.11 and 5.12 are two forms added to
+it. Each has its pair in the tests (4.4).
 
 - **5.7** A division before its test. When a kernel divides or takes a
   remainder by a value it has not yet tested above zero, the result has no
@@ -227,6 +228,20 @@ needed a change to the proof. Each has its pair in the tests (4.4).
 - **5.10** A choice by arithmetic. When a kernel chooses between two places
   by a sign bit or a mask, the place is not shown. Chosen by a comparison
   (`if (bn < bpr) { bl = bn; }`), it is.
+- **5.11** A count tested above a number. When a stated size has a count as
+  a factor (`(ncols - 1) * stride + rows`) and the kernel reads its columns
+  unrolled, each under a test of the count (`if (ncols > 2)`), the count is
+  taken as at least the next number there, and column 2 is inside. Read
+  under a test of fewer (`if (ncols > 1)`), it is not shown. (Found restating
+  `colsWave`, 2027-01-01; before it no test bounded a stated size from
+  below.)
+- **5.12** One less than a count. When a kernel works out `n - 1` and the
+  access is reached only where `n` was tested above zero, the difference
+  does not wrap and is taken apart. Not so tested, it stays a value of its
+  own (5.9). An offset held to the last column's is written with it:
+  `last = (ncols - 1) * stride; if (o > last) { o = last; }`, in unsigned
+  64 bits, since a product of two widened 32-bit numbers can pass 2^63 and a
+  signed test of it is not the unsigned one.
 
 ## 6. The kernels library
 
