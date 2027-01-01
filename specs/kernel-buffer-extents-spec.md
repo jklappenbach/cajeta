@@ -191,8 +191,11 @@ today (4.2).
   count; a form that does is the "form of its own" Julian did not choose.
   (Claude 2026-12-28, found building 3.6; told to Julian the same day.)
 - **5.4** When a size appears in the extent under one name and in the index
-  under another that the kernel computed from it, the form is not shown. The
-  proof matches the kernel's parameters, not values equal to them.
+  under another that the kernel computed from it, the form is shown only
+  where the computed value is shown at most the stated one: `(w * 2) / 2`
+  against `w` is, `(w * 2 + 2) / 2` is not and stays checked. (Julian
+  2027-01-01: "Agree". Before, no computed size was shown; the division
+  rule that finds a block's number in its row shows the first as well.)
 - **5.5** When the factors of a stated product are written in another order
   than the index nests them, the form is still shown.
 - **5.6** When a part is off by one from its size (`i <= h`), the index is not

@@ -17,6 +17,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -113,6 +114,9 @@ struct ExtentProof::Impl {
     // What the tests on the way say of a part through a sum: `scale * part` is under `under`.
     struct Scaled { unsigned name; int64_t scale; Sum under; };
     std::optional<std::vector<Scaled>> scaled;
+    // Whether those tests are still being gathered, and the bounds worked out meanwhile: without them, and not kept.
+    bool scaling = false;
+    std::deque<std::vector<Sum>> loose;
 
     // A value by its making as a number and counts of values, true up to whole `1 << bits`s.
     struct Residue {
@@ -718,6 +722,40 @@ struct ExtentProof::Impl {
         return out;
     }
 
+    // What `whole / by` is under where `whole` is under `bound`: every product of `bound` but its number holds
+    // `by`, and the number rounds, `whole` being at most `by * rest + number - 1`.
+    std::optional<Sum> quotientUnder(const Sum& bound, const ConstantInt* by) {
+        const int64_t n = (int64_t) by->getZExtValue();
+        Sum rest;
+        int64_t top = -1;
+        for (auto& [names, k] : bound) {
+            if (names.empty()) { top = k - 1; continue; }
+            if (k % n != 0) return std::nullopt;
+            rest[names] = k / n;
+        }
+        const int64_t floor = top >= 0 ? top / n : -((n - 1 - top) / n);
+        return added(rest, number(floor + 1), 1);
+    }
+
+    // `bound` with one part of it, not taken away, at the most something that part is under allows: what a
+    // value under `bound` is under as well.
+    std::vector<Sum> throughAPart(const Sum& bound) {
+        std::vector<Sum> out;
+        for (auto& [names, n] : bound) {
+            if (n <= 0 || names.size() != 1 || stated.count(parts[names[0]])) continue;
+            Sum rest = bound;
+            rest.erase(names);
+            const std::vector<Sum> overs = under(names[0]);
+            for (size_t k = 0; k < overs.size() && k < 4; ++k) {
+                auto most = added(overs[k], number(1), -1);
+                auto product = most ? multiplied(number(n), *most) : std::nullopt;
+                auto whole = product ? added(rest, *product, 1) : std::nullopt;
+                if (whole) out.push_back(*whole);
+            }
+        }
+        return out;
+    }
+
     // `bound` less all but one of a step: what a value a whole number of `step`s under `bound`'s value is under.
     std::optional<Sum> aStepUnder(std::optional<Sum> bound, int64_t step) {
         return bound && step > 1 ? added(*bound, number(step - 1), -1) : bound;
@@ -727,6 +765,7 @@ struct ExtentProof::Impl {
     // division, the smaller of two, or what it is made of.
     const std::vector<Sum>& under(unsigned name) {
         static const std::vector<Sum> none;
+        if (!scaled) scaledTests();
         if (auto it = bounded.find(name); it != bounded.end()) return it->second;
         if (!bounding.insert(name).second) return none;
         std::vector<Sum> out;
@@ -747,6 +786,9 @@ struct ExtentProof::Impl {
             if (CmpInst::isSigned(pred) && !testedNotNegative(v)) continue;
             take(aStepUnder(atMostOf(right, 0), strict ? stepsApart(v, right) : 1), strict);
         }
+        if (!scaling)
+            for (const Scaled& test : *scaled)
+                if (test.name == name && test.scale == 1) take(test.under, true);
         // What the value's own making allows it: a lane's number, a masked or shifted value, a counted loop.
         if (se.isSCEVable(v->getType())) {
             const APInt most = se.getUnsignedRange(se.getSCEV(v)).getUnsignedMax();
@@ -779,7 +821,11 @@ struct ExtentProof::Impl {
                 // `number` times it is at most `whole`.
                 if (auto* by = dyn_cast<ConstantInt>(in->getOperand(1)); by && !by->isZero() && by->getValue().getActiveBits() < 31) {
                     const int64_t less = aboveZero(in) ? (int64_t) by->getZExtValue() - 1 : 0;
-                    for (const Sum& bound : above(in->getOperand(0))) take(added(bound, number(less), -1), true);
+                    for (const Sum& bound : above(in->getOperand(0))) {
+                        take(added(bound, number(less), -1), true);
+                        take(quotientUnder(bound, by), true);
+                        for (const Sum& wider : throughAPart(bound)) take(quotientUnder(wider, by), true);
+                    }
                 }
             }
             if (op == Instruction::Add || op == Instruction::Mul || op == Instruction::Shl) {
@@ -843,6 +889,7 @@ struct ExtentProof::Impl {
             if (!least || n < *least) least = n;
         }
         if (least) kept.insert(kept.begin(), number(*least));
+        if (scaling) return loose.emplace_back(std::move(kept));
         return bounded[name] = std::move(kept);
     }
 
@@ -986,6 +1033,7 @@ struct ExtentProof::Impl {
     const std::vector<Scaled>& scaledTests() {
         if (scaled) return *scaled;
         scaled.emplace();
+        scaling = true;
         const std::vector<Fact> facts = knownAt(at->getParent()).facts;
         for (const Fact& fact : facts) {
             Value *low = fact.left, *high = fact.right;
@@ -1011,6 +1059,7 @@ struct ExtentProof::Impl {
             auto under = bound ? added(*bound, number((int64_t) plus + (pred == CmpInst::ICMP_ULT ? 1 : 0) - 1), -1) : std::nullopt;
             if (under) scaled->push_back({part(of).begin()->first[0], (int64_t) scale, *under});
         }
+        scaling = false;
         return *scaled;
     }
 
@@ -1259,6 +1308,8 @@ bool ExtentProof::shows(Instruction* in, Value* at, uint64_t bytes, Argument* bu
     my.deep = 0;
     my.stuck.reset();
     my.scaled.reset();
+    my.scaling = false;
+    my.loose.clear();
     my.budget = 20000;
     // The access is whole elements from an index: `buffer + index * elementBytes`, the index a sum of steps.
     if (why) {

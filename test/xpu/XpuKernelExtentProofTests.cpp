@@ -115,6 +115,12 @@ public class M {
         uint32 w2 = (w * 2) / 2;
         if (p < n) { if (i < h && j < w2) { out[p] = x[(p * h + i) * w + j]; } }
     }
+    @Kernel public static void computedOver(KernelBuffer<int32> out, @Extent(n * h * w) KernelBuffer<int32> x,
+                                            uint32 n, uint32 h, uint32 w, uint32 i, uint32 j) {
+        uint32 p = KernelThread.globalIdX();
+        uint32 w2 = (w * 2 + 2) / 2;
+        if (p < n) { if (i < h && j < w2) { out[p] = x[(p * h + i) * w + j]; } }
+    }
     @Kernel public static void mixed(KernelBuffer<int32> out, @Extent(n * h * w) KernelBuffer<int32> x,
                                      uint32 n, uint32 h, uint32 w, uint32 i, uint32 j, uint32 other) {
         uint32 p = KernelThread.globalIdX();
@@ -756,6 +762,49 @@ public class M {
             out[0] = x[at] + x[at + (int64) (in >> 1)];
         }
     }
+    // Row `r`'s values walked in fours by a 64-bit place to an end cut at the row, sixteen values to a block of
+    // four elements: the block is the row's first and the place divided.
+    @Kernel public static void blockRow(KernelBuffer<int32> out, @Extent(rows * units * 4) KernelBuffer<int32> x, uint32 rows, uint32 units, uint32 r, uint32 beg, uint32 chunk) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 cols = units * 16;
+        if (g == 0 && r < rows) {
+            uint32 last = beg + chunk;
+            if (last > cols) { last = cols; }
+            int64 k = (int64) beg;
+            int64 end = (int64) last;
+            int32 acc = 0;
+            while (k + 4L <= end) {
+                uint32 i = (uint32) k;
+                uint32 u = i / 16;
+                uint32 in = i - (i / 16) * 16;
+                int64 at = (int64) (r * units + u) * 4L;
+                acc = acc + x[at] + x[at + (int64) (in >> 2)];
+                k = k + 4L;
+            }
+            out[0] = acc;
+        }
+    }
+    // The same walk with the block rounded up: the one after the last for a place past a block's start.
+    @Kernel public static void blockRowOver(KernelBuffer<int32> out, @Extent(rows * units * 4) KernelBuffer<int32> x, uint32 rows, uint32 units, uint32 r, uint32 beg, uint32 chunk) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 cols = units * 16;
+        if (g == 0 && r < rows) {
+            uint32 last = beg + chunk;
+            if (last > cols) { last = cols; }
+            int64 k = (int64) beg;
+            int64 end = (int64) last;
+            int32 acc = 0;
+            while (k + 4L <= end) {
+                uint32 i = (uint32) k;
+                uint32 u = (i + 15) / 16;
+                uint32 in = i - (i / 16) * 16;
+                int64 at = (int64) (r * units + u) * 4L;
+                acc = acc + x[at] + x[at + (int64) (in >> 2)];
+                k = k + 4L;
+            }
+            out[0] = acc;
+        }
+    }
     // Every `p0`-th element from `p1`, `len` of them.
     @Kernel public static void strided(KernelBuffer<int32> out, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
                                        uint32 p0, uint32 p1, uint32 len) {
@@ -1099,6 +1148,21 @@ public class M {
         out.download(v);
         return v[0];
     }
+    // Sixteen counted, one row of three blocks stated (twelve): row `r` from value `beg` for `chunk` through
+    // `blockRow` (0) or `blockRowOver` (1).
+    public static int32 blockRowAt(int32 which, uint32 r, uint32 beg, uint32 chunk) {
+        KernelBuffer<int32> x #= M.counting(16);
+        KernelBuffer<int32> out #= M.zeros(4);
+        KernelStream s #= KernelStream.current();
+        try {
+            if (which == 0) { blockRow.launch(s, grid: [1], block: [4])(out, x, 1, 3, r, beg, chunk); }
+            if (which == 1) { blockRowOver.launch(s, grid: [1], block: [4])(out, x, 1, 3, r, beg, chunk); }
+            s.sync();
+        } catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "refused"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
+    }
     // Sixteen counted, one row of three blocks stated (twelve): value `k` of row `r` through `blocked` (0) or
     // `blockedOver` (1).
     public static int32 blockedAt(int32 which, uint32 r, uint32 k) {
@@ -1253,9 +1317,10 @@ TEST_F(XpuKernelExtentProof, aSignedPartNeedsItsTestAgainstZero) {
 }
 
 // 5.5, 5.4.
-TEST_F(XpuKernelExtentProof, theFactorsMayBeInAnyOrderButASizeMustBeAParameter) {
+TEST_F(XpuKernelExtentProof, theFactorsMayBeInAnyOrderAndAComputedSizeIsShownOnlyAtMostTheParameter) {
     EXPECT_EQ(checksOn("reordered", 1), 0u);
-    EXPECT_GT(checksOn("computed", 1), 0u);
+    EXPECT_EQ(checksOn("computed", 1), 0u) << "twice the width halved is at most the width";
+    EXPECT_GT(checksOn("computedOver", 1), 0u) << "twice the width and two, halved, is one past it";
 }
 
 // 4.1, 4.2: a buffer is shown as a whole or not at all.
@@ -1595,6 +1660,18 @@ TEST_F(XpuKernelExtentProof, aSignedDivisionOfWhatIsNeverNegativeFindsTheBlock) 
     EXPECT_EQ(run("blockedAt", 1, uint32_t(0), uint32_t(47)), kRefused) << "the last block's eighth element is past twelve";
 }
 
+// A place tested through its step added, under an end that is at most whole blocks of values, divides into a
+// block under the count of blocks: the row's first block and that one stay in the row.
+TEST_F(XpuKernelExtentProof, aSteppedPlaceDividedIntoBlocksStaysInItsRow) {
+    EXPECT_EQ(checksOn("blockRow", 1), 0u);
+    EXPECT_EQ(run("blockRowAt", 0, uint32_t(0), uint32_t(0), uint32_t(100)), 6 + 38 + 70) << "every fourth value of three blocks";
+    EXPECT_EQ(run("blockRowAt", 0, uint32_t(0), uint32_t(16), uint32_t(8)), 8 + 9) << "two values of the second block";
+    EXPECT_EQ(run("blockRowAt", 0, uint32_t(1), uint32_t(0), uint32_t(100)), 0) << "a row past the rows reads nothing";
+    EXPECT_GT(checksOn("blockRowOver", 1), 0u) << "a block rounded up may be the one after the last";
+    EXPECT_EQ(run("blockRowAt", 1, uint32_t(0), uint32_t(0), uint32_t(8)), 0 + 9);
+    EXPECT_EQ(run("blockRowAt", 1, uint32_t(0), uint32_t(40), uint32_t(8)), kRefused) << "value forty rounds up to a fourth block";
+}
+
 // A counter that steps by fours from a place, tested under an end that is whole fours from the same place, is
 // four under it; an end the kernel tests past its start is the rounded one.
 TEST_F(XpuKernelExtentProof, aStepTestedUnderAnEndInTheSameStepsIsAWholeStepUnderIt) {
@@ -1673,7 +1750,7 @@ TEST(XpuKernelExtentProofOnHip, aMatrixsRowsOfASharedArrayNeedNoCheck) {
 TEST(XpuKernelExtentProofOnHip, theTwinsStayCheckedOnTheDevice) {
     CAJETA_SKIP_IF_NO_HIP();
     ASSERT_NE(onHip().jit, nullptr);
-    for (const char* kernel : {"loose", "signedAbove", "signedIndex", "computed", "pooledUntested", "pooledByAnother",
+    for (const char* kernel : {"loose", "signedAbove", "signedIndex", "computedOver", "pooledUntested", "pooledByAnother",
                                "stridedLoose", "mixed"})
         EXPECT_GT(checksOnDevice(kernel, 1), 0) << kernel;
     EXPECT_EQ(onDevice("looseAt", uint32_t(2), uint32_t(4)), 59);
