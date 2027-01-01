@@ -366,6 +366,8 @@ struct ExtentProof::Impl {
         if (auto* cmp = dyn_cast<ICmpInst>(cond)) {
             const CmpInst::Predicate pred = truth ? cmp->getPredicate() : cmp->getInversePredicate();
             out.facts.push_back({pred, same(cmp->getOperand(0)), same(cmp->getOperand(1))});
+            if (CmpInst::isSigned(pred) && CmpInst::isRelational(pred) && neverNegative(cmp->getOperand(0)) && neverNegative(cmp->getOperand(1)))
+                out.facts.push_back({ICmpInst::getUnsignedPredicate(pred), same(cmp->getOperand(0)), same(cmp->getOperand(1))});
             if (CmpInst::isEquality(pred) ? pred == CmpInst::ICMP_NE : CmpInst::isStrictPredicate(pred))
                 for (unsigned side = 0; side < 2; ++side)
                     if (auto* phi = dyn_cast<PHINode>(cmp->getOperand(side))) cameBy(phi, cmp->getOperand(1 - side), out);
@@ -386,6 +388,23 @@ struct ExtentProof::Impl {
             out.truths.insert(out.truths.end(), there.truths.begin(), there.truths.end());
             holds(phi->getIncomingValue(only), truth, out, depth + 1);
         }
+    }
+
+    // Whether `v`, read as a signed number, is at least zero wherever it is worked out.
+    bool neverNegative(Value* v) {
+        return se.isSCEVable(v->getType()) && se.isKnownNonNegative(se.getSCEV(v));
+    }
+
+    // Whether `in` divides as an unsigned division does: one, or a signed one of values that are never negative.
+    bool divides(const Instruction* in) {
+        if (in->getOpcode() == Instruction::UDiv) return true;
+        return in->getOpcode() == Instruction::SDiv && neverNegative(in->getOperand(0)) && neverNegative(in->getOperand(1));
+    }
+
+    // Whether `in` is a remainder as an unsigned one is: one, or a signed one of values that are never negative.
+    bool remains(const Instruction* in) {
+        if (in->getOpcode() == Instruction::URem) return true;
+        return in->getOpcode() == Instruction::SRem && neverNegative(in->getOperand(0)) && neverNegative(in->getOperand(1));
     }
 
     // A join of two ways tested strictly to one side of `v`, the value one way hands it, was reached the other
@@ -543,7 +562,7 @@ struct ExtentProof::Impl {
         for (unsigned side = 0; side < 2; ++side) {
             auto* quotient = dyn_cast<BinaryOperator>(product->getOperand(side));
             auto* by = dyn_cast<ConstantInt>(product->getOperand(1 - side));
-            if (quotient && by && !by->isZero() && quotient->getOpcode() == Instruction::UDiv && quotient->getOperand(1) == by)
+            if (quotient && by && !by->isZero() && divides(quotient) && quotient->getOperand(1) == by)
                 return quotient->getOperand(0);
         }
         return nullptr;
@@ -602,7 +621,7 @@ struct ExtentProof::Impl {
     bool aboveZero(Value* v) {
         if (auto* c = dyn_cast<ConstantInt>(v)) return !c->isZero();
         // A count of whole `by`s between two places, the lower tested under the higher and at least `by` under it.
-        if (auto* count = dyn_cast<BinaryOperator>(v); count && count->getOpcode() == Instruction::UDiv)
+        if (auto* count = dyn_cast<BinaryOperator>(v); count && divides(count))
             if (auto* by = dyn_cast<ConstantInt>(count->getOperand(1)); by && !by->isZero() && by->getValue().getActiveBits() <= kStepBits)
                 if (auto* less = dyn_cast<BinaryOperator>(count->getOperand(0)); less && less->getOpcode() == Instruction::Sub) {
                     Value *high = same(less->getOperand(0)), *low = same(less->getOperand(1));
@@ -632,7 +651,7 @@ struct ExtentProof::Impl {
         for (unsigned side = 0; side < 2; ++side) {
             auto* quotient = dyn_cast<BinaryOperator>(product->getOperand(side));
             Value* by = product->getOperand(1 - side);
-            if (quotient && quotient->getOpcode() == Instruction::UDiv && same(quotient->getOperand(0)) == same(sub->getOperand(0))
+            if (quotient && divides(quotient) && same(quotient->getOperand(0)) == same(sub->getOperand(0))
                     && same(quotient->getOperand(1)) == same(by))
                 return by;
         }
@@ -738,7 +757,7 @@ struct ExtentProof::Impl {
             const unsigned op = in->getOpcode();
             // A remainder is under its divisor where the divisor is not zero. Nothing stops at a zero divisor on
             // a device, so that has to be shown.
-            if (op == Instruction::URem && aboveZero(in->getOperand(1))) take(atMostOf(in->getOperand(1), 0), true);
+            if (remains(in) && aboveZero(in->getOperand(1))) take(atMostOf(in->getOperand(1), 0), true);
             // `whole / by` is under `bound / by` where `whole` is under `bound` and every product of it holds
             // `by`. With `by` zero no such bound holds, so the access is not reached.
             // A remainder written out, `whole - (whole / by) * by`.
@@ -750,7 +769,7 @@ struct ExtentProof::Impl {
                     Constant* power = ConstantInt::get(in->getType(), uint64_t(1) << by->getZExtValue());
                     for (const Sum& bound : above(in->getOperand(0))) take(dividedBy(bound, power), true);
                 }
-            if (op == Instruction::UDiv) {
+            if (divides(in)) {
                 for (const Sum& bound : above(in->getOperand(0))) {
                     take(dividedBy(bound, in->getOperand(1)), true);
                     // The bound through what its parts are made of, where that is what holds the divisor.
@@ -952,7 +971,7 @@ struct ExtentProof::Impl {
     // difference cannot wrap.
     std::optional<Scaled> countedAboveZero(Value* count) {
         auto* whole = dyn_cast<BinaryOperator>(count);
-        auto* by = whole && whole->getOpcode() == Instruction::UDiv ? dyn_cast<ConstantInt>(whole->getOperand(1)) : nullptr;
+        auto* by = whole && divides(whole) ? dyn_cast<ConstantInt>(whole->getOperand(1)) : nullptr;
         auto* less = by ? dyn_cast<BinaryOperator>(whole->getOperand(0)) : nullptr;
         if (!less || less->getOpcode() != Instruction::Sub || by->isZero() || by->getValue().getActiveBits() > 30) return std::nullopt;
         if (!neverBelow(less)) return std::nullopt;
@@ -1146,7 +1165,7 @@ struct ExtentProof::Impl {
             // A quotient times its divisor is at most what was divided: `(whole / by) * by` gives way to `whole`.
             for (size_t k = 0; k < names.size(); ++k) {
                 auto* quotient = dyn_cast<BinaryOperator>(parts[names[k]]);
-                if (!quotient || quotient->getOpcode() != Instruction::UDiv) continue;
+                if (!quotient || !divides(quotient)) continue;
                 Product rest = names;
                 rest.erase(rest.begin() + k);
                 int64_t times = n;

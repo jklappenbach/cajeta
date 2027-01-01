@@ -698,6 +698,64 @@ public class M {
         if (wide) { full = end; }
         if (full >= beg) { out[0] = x[i]; }
     }
+    // A 64-bit place stepped from a widened start, its step added and tested, signed, against a widened end.
+    @Kernel public static void wideStep(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 beg, uint32 chunk) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0) {
+            uint32 last = beg + chunk;
+            if (last > n) { last = n; }
+            int64 k = (int64) beg;
+            int64 end = (int64) last;
+            int32 acc = 0;
+            while (k + 4L <= end) {
+                acc = acc + x[(uint32) k] + x[(uint32) (k + 3L)];
+                k = k + 4L;
+            }
+            if (k < end) { acc = acc + x[(uint32) k]; }
+            out[0] = acc;
+        }
+    }
+    // The same walk reading the element after its tested step.
+    @Kernel public static void wideStepOver(KernelBuffer<int32> out, @Extent(n) KernelBuffer<int32> x, uint32 n, uint32 beg, uint32 chunk) {
+        uint32 g = KernelThread.globalIdX();
+        if (g == 0) {
+            uint32 last = beg + chunk;
+            if (last > n) { last = n; }
+            int64 k = (int64) beg;
+            int64 end = (int64) last;
+            int32 acc = 0;
+            while (k + 4L <= end) {
+                acc = acc + x[(uint32) (k + 4L)];
+                k = k + 4L;
+            }
+            out[0] = acc;
+        }
+    }
+    // Value `k` of row `r`, sixteen values to a block of four elements: the block by a signed 64-bit division,
+    // then an element of it.
+    @Kernel public static void blocked(KernelBuffer<int32> out, @Extent(rows * units * 4) KernelBuffer<int32> x, uint32 rows, uint32 units, uint32 r, uint32 k) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 cols = units * 16;
+        if (g == 0 && r < rows && k < cols) {
+            int64 i = (int64) (r * cols + k);
+            int64 blk = i / 16L;
+            uint32 in = (uint32) (i - blk * 16L);
+            int64 at = blk * 4L;
+            out[0] = x[at] + x[at + (int64) (in >> 2)];
+        }
+    }
+    // The same with the element counted in twos: up to the eighth of a block of four.
+    @Kernel public static void blockedOver(KernelBuffer<int32> out, @Extent(rows * units * 4) KernelBuffer<int32> x, uint32 rows, uint32 units, uint32 r, uint32 k) {
+        uint32 g = KernelThread.globalIdX();
+        uint32 cols = units * 16;
+        if (g == 0 && r < rows && k < cols) {
+            int64 i = (int64) (r * cols + k);
+            int64 blk = i / 16L;
+            uint32 in = (uint32) (i - blk * 16L);
+            int64 at = blk * 4L;
+            out[0] = x[at] + x[at + (int64) (in >> 1)];
+        }
+    }
     // Every `p0`-th element from `p1`, `len` of them.
     @Kernel public static void strided(KernelBuffer<int32> out, @Extent(p1 + (len - 1) * p0 + 1) KernelBuffer<int32> x,
                                        uint32 p0, uint32 p1, uint32 len) {
@@ -1021,6 +1079,35 @@ public class M {
         try {
             if (which == 0) { cameWide.launch(s, grid: [1], block: [4])(out, x, 12, i, 1, 2); }
             if (which == 1) { cameEither.launch(s, grid: [1], block: [4])(out, x, 12, i, 1, 2); }
+            s.sync();
+        } catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "refused"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
+    }
+    // Sixteen counted, twelve stated: `wideStep` (0) or `wideStepOver` (1) from `beg` for `chunk`.
+    public static int32 wideStepAt(int32 which, uint32 beg, uint32 chunk) {
+        KernelBuffer<int32> x #= M.counting(16);
+        KernelBuffer<int32> out #= M.zeros(4);
+        KernelStream s #= KernelStream.current();
+        try {
+            if (which == 0) { wideStep.launch(s, grid: [1], block: [4])(out, x, 12, beg, chunk); }
+            if (which == 1) { wideStepOver.launch(s, grid: [1], block: [4])(out, x, 12, beg, chunk); }
+            s.sync();
+        } catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "refused"); }
+        int32[] v = heap int32[4];
+        out.download(v);
+        return v[0];
+    }
+    // Sixteen counted, one row of three blocks stated (twelve): value `k` of row `r` through `blocked` (0) or
+    // `blockedOver` (1).
+    public static int32 blockedAt(int32 which, uint32 r, uint32 k) {
+        KernelBuffer<int32> x #= M.counting(16);
+        KernelBuffer<int32> out #= M.zeros(4);
+        KernelStream s #= KernelStream.current();
+        try {
+            if (which == 0) { blocked.launch(s, grid: [1], block: [4])(out, x, 1, 3, r, k); }
+            if (which == 1) { blockedOver.launch(s, grid: [1], block: [4])(out, x, 1, 3, r, k); }
             s.sync();
         } catch (XpuLaunchException e) { return 0 - M.said(e, "argument 1", "states", "refused"); }
         int32[] v = heap int32[4];
@@ -1483,6 +1570,29 @@ TEST_F(XpuKernelExtentProof, aJoinTestedUnlikeOneWayWasReachedTheOther) {
     EXPECT_GT(checksOn("cameEither", 1), 0u) << "at or past the start is either way";
     EXPECT_EQ(run("cameAt", 1, uint32_t(5)), 5);
     EXPECT_EQ(run("cameAt", 1, uint32_t(13)), kRefused);
+}
+
+// A 64-bit place that starts from a widened 32-bit number and goes on only where its step added is, signed,
+// at or under a widened end is never negative, so the test bounds it as an unsigned one does.
+TEST_F(XpuKernelExtentProof, aWidenedPlaceTestedSignedIsBoundedByItsEnd) {
+    EXPECT_EQ(checksOn("wideStep", 1), 0u);
+    EXPECT_EQ(run("wideStepAt", 0, uint32_t(2), uint32_t(100)), 7 + 15 + 10) << "two steps of four from two, then the one left";
+    EXPECT_EQ(run("wideStepAt", 0, uint32_t(13), uint32_t(100)), 0) << "a start past the end reads nothing";
+    EXPECT_GT(checksOn("wideStepOver", 1), 0u) << "the element after a tested step may be the end";
+    EXPECT_EQ(run("wideStepAt", 1, uint32_t(2), uint32_t(100)), 6 + 10);
+    EXPECT_EQ(run("wideStepAt", 1, uint32_t(4), uint32_t(100)), kRefused) << "eight to twelve reads element twelve";
+}
+
+// A signed division of values that are never negative divides as an unsigned one: a 64-bit place divided into
+// blocks is under the count of blocks, and an element within a block under the block's size.
+TEST_F(XpuKernelExtentProof, aSignedDivisionOfWhatIsNeverNegativeFindsTheBlock) {
+    EXPECT_EQ(checksOn("blocked", 1), 0u);
+    EXPECT_EQ(run("blockedAt", 0, uint32_t(0), uint32_t(20)), 4 + 5) << "value twenty is the second block's fifth: its first element and its second";
+    EXPECT_EQ(run("blockedAt", 0, uint32_t(0), uint32_t(47)), 8 + 11) << "the last value reads the last element";
+    EXPECT_EQ(run("blockedAt", 0, uint32_t(1), uint32_t(0)), 0) << "a row past the rows reads nothing";
+    EXPECT_GT(checksOn("blockedOver", 1), 0u) << "an element counted in twos may pass the block";
+    EXPECT_EQ(run("blockedAt", 1, uint32_t(0), uint32_t(20)), 4 + 6);
+    EXPECT_EQ(run("blockedAt", 1, uint32_t(0), uint32_t(47)), kRefused) << "the last block's eighth element is past twelve";
 }
 
 // A counter that steps by fours from a place, tested under an end that is whole fours from the same place, is
