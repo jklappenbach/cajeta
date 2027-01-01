@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+## 0.56.0 (2027-01-01)
+
+- **A kernel cannot read or write past a buffer on the cpu.** A `@Kernel` on the cpu backend checked no buffer access: a launch 16 elements past a `KernelBuffer` of 16 overwrote the next object. Every access to a buffer argument, to an array of buffers, and to the kernel's own `shared` and local arrays is now checked wherever array indexes are (`--bounds` on, trap or off). An access that would pass an end is not made, and the launch raises `XpuLaunchException` naming the kernel, the argument, its bytes and the place. The checks go in after the block is vectorized, so one compare covers a vector, and a proof before a loop removes those it can show.
+
+- **An amdgpu kernel can be built so that it cannot read or write past a buffer.** With `CAJETA_XPU_GPU_CHECKS=1` set at build, every access a hip kernel makes to a buffer and to its own arrays is checked. An access past an end is not made, and `KernelStream.sync()` raises `XpuLaunchException` naming the kernel. It is opt-in: measured on gfx1151, an LLM's prefill is level and its decode 1 to 3.5% slower. Vulkan and cuda kernels are not checked in this release.
+
+- **`@Extent` states what a kernel's buffer holds.** `@Extent(n * h * w) KernelBuffer<float32> x` on a kernel parameter says how many elements the kernel may touch, in the kernel's own integer parameters with `+ - *` and parentheses; it may also call a static `@Device` method of a class or of the piece a type parameter names (`P.extent(rows, blocks)`). A launch works the extent out on the host, on every backend, and a buffer that cannot hold it refuses the launch before anything runs. An index the compiler shows is under the stated extent needs no check on the cpu or on amdgpu: a plain map with `@Extent(n)` on its buffers has none. `docs/xpu/README.md` says which written forms are shown.
+
+- **`@Grid` states the most workgroups a kernel is launched over.** `@Grid(x = e, y = e, z = e)` is written in the kernel's integer parameters. A launch over a larger grid raises `XpuLaunchException` and nothing runs, and the bounds proof takes the workgroup's number as under the stated grid, so a tile kernel's accesses are shown from its grid and its block.
+
+- **A kernel's manifest lists its stated extents and the buffers still checked at each access.** `KernelManifest` reads them (`unstatedCount`, `unstatedParam`, `unstatedChecks`), and `CAJETA_XPU_UNSTATED=1` prints one `[xpu-kernel-unstated]` note a buffer at build.
+
+- **In a kernel, a cast to an unsigned type and a literal beside an unsigned operand read as on the host.** `(uint32) i * w + j` and `x[u + 1]` were sign-extended in a kernel and zero-extended on the host, so an index past 2^31 read as below zero, and `(u + 1) / 3` was a signed division. A cast now reads as what it was cast to and a literal takes the other operand's reading.
+
+- **A release build keeps its array bounds checks.** The build tool's release flavor dropped them, so a published package wrote past an array silently. A project turns them off for itself with `"flavor": { "base": "release", "bounds-check": "off" }`.
+
+- **Raw word access is bounds-checked, and loops prove their bounds before they start.** `Cajeta.loadU64`, `storeU64` and `hashBytes` check their byte range as an array index does. A loop whose first and last index are in range runs a copy without per-index checks; `CAJETA_BOUNDS_NOTE=1` says what became of each loop. With checks on, k-means runs at 1.04 to 1.12 of unchecked (was 1.56 to 1.78).
+
+- **A local declared without a value starts at null.** `int8[] buf;` registered its drop with whatever the stack slot held, and the first assignment freed that: memory corruption in ordinary code.
+
+- **An aggregate initializer stores an array element's value, not its address.** `Point { x: m[0] }` wrote the bits of the element's address into the field with no message.
+
+- **An arithmetic trap says what it stopped.** Overflow, division or remainder by zero and an oversized shift ended the program with a bare illegal instruction. A line on stderr now names the operation and the width. The exit code is unchanged.
+
+- **An unknown type name anywhere in a method body is an error, and an imported one names its package.** An unknown type argument is a located diagnostic instead of an abort.
+
+- **Template arguments by name, and defaults on method template parameters.** `Reduce<piece: Sum, order: Exact>` gives arguments by their parameters' names, positional ones first; a skipped parameter takes its default and every spelling of the same arguments is one type. Misuse is `CAJETA_ERROR_NAMED_TEMPLATE_ARGUMENT`.
+
+- **`typeof(T.method())` is a type.** It is the type a static no-argument method of `T` returns, so inside a template one argument decides another type; `typeof(T.method())[]` and `heap typeof(T.method())[n]` work too. `typeof` is now a reserved word, as is `view`.
+
+- **Piece literals, lambda pieces and a piece as a kernel argument.** A template parameter bounded by a `@Shape` interface is met by a class's static `@Device` functions. At a call whose formal is that parameter, a lambda or `piece { name(params) => expr; ... }` becomes a class made in place, capturing the scalar locals it reads. A kernel may take a piece of scalar fields by value and call its `@Device` instance methods, and a piece may hold a piece.
+
+- **A template's bare parent and a template parameter's bare default name their own package's type wherever the template is instantiated.** A generic interface's `extends Plan` could bind to another package's `Plan` in a consumer.
+
+- **A local that shadows a reference field converts by its own type in assignments.** It took the field's type, so an int-to-float store through it was wrong.
+
+- **A positional call does not take an overload that passes an integer as a float, and a kernel's call to an overloaded `@Device` helper takes the overload its arguments' types name.**
+
+- **`@Wave(width)` reads a class template's non-type arguments, a `@Device` helper is built for its kernel's wave, and `@Unfused(deep = true)` covers every helper built into the kernel.** A wave shuffle with a computed source lane takes the per-lane gather.
+
+- **cpu kernels pack across their lanes more often.** Kernels that compute lane by lane, or that compare lanes and place chosen values side by side, run at the host's vector width. A fissioned kernel's shared buffers are laid out in declaration order, so two builds of one source give the same machine code.
+
+- **Vulkan: virtual waves are built in lockstep, and more devices run more kernels.** The slot-loop virtual wave path is removed. A `"$pt"` tile's width is set at pipeline build, so a device narrower or wider than 32 lanes runs it; a `@Float64Pairs` kernel runs on f32 pairs where the device has no f64; a kernel over the 64 KB shared-memory ceiling, or one needing f64 on a device without it, is refused by name at build. Each kernel's rung is resolved once at device open, and the runtime counts launches per kernel per rung and prints them at exit.
+
+- **Cheaper GPU launches.** A launch finds its kernel and its buffer slots without scanning, long templated kernel names are shortened and no longer hashed at each launch (184 ns to 13 ns for a 212-character name), the device block cache serves Vulkan, and the Vulkan backend skips bindings the module never references.
+
+- **npio: files from `numpy.savez` load; a `.npy` of another dtype or in Fortran order is an `IoException`; a file cannot make the reader leave it.**
+
+- **Build tool: workspace members build in their own directory and find each other.**
+
+- **A test suite that fails to set up fails the run.** It used to read as skipped.
+
 ## 0.55.0 (2026-11-27)
 
 - **A `@Device` helper that takes `Shared<T>` panels reads its tile factors right on Vulkan.** A helper given a kernel's shared arrays (`static void tile(.., Shared<float32> rowF, Shared<float32> colF, ..)`) and doing a tile epilogue there (`mc.scaledAccumInto(facc, rowF, colF)`, `facc.rank1Accum(rowG[16], colG)`) computed wrong values on the spirv backend: every row read row 0's factor, since an element offset taken off a panel parameter did not step there, and a slice such as `rowG[16]` became a byte offset that nothing rooted either. A scalar access through such an offset, or through a chain of them, is now one access rooted at the workgroup array once the helper inlines, as the same epilogue in a kernel body already was. It lets a tile kernel's body be one helper shared by two kernels (in dev.cajeta.ml.kernels, the dense block GEMM and its MoE form).
