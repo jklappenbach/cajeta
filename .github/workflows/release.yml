@@ -480,13 +480,10 @@ jobs:
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-zeromq
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-zstd
             mingw-w64-x86_64-xxhash
             mingw-w64-x86_64-libxml2
-            mingw-w64-x86_64-glog
-            mingw-w64-x86_64-gtest
             mingw-w64-x86_64-openssl
             mingw-w64-x86_64-curl
             mingw-w64-x86_64-vulkan-headers
@@ -496,13 +493,21 @@ jobs:
             vim
             zip
 
-      # MSYS2 dropped antlr4-runtime-cpp from the mingw64 repository on
-      # 2026-09-28 (it ships for clang64, clangarm64 and ucrt64 only). Install the
-      # last mingw64 build from the package archive until this leg moves to ucrt64.
-      - name: Install the antlr4 runtime (Windows, from the MSYS2 archive)
+      # MSYS2 is retiring the mingw64 repository: antlr4-runtime-cpp left it on 2026-09-28, and glog,
+      # gtest and zeromq with their dependencies by 2027-01-01. Install the last mingw64 builds from
+      # the package archive, in one call so they resolve each other, until this leg moves to ucrt64.
+      - name: Install the packages mingw64 dropped (Windows, from the MSYS2 archive)
         if: runner.os == 'Windows'
         shell: msys2 {0}
-        run: pacman -U --noconfirm --needed https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-antlr4-runtime-cpp-4.13.2-2-any.pkg.tar.zst
+        run: |
+          pacman -U --noconfirm --needed \
+            https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-antlr4-runtime-cpp-4.13.2-2-any.pkg.tar.zst \
+            https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-glog-0.7.1-10-any.pkg.tar.zst \
+            https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-gflags-2.3.1-1-any.pkg.tar.zst \
+            https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libunwind-23.1.8-1-any.pkg.tar.zst \
+            https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-gtest-1.18.0-1-any.pkg.tar.zst \
+            https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-zeromq-4.3.5-5-any.pkg.tar.zst \
+            https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libsodium-1.0.22-3-any.pkg.tar.zst
 
       # EVERY target links the cajeta-llvm FORK toolchain (LLVM 23 + clang +
       # lld) carrying the SPIR-V / SPV_KHR_ray_query patches — see plans/c0/.
