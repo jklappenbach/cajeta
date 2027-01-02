@@ -1,0 +1,158 @@
+package bench;
+
+import cajeta.lang.Cajeta;
+import cajeta.xpu.Group;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Vector;
+import cajeta.xpu.Wave;
+
+/** llm's Q4_K prefetching decode mat-vec (cajeta-llm 0.1.9, QuantKernel), copied as the hand side of kernel-patterns 9g.2.4. */
+public class LlmGemv {
+    public LlmGemv() { return; }
+
+    @Device
+    public static float32 halfBits(int32 h) {
+        int32 sgn = (h >> 15) << 31;
+        int32 exp = (h >> 10) & 31;
+        int32 man = h & 1023;
+        int32 norm = sgn | ((exp + 112) << 23) | (man << 13);
+        int32 inf = sgn | (255 << 23) | (man << 13);
+        int32 sub = Cajeta.f32ToBits((float32) man * 5.9604644775390625e-8f) | sgn;
+        int32 m0 = (exp - 1) >> 31;
+        int32 m31 = (30 - exp) >> 31;
+        int32 mn = (m0 | m31) ^ (0 - 1);
+        return Cajeta.bitsToF32((norm & mn) | (inf & m31) | (sub & m0));
+    }
+
+    @Kernel(targets = {"gpu"})
+    @Occupancy(maxThreads = 256)
+    public static void q4kQ8WavePf1MatVecKernel(KernelBuffer<float32> y,
+            KernelBuffer<int8> packed, KernelBuffer<int8> xp,
+            uint32 rows, int64 blocksPerRow, int64 yOff, uint32 accum) {
+        uint32 wv = (uint32) Group.width();
+        uint32 lane = KernelThread.x() % wv;
+        uint32 wave = KernelThread.globalIdX() / wv;
+        uint32 lpr = 4 * (uint32) blocksPerRow;
+        uint32 rpw = 1;
+        uint32 rl = lane;
+        uint32 sub = 0;
+        uint32 R = 1;
+        if (lpr < wv) { rpw = wv / lpr; sub = lane / lpr; rl = lane - sub * lpr; R = 1; }
+        uint32 row0 = wave * R * rpw + sub;
+        uint32 rowBytes = (uint32) blocksPerRow * 144;
+        uint32 bpr = (uint32) blocksPerRow;
+        float32 acc0 = 0.0f;
+        if (sub < rpw && row0 < rows) {
+            uint32 last = rows - 1;
+            uint32 rb0 = row0 * rowBytes;
+            int32 g = (int32) (rl % 4);
+            uint32 b = rl / 4;
+            int32 sh0 = 16 * (g & 1);
+            int32 sh1 = sh0 + 8;
+            int32 hiSel = 0 - (g >> 1);
+            int32 loSel = hiSel ^ (0 - 1);
+            Vector<int32,8> zv = heap Vector<int32,8>(0, 0, 0, 0, 0, 0, 0, 0);
+            uint32 stepB = wv / 4;
+            Vector<int8,32> na0 = xp.vload<32>((int64) (b * 320 + (uint32) (64 * g)));
+            Vector<int8,32> na1 = xp.vload<32>((int64) (b * 320 + (uint32) (64 * g)) + 32L);
+            Vector<int8,4> ndv = xp.vload<4>((int64) (b * 320) + 288L);
+            Vector<int8,16> nhv0 = packed.vload<16>((int64) (rb0 + b * 144));
+            Vector<uint8,32> nraw0 = packed.vload<32>((int64) (rb0 + b * 144 + (uint32) (32 * g)) + 16L).asUnsigned();
+            while (b < bpr) {
+                Vector<int8,32> a0 = na0;
+                Vector<int8,32> a1 = na1;
+                Vector<int8,4> dv = ndv;
+                Vector<int8,16> hv0 = nhv0;
+                Vector<uint8,32> raw0 = nraw0;
+                uint32 bn = b + stepB;
+                int32 inr = (((int32) bn - (int32) bpr) >> 31) & 1;
+                uint32 bl = b + (uint32) (inr * (int32) stepB);
+                na0 = xp.vload<32>((int64) (bl * 320 + (uint32) (64 * g)));
+                na1 = xp.vload<32>((int64) (bl * 320 + (uint32) (64 * g)) + 32L);
+                ndv = xp.vload<4>((int64) (bl * 320) + 288L);
+                nhv0 = packed.vload<16>((int64) (rb0 + bl * 144));
+                nraw0 = packed.vload<32>((int64) (rb0 + bl * 144 + (uint32) (32 * g)) + 16L).asUnsigned();
+                float32 xs = Cajeta.bitsToF32(((int32) dv[0] & 255)
+                    | (((int32) dv[1] & 255) << 8)
+                    | (((int32) dv[2] & 255) << 16)
+                    | (((int32) dv[3] & 255) << 24));
+                Vector<uint8,32> ones = (a0 ^ a0).asUnsigned() | 1;
+                Vector<int32,8> os0 = ones.dotAccum(a0, zv);
+                Vector<int32,8> os1 = ones.dotAccum(a1, zv);
+                int32 as0 = os0[0] + os0[1] + os0[2] + os0[3]
+                    + os0[4] + os0[5] + os0[6] + os0[7];
+                int32 as1 = os1[0] + os1[1] + os1[2] + os1[3]
+                    + os1[4] + os1[5] + os1[6] + os1[7];
+                float32 d0 = LlmGemv.halfBits(((int32) hv0[0] & 255)
+                    | (((int32) hv0[1] & 255) << 8));
+                float32 dmin0 = LlmGemv.halfBits(((int32) hv0[2] & 255)
+                    | (((int32) hv0[3] & 255) << 8));
+                Vector<int32,4> hw0 = hv0.asWords();
+                int32 scw0 = hw0[1];
+                int32 mnw0 = hw0[2];
+                int32 hiw0 = hw0[3];
+                int32 sA0 = (scw0 >> sh0) & 255;
+                int32 sB0 = (scw0 >> sh1) & 255;
+                int32 mC0 = (mnw0 >> sh0) & 255;
+                int32 mD0 = (mnw0 >> sh1) & 255;
+                int32 sc0_0 = sA0 & 63;
+                int32 sc1_0 = sB0 & 63;
+                int32 mn0_0 = mC0 & 63;
+                int32 mn1_0 = mD0 & 63;
+                int32 k0_0 = (hiw0 >> sh0) & 255;
+                int32 k1_0 = (hiw0 >> sh1) & 255;
+                sc0_0 = (((k0_0 & 15) | ((sA0 >> 2) & 48)) & hiSel) | (sc0_0 & loSel);
+                sc1_0 = (((k1_0 & 15) | ((sB0 >> 2) & 48)) & hiSel) | (sc1_0 & loSel);
+                mn0_0 = (((k0_0 >> 4) | ((mC0 >> 2) & 48)) & hiSel) | (mn0_0 & loSel);
+                mn1_0 = (((k1_0 >> 4) | ((mD0 >> 2) & 48)) & hiSel) | (mn1_0 & loSel);
+                Vector<int32,8> rv0 = raw0.asWords();
+                Vector<uint8,32> lo0 = (rv0 & 252645135).asBytes().asUnsigned();
+                Vector<uint8,32> hi0 = ((rv0 >> 4) & 252645135).asBytes().asUnsigned();
+                Vector<int32,8> dl0 = lo0.dotAccum(a0, zv);
+                Vector<int32,8> dh0 = hi0.dotAccum(a1, zv);
+                int32 sumi0 = (dl0[0] + dl0[1] + dl0[2] + dl0[3]
+                    + dl0[4] + dl0[5] + dl0[6] + dl0[7]) * sc0_0
+                             + (dh0[0] + dh0[1] + dh0[2] + dh0[3]
+                                 + dh0[4] + dh0[5] + dh0[6] + dh0[7]) * sc1_0;
+                int32 dmins0 = as0 * mn0_0 + as1 * mn1_0;
+                acc0 = acc0 + d0 * xs * (float32) sumi0
+                          - dmin0 * xs * (float32) dmins0;
+                b = bn;
+            }
+        }
+        if (R > 1) {
+            float32 t0 = Wave.reduceSumF32(acc0);
+            if (lane == 0) {
+                int64 o = yOff + (int64) row0;
+                if (accum != 0) {
+                    if (row0 < rows) { y[o] = y[o] + t0; }
+                } else {
+                    if (row0 < rows) { y[o] = t0; }
+                }
+            }
+        } else {
+            uint32 r = 0;
+            while (r < rpw) {
+                float32 part = 0.0f;
+                if (sub == r) { part = acc0; }
+                float32 tot = Wave.reduceSumF32(part);
+                if (lane == 0 && wave * rpw + r < rows) {
+                    if (accum != 0) {
+                        y[yOff + (int64) (wave * rpw + r)] =
+                            y[yOff + (int64) (wave * rpw + r)] + tot;
+                    } else {
+                        y[yOff + (int64) (wave * rpw + r)] = tot;
+                    }
+                }
+                r = r + 1;
+            }
+        }
+    }
+
+    /** One token over `rows` rows of `cols`, one wave a workgroup as llm launches it untuned. */
+    public static void runOn(KernelStream s, KernelBuffer<float32> y, KernelBuffer<int8> w, KernelBuffer<int8> xp, int64 rows, int64 cols, int64 wave) {
+        q4kQ8WavePf1MatVecKernel.launch(s, grid: [(uint32) rows], block: [(uint32) wave])(y, w, xp, (uint32) rows, cols / 256L, 0L, 0);
+    }
+}

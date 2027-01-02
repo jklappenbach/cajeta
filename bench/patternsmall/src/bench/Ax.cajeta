@@ -1,0 +1,106 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Reduce;
+import dev.cajeta.ml.kernels.nn.Loss;
+import dev.cajeta.ml.kernels.nn.Norm;
+import dev.cajeta.ml.kernels.pattern.Axis;
+import dev.cajeta.ml.kernels.pattern.CellChain;
+import dev.cajeta.ml.kernels.pattern.CellPlan;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.piece.RowMean;
+import dev.cajeta.ml.kernels.pattern.piece.SumRows;
+import dev.cajeta.ml.kernels.pattern.piece.Unmapped;
+
+/** kernel-patterns 10.2.1.5.7: chains along an axis and the mean of rows, hand against chain in ns, alternating order. */
+public class Ax {
+    /** `kind` 0: scale gradient; 1: shift gradient by `Reduce`; 2: by a chain; 3: max VJP; 4: mean of rows. The run is `outer` x `len` x `inner`. */
+    static void one(int32 kind, int64 outer, int64 len, int64 inner) {
+        int32 reps = 400;
+        int64 n = outer * len * inner;
+        int64 runs = outer * inner;
+        if (n > 1000000L) { reps = 100; }
+        KernelBuffer<float32> g #= Sm.filled(n, 3L);
+        KernelBuffer<float32> x #= Sm.filled(n, 11L);
+        KernelBuffer<float32> mean #= Sm.filled(len, 13L);
+        KernelBuffer<float32> inv #= Sm.filled(len, 17L);
+        KernelBuffer<float32> cot #= Sm.filled(runs, 19L);
+        KernelBuffer<float32> mx = heap KernelBuffer<float32>((uint64) runs);
+        KernelBuffer<float32> dw = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> db = heap KernelBuffer<float32>((uint64) runs);
+        KernelStream s #= KernelStream.current();
+        Reduce.alongAxis<float32>(mx, x, outer, len, inner, Reduce.MAX);
+        CellChain<RowMean, Unmapped, SumRows, Axis> op = heap CellChain<RowMean, Unmapped, SumRows, Axis>();
+        CellPlan<float32> sum #= op.prepare();
+        sum.bind(Axis.of((uint32) inner, (uint32) len));
+        int64[] th = heap int64[reps];
+        int64[] tp = heap int64[reps];
+        int32 it = 0 - 20;
+        while (it < reps) {
+            int32 v = 0;
+            while (v < 2) {
+                boolean hand = (v + it + 20) % 2 == 0;
+                int64 t0 = Clock.nanoTime();
+                if (hand) {
+                    if (kind < 3) { Norm.layerParamGrads<float32>(dw, db, g, x, mean, inv, len, inner); }
+                    if (kind == 3) { Reduce.alongAxisMaxBack<float32>(dw, x, mx, cot, outer, len, inner); }
+                    if (kind == 4) { Loss.meanOf<float32>(db, x, len); }
+                } else {
+                    if (kind == 0) { Patterns.layerNormScaleBack(s, dw, g, x, mean, inv, len, inner); }
+                    if (kind == 1) { Patterns.sumAxis(s, db, g, 1L, len, inner); }
+                    if (kind == 2) { sum.run(s, db, inner, len, 0.0f, g); }
+                    if (kind == 3) { Patterns.maxAxisBack(s, dw, x, mx, cot, outer, len, inner); }
+                    if (kind == 4) { Patterns.meanOf(s, db, x, len); }
+                }
+                s.sync();
+                int64 d = Clock.nanoTime() - t0;
+                if (it >= 0 && hand) { th[it] = d; }
+                if (it >= 0 && !hand) { tp[it] = d; }
+                v = v + 1;
+            }
+            it = it + 1;
+        }
+        String what = "scale";
+        if (kind == 1) { what = "shiftreduce"; }
+        if (kind == 2) { what = "shiftchain"; }
+        if (kind == 3) { what = "maxback"; }
+        if (kind == 4) { what = "mean"; }
+        System.stdout.println("row\t" + what + "\t" + outer + "x" + len + "x" + inner + "\t" + Sm.med(th) + "\t" + Sm.med(tp));
+    }
+
+    public static void main() {
+        int32 kind = 0;
+        while (kind < 3) {
+            Ax.one(kind, 1L, 64L, 100L);
+            Ax.one(kind, 1L, 512L, 64L);
+            Ax.one(kind, 1L, 2048L, 512L);
+            Ax.one(kind, 1L, 8192L, 128L);
+            Ax.one(kind, 1L, 8192L, 512L);
+            Ax.one(kind, 1L, 1024L, 2048L);
+            kind = kind + 1;
+        }
+        Ax.one(3, 1L, 64L, 100L);
+        Ax.one(3, 64L, 100L, 1L);
+        Ax.one(3, 1L, 1024L, 1024L);
+        Ax.one(3, 1024L, 1024L, 1L);
+        Ax.one(3, 256L, 16L, 1024L);
+        Ax.one(4, 1L, 64L, 1L);
+        Ax.one(4, 1L, 1024L, 1L);
+        Ax.one(4, 1L, 65536L, 1L);
+    }
+
+    /** The max VJP alone, over runs that lie side by side and runs of consecutive elements. */
+    public static void peaks() {
+        Ax.one(3, 1L, 64L, 100L);
+        Ax.one(3, 64L, 100L, 1L);
+        Ax.one(3, 512L, 10L, 1L);
+        Ax.one(3, 1L, 1024L, 1024L);
+        Ax.one(3, 1024L, 1024L, 1L);
+        Ax.one(3, 8192L, 128L, 1L);
+        Ax.one(3, 256L, 16L, 1024L);
+        Ax.one(3, 64L, 64L, 8L);
+    }
+}

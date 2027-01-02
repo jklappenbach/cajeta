@@ -1,0 +1,174 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.Transpose;
+import dev.cajeta.ml.kernels.pattern.Columns;
+import dev.cajeta.ml.kernels.pattern.Product;
+import dev.cajeta.ml.kernels.pattern.ProductPlan;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBiasRelu;
+import dev.cajeta.ml.kernels.pattern.piece.GeluErfSlope;
+
+/** kernel-patterns 10a.3.1 (G2): each dense member ml runs, hand route against plan, on one buffer at the transformer block's shapes. */
+public class Members {
+    static final int32 REPS = 30;
+
+    static void report(String what, int64 m, int64 n, int64 k, int64[] hand, int64[] plan) {
+        int64 h = Sm.med(hand) / 1000L;
+        int64 p = Sm.med(plan) / 1000L;
+        System.stdout.println("row\t" + what + "\t" + m + "x" + n + "x" + k + "\t" + h + "\t" + p + "\t" + (p * 1000L / h));
+    }
+
+    /** A stack of `batch` products scaled by `alpha`, the right operand stored transposed when `transB`. */
+    static void stacked(String what, int64 batch, int64 m, int64 n, int64 k, boolean transB, float32 alpha) {
+        KernelBuffer<float32> a #= Sm.filled(batch * m * k, 3L);
+        KernelBuffer<float32> b #= Sm.filled(batch * k * n, 11L);
+        KernelBuffer<float32> c = heap KernelBuffer<float32>((uint64) (batch * m * n));
+        float32 by = alpha;
+        ProductPlan<float32> plain #= Product.of((sum) -> sum * by);
+        ProductPlan<float32> turned #= Product.of<right: Columns>((sum) -> sum * by);
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Members.REPS];
+        int64[] tp = heap int64[Members.REPS];
+        int32 it = 0 - 4;
+        while (it < Members.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Gemm.tiledBatchedT<float32>(c, a, b, m, n, k, batch, false, transB, alpha);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            if (transB) { turned.runStack(s, c, a, b, m, n, k, batch); } else { plain.runStack(s, c, a, b, m, n, k, batch); }
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        Members.report(what + " x" + batch, m, n, k, th, tp);
+    }
+
+    /** (g . w^T) times GELU's slope at h: the hand route transposes w, then the wide tile with its slope epilogue. */
+    static void slope(int64 m, int64 n, int64 k) {
+        KernelBuffer<float32> g #= Sm.filled(m * k, 3L);
+        KernelBuffer<float32> w #= Sm.filled(n * k, 11L);
+        KernelBuffer<float32> h #= Sm.filled(m * n, 13L);
+        KernelBuffer<float32> wt = heap KernelBuffer<float32>((uint64) (n * k));
+        KernelBuffer<float32> c = heap KernelBuffer<float32>((uint64) (m * n));
+        Product<right: Columns, epilogue: GeluErfSlope> front = heap Product<right: Columns, epilogue: GeluErfSlope>();
+        ProductPlan<float32> plan #= front.prepare();
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Members.REPS];
+        int64[] tp = heap int64[Members.REPS];
+        int32 it = 0 - 4;
+        while (it < Members.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Transpose.into<float32>(wt, w, n, k);
+            Gemm.tiled128GeluBack<float32>(c, g, wt, h, m, n, k);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            plan.run(s, c, g, w, m, n, k, h);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        Members.report("gelu slope NT", m, n, k, th, tp);
+    }
+
+    static void relu(int64 m, int64 n, int64 k) {
+        KernelBuffer<float32> a #= Sm.filled(m * k, 3L);
+        KernelBuffer<float32> b #= Sm.filled(k * n, 11L);
+        KernelBuffer<float32> bias #= Sm.filled(n, 17L);
+        KernelBuffer<float32> c = heap KernelBuffer<float32>((uint64) (m * n));
+        Product<epilogue: ColumnBiasRelu> front = heap Product<epilogue: ColumnBiasRelu>();
+        ProductPlan<float32> plan #= front.prepare();
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Members.REPS];
+        int64[] tp = heap int64[Members.REPS];
+        int32 it = 0 - 4;
+        while (it < Members.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Gemm.tiled128Bias<float32>(c, a, b, bias, m, n, k, 1);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            plan.run(s, c, a, b, m, n, k, bias);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        Members.report("bias relu", m, n, k, th, tp);
+    }
+
+    /** a . b^T: the hand route is the in-place member where it runs, else a transpose and the routed tile. */
+    static void nt(int64 m, int64 n, int64 k) {
+        KernelBuffer<float32> a #= Sm.filled(m * k, 3L);
+        KernelBuffer<float32> b #= Sm.filled(n * k, 11L);
+        KernelBuffer<float32> bt = heap KernelBuffer<float32>((uint64) (n * k));
+        KernelBuffer<float32> c = heap KernelBuffer<float32>((uint64) (m * n));
+        Product<right: Columns> front = heap Product<right: Columns>();
+        ProductPlan<float32> plan #= front.prepare();
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Members.REPS];
+        int64[] tp = heap int64[Members.REPS];
+        int32 it = 0 - 4;
+        while (it < Members.REPS) {
+            int64 t0 = Clock.nanoTime();
+            if (!Gemm.tiled128NT<float32>(c, a, b, m, n, k)) {
+                Transpose.into<float32>(bt, b, n, k);
+                Gemm.tiled<float32>(c, a, bt, m, n, k);
+            }
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            plan.run(s, c, a, b, m, n, k);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        Members.report("NT", m, n, k, th, tp);
+    }
+
+    /** a^T . b: the hand route is the split member where the product splits K, else a transpose and the routed tile. */
+    static void tn(int64 m, int64 n, int64 k) {
+        KernelBuffer<float32> a #= Sm.filled(k * m, 3L);
+        KernelBuffer<float32> b #= Sm.filled(k * n, 11L);
+        KernelBuffer<float32> at = heap KernelBuffer<float32>((uint64) (k * m));
+        KernelBuffer<float32> c = heap KernelBuffer<float32>((uint64) (m * n));
+        Product<left: Columns> front = heap Product<left: Columns>();
+        ProductPlan<float32> plan #= front.prepare();
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Members.REPS];
+        int64[] tp = heap int64[Members.REPS];
+        int32 it = 0 - 4;
+        while (it < Members.REPS) {
+            int64 t0 = Clock.nanoTime();
+            if (!Gemm.tiledTN<float32>(c, a, b, m, n, k)) {
+                Transpose.into<float32>(at, a, k, m);
+                Gemm.tiled<float32>(c, at, b, m, n, k);
+            }
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            plan.run(s, c, a, b, m, n, k);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        Members.report("TN", m, n, k, th, tp);
+    }
+
+    public static void main() {
+        Members.stacked("scores", 512L, 128L, 128L, 64L, true, 0.125f);
+        Members.stacked("context", 512L, 128L, 64L, 128L, false, 1.0f);
+        Members.slope(8192L, 2048L, 512L);
+        Members.relu(8192L, 2048L, 512L);
+        Members.relu(8192L, 512L, 512L);
+        Members.nt(8192L, 512L, 2048L);
+        Members.nt(8192L, 512L, 512L);
+        Members.tn(512L, 2048L, 8192L);
+        Members.tn(2048L, 512L, 8192L);
+        Members.tn(512L, 512L, 8192L);
+    }
+}

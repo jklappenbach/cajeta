@@ -1,0 +1,416 @@
+package bench;
+
+import cajeta.lang.Cajeta;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import dev.cajeta.ml.kernels.nn.Pool;
+import dev.cajeta.ml.kernels.pattern.PoolForms;
+import dev.cajeta.ml.kernels.pattern.Window;
+
+/** kernel-patterns 9f.3.2: nn's max2d, a verbatim copy of it here, the copy storing int32 positions, and PoolForms' plain max, interleaved on the cpu. */
+public class W {
+    @Kernel
+    public static void copyMax(KernelBuffer<float32> out, KernelBuffer<float32> argmax, KernelBuffer<float32> x,
+                               uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        uint32 total = n * c * oh * ow;
+        if (t < total) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            boolean seen = false;
+            float32 best = 0.0f;
+            uint32 bestIdx = 0;
+            int32 a = 0;
+            while (a < k) {
+                int32 ih = (int32) y * stride - pad + a;
+                if (ih >= 0 && ih < (int32) h) {
+                    int32 e = 0;
+                    while (e < k) {
+                        int32 iw = (int32) xx * stride - pad + e;
+                        if (iw >= 0 && iw < (int32) wd) {
+                            uint32 xi = (plane * h + (uint32) ih) * wd + (uint32) iw;
+                            float32 v = x[xi];
+                            if (!seen || v > best) { best = v; bestIdx = xi; seen = true; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            out[t] = best;
+            argmax[t] = (float32) bestIdx;
+        }
+    }
+
+    @Kernel
+    public static void floatBits(KernelBuffer<float32> out, KernelBuffer<float32> argmax, KernelBuffer<float32> x,
+                               uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        uint32 total = n * c * oh * ow;
+        if (t < total) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            boolean seen = false;
+            float32 best = 0.0f;
+            uint32 bestIdx = 0;
+            int32 a = 0;
+            while (a < k) {
+                int32 ih = (int32) y * stride - pad + a;
+                if (ih >= 0 && ih < (int32) h) {
+                    int32 e = 0;
+                    while (e < k) {
+                        int32 iw = (int32) xx * stride - pad + e;
+                        if (iw >= 0 && iw < (int32) wd) {
+                            uint32 xi = (plane * h + (uint32) ih) * wd + (uint32) iw;
+                            float32 v = x[xi];
+                            if (!seen || v > best) { best = v; bestIdx = xi; seen = true; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            out[t] = best;
+            argmax[t] = Cajeta.bitsToF32((int32) bestIdx);
+        }
+    }
+
+    @Kernel
+    public static void floatUnusedInt(KernelBuffer<float32> out, KernelBuffer<float32> argmax, KernelBuffer<float32> x, KernelBuffer<int32> unused,
+                               uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        uint32 total = n * c * oh * ow;
+        if (t < total) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            boolean seen = false;
+            float32 best = 0.0f;
+            uint32 bestIdx = 0;
+            int32 a = 0;
+            while (a < k) {
+                int32 ih = (int32) y * stride - pad + a;
+                if (ih >= 0 && ih < (int32) h) {
+                    int32 e = 0;
+                    while (e < k) {
+                        int32 iw = (int32) xx * stride - pad + e;
+                        if (iw >= 0 && iw < (int32) wd) {
+                            uint32 xi = (plane * h + (uint32) ih) * wd + (uint32) iw;
+                            float32 v = x[xi];
+                            if (!seen || v > best) { best = v; bestIdx = xi; seen = true; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            out[t] = best;
+            argmax[t] = (float32) bestIdx;
+        }
+    }
+
+    @Kernel
+    public static void copyMaxInt(KernelBuffer<float32> out, KernelBuffer<int32> argmax, KernelBuffer<float32> x,
+                                  uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        uint32 total = n * c * oh * ow;
+        if (t < total) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            boolean seen = false;
+            float32 best = 0.0f;
+            uint32 bestIdx = 0;
+            int32 a = 0;
+            while (a < k) {
+                int32 ih = (int32) y * stride - pad + a;
+                if (ih >= 0 && ih < (int32) h) {
+                    int32 e = 0;
+                    while (e < k) {
+                        int32 iw = (int32) xx * stride - pad + e;
+                        if (iw >= 0 && iw < (int32) wd) {
+                            uint32 xi = (plane * h + (uint32) ih) * wd + (uint32) iw;
+                            float32 v = x[xi];
+                            if (!seen || v > best) { best = v; bestIdx = xi; seen = true; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            out[t] = best;
+            argmax[t] = (int32) bestIdx;
+        }
+    }
+
+    @Kernel
+    public static void intEarly(KernelBuffer<float32> out, KernelBuffer<int32> argmax, KernelBuffer<float32> x,
+                                  uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        uint32 total = n * c * oh * ow;
+        if (t < total) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            boolean seen = false;
+            float32 best = 0.0f;
+            uint32 bestIdx = 0;
+            int32 a = 0;
+            while (a < k) {
+                int32 ih = (int32) y * stride - pad + a;
+                if (ih >= 0 && ih < (int32) h) {
+                    int32 e = 0;
+                    while (e < k) {
+                        int32 iw = (int32) xx * stride - pad + e;
+                        if (iw >= 0 && iw < (int32) wd) {
+                            uint32 xi = (plane * h + (uint32) ih) * wd + (uint32) iw;
+                            float32 v = x[xi];
+                            if (!seen || v > best) { best = v; bestIdx = xi; seen = true; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            out[t] = best;
+            argmax[t] = (int32) t;
+        }
+    }
+
+    @Kernel
+    public static void intSigned(KernelBuffer<float32> out, KernelBuffer<int32> argmax, KernelBuffer<float32> x,
+                                  uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        uint32 total = n * c * oh * ow;
+        if (t < total) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            boolean seen = false;
+            float32 best = 0.0f;
+            int32 bestIdx = 0;
+            int32 a = 0;
+            while (a < k) {
+                int32 ih = (int32) y * stride - pad + a;
+                if (ih >= 0 && ih < (int32) h) {
+                    int32 e = 0;
+                    while (e < k) {
+                        int32 iw = (int32) xx * stride - pad + e;
+                        if (iw >= 0 && iw < (int32) wd) {
+                            uint32 xi = (plane * h + (uint32) ih) * wd + (uint32) iw;
+                            float32 v = x[xi];
+                            if (!seen || v > best) { best = v; bestIdx = (int32) xi; seen = true; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            out[t] = best;
+            argmax[t] = bestIdx;
+        }
+    }
+
+    @Kernel
+    public static void intFirst(KernelBuffer<float32> out, KernelBuffer<int32> argmax, KernelBuffer<float32> x,
+                                  uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        uint32 total = n * c * oh * ow;
+        if (t < total) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            boolean seen = false;
+            float32 best = 0.0f;
+            uint32 bestIdx = 0;
+            int32 a = 0;
+            while (a < k) {
+                int32 ih = (int32) y * stride - pad + a;
+                if (ih >= 0 && ih < (int32) h) {
+                    int32 e = 0;
+                    while (e < k) {
+                        int32 iw = (int32) xx * stride - pad + e;
+                        if (iw >= 0 && iw < (int32) wd) {
+                            uint32 xi = (plane * h + (uint32) ih) * wd + (uint32) iw;
+                            float32 v = x[xi];
+                            if (!seen || v > best) { best = v; bestIdx = xi; seen = true; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            argmax[t] = (int32) bestIdx;
+            out[t] = best;
+        }
+    }
+
+    @Kernel
+    public static void intBoth(KernelBuffer<float32> out, KernelBuffer<int32> argmax, KernelBuffer<float32> x, KernelBuffer<float32> af,
+                                  uint32 n, uint32 c, uint32 h, uint32 wd, uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        uint32 total = n * c * oh * ow;
+        if (t < total) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            boolean seen = false;
+            float32 best = 0.0f;
+            uint32 bestIdx = 0;
+            int32 a = 0;
+            while (a < k) {
+                int32 ih = (int32) y * stride - pad + a;
+                if (ih >= 0 && ih < (int32) h) {
+                    int32 e = 0;
+                    while (e < k) {
+                        int32 iw = (int32) xx * stride - pad + e;
+                        if (iw >= 0 && iw < (int32) wd) {
+                            uint32 xi = (plane * h + (uint32) ih) * wd + (uint32) iw;
+                            float32 v = x[xi];
+                            if (!seen || v > best) { best = v; bestIdx = xi; seen = true; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            out[t] = best;
+            argmax[t] = (int32) bestIdx;
+            af[t] = (float32) bestIdx;
+        }
+    }
+
+    @Kernel
+    public static void realPlainBits(KernelBuffer<float32> out, KernelBuffer<float32> arg, KernelBuffer<float32> x, uint32 planes, uint32 h, uint32 wd,
+            uint32 oh, uint32 ow, int32 k, int32 stride, int32 pad) {
+        uint32 t = KernelThread.globalIdX();
+        if (t < planes * oh * ow) {
+            uint32 xx = t % ow;
+            uint32 q = t / ow;
+            uint32 y = q % oh;
+            uint32 plane = q / oh;
+            boolean seen = false;
+            float32 best = 0.0f;
+            uint32 bestIdx = 0;
+            int32 a = 0;
+            while (a < k) {
+                int32 ih = (int32) y * stride - pad + a;
+                if (ih >= 0 && ih < (int32) h) {
+                    int32 e = 0;
+                    while (e < k) {
+                        int32 iw = (int32) xx * stride - pad + e;
+                        if (iw >= 0 && iw < (int32) wd) {
+                            uint32 xi = (plane * h + (uint32) ih) * wd + (uint32) iw;
+                            float32 v = x[xi];
+                            if (!seen || v > best) { best = v; bestIdx = xi; seen = true; }
+                        }
+                        e = e + 1;
+                    }
+                }
+                a = a + 1;
+            }
+            out[t] = best;
+            int32 pos = 0 - 1;
+            if (seen) { pos = (int32) (bestIdx - plane * h * wd); }
+            arg[t] = Cajeta.bitsToF32(pos);
+        }
+    }
+
+    /** One kernel alone, 400 launches: `which` 0 the float copy, 1 the int32 copy, 2 PoolForms' plain max. */
+    static void alone(int32 which) {
+        int64 n = 8L;
+        int64 c = 64L;
+        int64 h = 56L;
+        int64 oh = 28L;
+        KernelBuffer<float32> x #= V.buf(n * c * h * h, 1L);
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (n * c * oh * oh));
+        KernelBuffer<float32> af = heap KernelBuffer<float32>((uint64) (n * c * oh * oh));
+        KernelBuffer<int32> ai = heap KernelBuffer<int32>((uint64) (n * c * oh * oh));
+        Window g #= Window.of(3, 3);
+        g.stride(2, 2);
+        g.pad(1, 1);
+        KernelStream s #= KernelStream.current();
+        uint32 total = (uint32) (n * c * oh * oh);
+        int32 it = 0;
+        while (it < 400) {
+            if (which == 0) {
+                copyMax.launch(s, grid: [(total + 255) / 256], block: [256])(y, af, x, (uint32) n, (uint32) c, (uint32) h, (uint32) h, (uint32) oh, (uint32) oh, 3, 2, 1);
+            } else if (which == 1) {
+                copyMaxInt.launch(s, grid: [(total + 255) / 256], block: [256])(y, ai, x, (uint32) n, (uint32) c, (uint32) h, (uint32) h, (uint32) oh, (uint32) oh, 3, 2, 1);
+            } else {
+                PoolForms.maxArgOn<float32>(s, y, ai, x, n * c, h, h, oh, oh, g, 0);
+            }
+            s.sync();
+            it = it + 1;
+        }
+    }
+
+    public static void mainFloat() { W.alone(0); }
+    public static void mainInt() { W.alone(1); }
+    public static void mainReal() { W.alone(2); }
+
+    public static void main() {
+        int64 n = 8L;
+        int64 c = 64L;
+        int64 h = 56L;
+        int64 oh = 28L;
+        KernelBuffer<float32> x #= V.buf(n * c * h * h, 1L);
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (n * c * oh * oh));
+        KernelBuffer<float32> af = heap KernelBuffer<float32>((uint64) (n * c * oh * oh));
+        KernelBuffer<int32> ai = heap KernelBuffer<int32>((uint64) (n * c * oh * oh));
+        KernelBuffer<int32> big = heap KernelBuffer<int32>((uint64) (n * c * oh * oh + 64L));
+        KernelBuffer<int32> ai2 #= big.slice((uint64) 16L, (uint64) (n * c * oh * oh));
+        KernelBuffer<int32> ai3 #= af.wordView();
+        Window g #= Window.of(3, 3);
+        g.stride(2, 2);
+        g.pad(1, 1);
+        KernelStream s #= KernelStream.current();
+        uint32 total = (uint32) (n * c * oh * oh);
+        int64[] t0 = heap int64[15];
+        int64[] t1 = heap int64[15];
+        int64[] t2 = heap int64[15];
+        int64[] t3 = heap int64[15];
+        int64[] t4 = heap int64[15];
+        int64[] t5 = heap int64[15];
+        int32 it = 0 - 2;
+        while (it < 15) {
+            s.sync();
+            int64 a = Clock.nanoTime();
+            copyMaxInt.launch(s, grid: [(total + 255) / 256], block: [256])(y, ai, x, (uint32) n, (uint32) c, (uint32) h, (uint32) h, (uint32) oh, (uint32) oh, 3, 2, 1);
+            s.sync();
+            int64 b = Clock.nanoTime();
+            copyMax.launch(s, grid: [(total + 255) / 256], block: [256])(y, af, x, (uint32) n, (uint32) c, (uint32) h, (uint32) h, (uint32) oh, (uint32) oh, 3, 2, 1);
+            s.sync();
+            int64 cc = Clock.nanoTime();
+            floatUnusedInt.launch(s, grid: [(total + 255) / 256], block: [256])(y, af, x, ai, (uint32) n, (uint32) c, (uint32) h, (uint32) h, (uint32) oh, (uint32) oh, 3, 2, 1);
+            s.sync();
+            int64 d = Clock.nanoTime();
+            realPlainBits.launch(s, grid: [(total + 255) / 256], block: [256])(y, af, x, (uint32) (n * c), (uint32) h, (uint32) h, (uint32) oh, (uint32) oh, 3, 2, 1);
+            s.sync();
+            int64 e = Clock.nanoTime();
+            intEarly.launch(s, grid: [(total + 255) / 256], block: [256])(y, ai, x, (uint32) n, (uint32) c, (uint32) h, (uint32) h, (uint32) oh, (uint32) oh, 3, 2, 1);
+            s.sync();
+            int64 f = Clock.nanoTime();
+            Pool.max<float32>(y, af, x, n, c, h, h, oh, oh, 3, 2, 1);
+            s.sync();
+            int64 gg = Clock.nanoTime();
+            if (it >= 0) { t0[it] = b - a; t1[it] = cc - b; t2[it] = d - cc; t3[it] = e - d; t4[it] = f - e; t5[it] = gg - f; }
+            it = it + 1;
+        }
+        System.stdout.println("int32 copy " + (A.med(t0) / 1000L) + ", float copy " + (A.med(t1) / 1000L) + ", float with an unused int32 buffer " + (A.med(t2) / 1000L)
+            + ", PoolForms code storing float bits " + (A.med(t3) / 1000L) + ", int32 store of the item index " + (A.med(t4) / 1000L) + ", nn " + (A.med(t5) / 1000L) + " us");
+    }
+}

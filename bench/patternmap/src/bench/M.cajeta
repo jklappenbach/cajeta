@@ -1,0 +1,75 @@
+package bench;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Elementwise;
+import dev.cajeta.ml.kernels.pattern.Map;
+import dev.cajeta.ml.kernels.pattern.MapPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.piece.Exp;
+import dev.cajeta.ml.kernels.pattern.piece.Log;
+import dev.cajeta.ml.kernels.pattern.piece.Neg;
+import dev.cajeta.ml.kernels.pattern.piece.Pow;
+import dev.cajeta.ml.kernels.pattern.piece.Recip;
+import dev.cajeta.ml.kernels.pattern.piece.Scale;
+import dev.cajeta.ml.kernels.pattern.piece.Sqrt;
+
+/** kernel-patterns 2.3.1 (G2): Map<F, Rows, float32> against Elementwise's hand kernel, interleaved on one pair of buffers. */
+public class M {
+    static final int64 N = 16777216L;
+    static final int32 REPS = 40;
+
+    static int64 med(int64[] t) {
+        int32 n = (int32) t.count();
+        int32 i = 1;
+        while (i < n) {
+            int64 v = t[i];
+            int32 j = i - 1;
+            while (j >= 0 && t[j] > v) { t[j + 1] = t[j]; j = j - 1; }
+            t[j + 1] = v;
+            i = i + 1;
+        }
+        return t[n / 2];
+    }
+
+    static void pair<F>(String what, int32 kind, float32 c, KernelBuffer<float32> out, KernelBuffer<float32> x) {
+        KernelStream s #= KernelStream.current();
+        Map<F, Rows, float32> op = heap Map<F, Rows, float32>();
+        MapPlan<F, Rows, float32> p #= op.prepare();
+        int64[] th = heap int64[M.REPS];
+        int64[] tp = heap int64[M.REPS];
+        int32 r = 0 - 5;
+        while (r < M.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Elementwise.map<float32>(out, x, M.N, kind, c);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, out, x, M.N, c);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (r >= 0) { th[r] = t1 - t0; tp[r] = t2 - t1; }
+            r = r + 1;
+        }
+        int64 mh = M.med(th);
+        int64 mp = M.med(tp);
+        System.stdout.println("row\t" + what + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    public static void main() {
+        float32[] src = heap float32[M.N];
+        int64 i = 0L;
+        while (i < M.N) { src[(int32) i] = (float32) ((i * 37L) % 126L + 1L) * 0.05f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) M.N);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) M.N);
+        x.upload(src);
+        M.pair<Neg>("neg", Elementwise.NEG, 0.0f, out, x);
+        M.pair<Scale>("scale", Elementwise.SCALE, 2.5f, out, x);
+        M.pair<Recip>("recip", Elementwise.RECIP, 0.0f, out, x);
+        M.pair<Sqrt>("sqrt", Elementwise.SQRT, 0.0f, out, x);
+        M.pair<Exp>("exp", Elementwise.EXP, 0.0f, out, x);
+        M.pair<Log>("log", Elementwise.LOG, 0.0f, out, x);
+        M.pair<Pow>("pow3", Elementwise.POW, 3.0f, out, x);
+        M.pair<Pow>("pow1.5", Elementwise.POW, 1.5f, out, x);
+    }
+}

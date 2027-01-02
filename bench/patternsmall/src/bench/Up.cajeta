@@ -1,0 +1,96 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Optim;
+import dev.cajeta.ml.kernels.nn.Dropout;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.UpdateBatch;
+
+/** kernel-patterns 10.2.1.9: optimizer steps and dropout, hand against `Update` in ns, each timed after a launch of itself. */
+public class Up {
+    /** `kind` 0 Adam, 1 SGD, 2 momentum, 3 dropout, over the first `count` of `ns`. */
+    static void one(int32 kind, int32 count, int64[] ns, String shape) {
+        int32 reps = 200;
+        KernelBuffer<float32>[] p = heap KernelBuffer<float32>[4];
+        KernelBuffer<float32>[] m = heap KernelBuffer<float32>[4];
+        KernelBuffer<float32>[] v = heap KernelBuffer<float32>[4];
+        KernelBuffer<float32>[] g = heap KernelBuffer<float32>[4];
+        float32[] c1 = [0.1f, 0.1f, 0.1f, 0.1f];
+        float32[] c2 = [0.001f, 0.001f, 0.001f, 0.001f];
+        int32 k = 0;
+        while (k < count) {
+            p[k] #= Sm.filled(ns[k], 3L);
+            m[k] #= Sm.filled(ns[k], 5L);
+            v[k] = heap KernelBuffer<float32>((uint64) ns[k]);
+            float32[] z = heap float32[ns[k]];
+            v[k].upload(z);
+            g[k] #= Sm.filled(ns[k], 7L);
+            k = k + 1;
+        }
+        KernelStream s #= KernelStream.current();
+        UpdateBatch<float32> b = heap UpdateBatch<float32>();
+        int64[] th = heap int64[reps];
+        int64[] tp = heap int64[reps];
+        int32 it = 0 - 20;
+        while (it < reps) {
+            int32 w = 0;
+            while (w < 4) {
+                boolean hand = w < 2;
+                int64 t0 = Clock.nanoTime();
+                if (hand) {
+                    if (kind == 0) { Optim.adamStepSlots<float32>(p, m, v, g, ns, count, c1, c2, 0.0001f, 0.0f, null); }
+                    if (kind == 1) { Optim.sgdStepSlots<float32>(p, m, g, ns, count, 0.0001f, 0.0f, null); }
+                    if (kind == 2) { Optim.sgdStepSlots<float32>(p, m, g, ns, count, 0.0001f, 0.9f, null); }
+                    if (kind == 3) { Dropout.apply<float32>(p[0], m[0], g[0], ns[0], 0.3f, (uint64) 7L); }
+                } else {
+                    if (kind < 3) {
+                        b.clear();
+                        k = 0;
+                        while (k < count) {
+                            if (kind == 0) { b.add(p[k], m[k], v[k], g[k], ns[k], c1[k], c2[k]); }
+                            if (kind == 1) { b.add(p[k], g[k], ns[k], 0.0f, 0.0f); }
+                            if (kind == 2) { b.add(p[k], m[k], g[k], ns[k], 0.0f, 0.0f); }
+                            k = k + 1;
+                        }
+                    }
+                    if (kind == 0) { Patterns.adamStep(s, b, 0.0001f, 0.0f, null); }
+                    if (kind == 1) { Patterns.sgdStep(s, b, 0.0001f, null); }
+                    if (kind == 2) { Patterns.momentumStep(s, b, 0.0001f, 0.9f, null); }
+                    if (kind == 3) { Patterns.dropout(s, p[0], m[0], g[0], ns[0], 0.3f, (uint64) 7L); }
+                }
+                s.sync();
+                int64 d = Clock.nanoTime() - t0;
+                if (it >= 0 && w == 1) { th[it] = d; }
+                if (it >= 0 && w == 3) { tp[it] = d; }
+                w = w + 1;
+            }
+            it = it + 1;
+        }
+        String what = "adam";
+        if (kind == 1) { what = "sgd"; }
+        if (kind == 2) { what = "momentum"; }
+        if (kind == 3) { what = "dropout"; }
+        System.stdout.println("row\t" + what + "\t" + shape + "\t" + Sm.med(th) + "\t" + Sm.med(tp));
+    }
+
+    public static void main() {
+        int64[] tiny = [100L, 0L, 0L, 0L];
+        int64[] mid = [100000L, 0L, 0L, 0L];
+        int64[] big = [4000000L, 0L, 0L, 0L];
+        int64[] mlp = [100352L, 128L, 1280L, 10L];
+        int32 kind = 0;
+        while (kind < 3) {
+            Up.one(kind, 1, tiny, "100");
+            Up.one(kind, 1, mid, "100k");
+            Up.one(kind, 1, big, "4M");
+            Up.one(kind, 4, mlp, "mlp4");
+            kind = kind + 1;
+        }
+        Up.one(3, 1, tiny, "100");
+        Up.one(3, 1, mid, "100k");
+        Up.one(3, 1, big, "4M");
+    }
+}

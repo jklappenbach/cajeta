@@ -1,0 +1,121 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.nn.Conv;
+import dev.cajeta.ml.kernels.nn.Pool;
+import dev.cajeta.ml.kernels.pattern.Convolve;
+import dev.cajeta.ml.kernels.pattern.ConvPlan;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.Stencil;
+import dev.cajeta.ml.kernels.pattern.WindowPlan;
+import dev.cajeta.ml.kernels.pattern.piece.AddMul;
+import dev.cajeta.ml.kernels.pattern.piece.AvgWindow;
+import dev.cajeta.ml.kernels.pattern.piece.MaxWindow;
+
+/** kernel-patterns 9.3.1 (G2): Stencil and Convolve against ml's pooling and convolution, interleaved on the same buffers. */
+public class W {
+    static final int32 REPS = 30;
+
+    static int64 med(int64[] t) {
+        int32 n = (int32) t.count();
+        int32 i = 1;
+        while (i < n) {
+            int64 v = t[i];
+            int32 j = i - 1;
+            while (j >= 0 && t[j] > v) { t[j + 1] = t[j]; j = j - 1; }
+            t[j + 1] = v;
+            i = i + 1;
+        }
+        return t[n / 2];
+    }
+
+    static void pool(boolean max, KernelBuffer<float32> x, int64 n, int64 c, int64 h, int64 wd) {
+        KernelStream s #= KernelStream.current();
+        int64 oh = (h + 2L - 3L) / 2L + 1L;
+        int64 ow = (wd + 2L - 3L) / 2L + 1L;
+        Stencil<MaxWindow, float32> mx = heap Stencil<MaxWindow, float32>();
+        Stencil<AvgWindow, float32> av = heap Stencil<AvgWindow, float32>();
+        WindowPlan<float32> pm #= mx.prepare();
+        WindowPlan<float32> pa #= av.prepare();
+        pm.window(3, 3, 2, 1, 1);
+        pa.window(3, 3, 2, 1, 1);
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) (n * c * oh * ow));
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) (n * c * oh * ow));
+        KernelBuffer<float32> arg = heap KernelBuffer<float32>((uint64) (n * c * oh * ow));
+        int64[] th = heap int64[W.REPS];
+        int64[] tp = heap int64[W.REPS];
+        int32 it = 0 - 3;
+        while (it < W.REPS) {
+            int64 t0 = Clock.nanoTime();
+            if (max) { Pool.max<float32>(a, arg, x, n, c, h, wd, oh, ow, 3, 2, 1); }
+            else { Pool.avg<float32>(a, x, n, c, h, wd, oh, ow, 3, 2, 1); }
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            if (max) { pm.run(s, b, x, n * c, h, wd, oh, ow); }
+            else { pa.run(s, b, x, n * c, h, wd, oh, ow); }
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = W.med(th);
+        int64 mp = W.med(tp);
+        String what = max ? "max pool" : "avg pool";
+        System.stdout.println("row\t" + what + " " + n + "x" + c + "x" + h + "x" + wd + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void conv(String what, ConvPlan<float32> p, KernelBuffer<float32> x, KernelBuffer<float32> w, KernelBuffer<float32> bias, int64 n, int64 c, int64 oc, int64 h, int64 wd) {
+        KernelStream s #= KernelStream.current();
+        p.shape(c, oc, 3, 3, 1, 1, 1);
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) (n * oc * h * wd));
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) (n * oc * h * wd));
+        int64[] th = heap int64[W.REPS];
+        int64[] tp = heap int64[W.REPS];
+        int32 it = 0 - 3;
+        while (it < W.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Conv.forward<float32>(a, x, w, bias, n, c, h, wd, oc, 3L, 3L, h, wd, 1, 1);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, b, x, w, bias, n, h, wd, h, wd);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = W.med(th);
+        int64 mp = W.med(tp);
+        System.stdout.println("row\t" + what + " " + n + "x" + c + "->" + oc + " " + h + "x" + wd + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    public static void main() {
+        int64 total = 8L * 64L * 112L * 112L;
+        float32[] src = heap float32[total];
+        int64 i = 0L;
+        while (i < total) { src[(int32) i] = (float32) ((i * 7919L) % 100003L - 50001L) * 0.0000137f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) total);
+        x.upload(src);
+        float32[] hw = heap float32[64L * 64L * 9L];
+        i = 0L;
+        while (i < 64L * 64L * 9L) { hw[(int32) i] = src[(int32) (i * 5L)]; i = i + 1L; }
+        float32[] hb = heap float32[64L];
+        KernelBuffer<float32> w = heap KernelBuffer<float32>((uint64) (64L * 64L * 9L));
+        KernelBuffer<float32> bias = heap KernelBuffer<float32>((uint64) 64L);
+        w.upload(hw);
+        bias.upload(hb);
+        W.pool(true, x, 8L, 64L, 112L, 112L);
+        W.pool(false, x, 8L, 64L, 112L, 112L);
+        Convolve<AddMul, Stable, float32> st = heap Convolve<AddMul, Stable, float32>();
+        Convolve<AddMul, Exact, float32> ex = heap Convolve<AddMul, Exact, float32>();
+        ConvPlan<float32> ps #= st.prepare();
+        ConvPlan<float32> pe #= ex.prepare();
+        W.conv("conv stable", ps, x, w, bias, 2L, 32L, 32L, 56L, 56L);
+        W.conv("conv stable", ps, x, w, bias, 2L, 64L, 64L, 56L, 56L);
+        W.conv("conv exact", pe, x, w, bias, 2L, 32L, 32L, 56L, 56L);
+        W.conv("conv exact", pe, x, w, bias, 2L, 64L, 64L, 56L, 56L);
+    }
+}

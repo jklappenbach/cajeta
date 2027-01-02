@@ -1,0 +1,99 @@
+package bench;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Reduce;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.SegmentPlan;
+import dev.cajeta.ml.kernels.pattern.piece.ArgMaxKey;
+import dev.cajeta.ml.kernels.pattern.piece.Max;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+import dev.cajeta.ml.kernels.pattern.piece.SumSq;
+
+/** kernel-patterns 3.3.1 (G2): Reduce against the hand reduce and arg-max kernels, interleaved on one buffer. */
+public class R {
+    static final int64 N = 16777216L;
+    static final int32 REPS = 40;
+
+    static int64 med(int64[] t) {
+        int32 n = (int32) t.count();
+        int32 i = 1;
+        while (i < n) {
+            int64 v = t[i];
+            int32 j = i - 1;
+            while (j >= 0 && t[j] > v) { t[j + 1] = t[j]; j = j - 1; }
+            t[j + 1] = v;
+            i = i + 1;
+        }
+        return t[n / 2];
+    }
+
+    static void pair<P>(String what, int32 op, int64 segLen, int64 segments, KernelBuffer<float32> x) {
+        KernelStream s #= KernelStream.current();
+        Reduce<P, Rows, Exact, float32> r = heap Reduce<P, Rows, Exact, float32>();
+        SegmentPlan<float32, float32> p #= r.prepare();
+        KernelBuffer<float32> oh = heap KernelBuffer<float32>((uint64) segments);
+        KernelBuffer<float32> op2 = heap KernelBuffer<float32>((uint64) segments);
+        int64[] th = heap int64[R.REPS];
+        int64[] tp = heap int64[R.REPS];
+        int32 k = 0 - 5;
+        while (k < R.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.segments(oh, x, segLen, segments, op);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, op2, x, segLen, segments);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (k >= 0) { th[k] = t1 - t0; tp[k] = t2 - t1; }
+            k = k + 1;
+        }
+        int64 mh = R.med(th);
+        int64 mp = R.med(tp);
+        System.stdout.println("row\t" + what + " " + segLen + "x" + segments + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void arg(int64 cols, int64 rows, KernelBuffer<float32> x) {
+        KernelStream s #= KernelStream.current();
+        Reduce<ArgMaxKey, Rows, Exact, float32> r = heap Reduce<ArgMaxKey, Rows, Exact, float32>();
+        SegmentPlan<float32, int64> p #= r.prepare();
+        KernelBuffer<int32> oh = heap KernelBuffer<int32>((uint64) rows);
+        KernelBuffer<int64> ok = heap KernelBuffer<int64>((uint64) rows);
+        int64[] th = heap int64[R.REPS];
+        int64[] tp = heap int64[R.REPS];
+        int32 k = 0 - 5;
+        while (k < R.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.argmax(oh, x, rows, cols);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, ok, x, cols, rows);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (k >= 0) { th[k] = t1 - t0; tp[k] = t2 - t1; }
+            k = k + 1;
+        }
+        int64 mh = R.med(th);
+        int64 mp = R.med(tp);
+        System.stdout.println("row\targmax " + cols + "x" + rows + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    public static void main() {
+        float32[] src = heap float32[R.N];
+        int64 i = 0L;
+        while (i < R.N) { src[(int32) i] = (float32) ((i * 7919L) % 100003L - 50001L) * 0.00137f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) R.N);
+        x.upload(src);
+        R.pair<Sum>("sum", 0, R.N, 1L, x);
+        R.pair<Sum>("sum", 0, 4096L, 4096L, x);
+        R.pair<Sum>("sum", 0, 256L, 65536L, x);
+        R.pair<Max>("max", 2, R.N, 1L, x);
+        R.pair<Max>("max", 2, 4096L, 4096L, x);
+        R.pair<SumSq>("sumsq", 3, R.N, 1L, x);
+        R.pair<SumSq>("sumsq", 3, 4096L, 4096L, x);
+        R.arg(4096L, 4096L, x);
+        R.arg(131072L, 128L, x);
+    }
+}

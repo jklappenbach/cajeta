@@ -1,0 +1,20 @@
+package bench;
+
+/** The median the attention benches share. */
+public class A {
+    static final int32 REPS = 30;
+    static final int64 HD = 128L;
+
+    static int64 med(int64[] t) {
+        int32 n = (int32) t.count();
+        int32 i = 1;
+        while (i < n) {
+            int64 v = t[i];
+            int32 j = i - 1;
+            while (j >= 0 && t[j] > v) { t[j + 1] = t[j]; j = j - 1; }
+            t[j + 1] = v;
+            i = i + 1;
+        }
+        return t[n / 2];
+    }
+}

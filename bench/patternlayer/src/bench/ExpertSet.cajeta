@@ -1,0 +1,16 @@
+package bench;
+
+import dev.cajeta.ml.kernels.pattern.Weight;
+
+/** One layer's experts for the bench: gate, up and down weights. */
+public final class ExpertSet {
+    public Weight[] g;
+    public Weight[] u;
+    public Weight[] d;
+
+    public ExpertSet(int64 n) {
+        this.g #= heap Weight[n];
+        this.u #= heap Weight[n];
+        this.d #= heap Weight[n];
+    }
+}

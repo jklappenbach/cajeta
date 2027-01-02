@@ -1,0 +1,128 @@
+package bench;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.nn.Conv;
+import dev.cajeta.ml.kernels.nn.Pool;
+import dev.cajeta.ml.kernels.pattern.ConvPlan;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.PoolPlan;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.Window;
+
+/** kernel-patterns 9f.3.1 (G2): the convolution gradients and pooling, forward and back, against `nn/Conv` and `nn/Pool`, median us, interleaved. */
+public class V {
+    static int64[] tp;
+    static int64[] tn;
+
+    static #KernelBuffer<float32> buf(int64 n, int64 seed) {
+        float32[] h #= heap float32[n];
+        int64 i = 0L;
+        while (i < n) { h[i] = (float32) (((i + seed) * 7919L) % 2001L - 1000L) * 0.001f; i = i + 1L; }
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        b.upload(h);
+        return #b;
+    }
+
+    static void row(String what, int32 it) {
+        int64 a = A.med(V.tp) / 1000L;
+        int64 r = A.med(V.tn) / 1000L;
+        System.stdout.println("g2\t" + what + "\tpattern " + a + " us\tnn " + r + " us\tratio " + (float32) a / (float32) r);
+    }
+
+    static void conv(String what, int64 n, int64 c, int64 oc, int64 h, int32 k, int32 st, int32 pd) {
+        Window g #= Window.of(k, k);
+        g.stride(st, st);
+        g.pad(pd, pd);
+        int64 oh = g.outH(h);
+        KernelBuffer<float32> x #= V.buf(n * c * h * h, 1L);
+        KernelBuffer<float32> w #= V.buf(oc * c * (int64) (k * k), 2L);
+        KernelBuffer<float32> dy #= V.buf(n * oc * oh * oh, 3L);
+        KernelBuffer<float32> dx = heap KernelBuffer<float32>((uint64) (n * c * h * h));
+        KernelBuffer<float32> dw = heap KernelBuffer<float32>((uint64) (oc * c * (int64) (k * k)));
+        ConvPlan<float32> p #= Patterns.conv<Stable>(g, c, oc, 1L);
+        KernelStream s #= KernelStream.current();
+        int32 pass = 0;
+        while (pass < 2) {
+            int32 it = 0 - 2;
+            while (it < 9) {
+                s.sync();
+                int64 t0 = Clock.nanoTime();
+                if (pass == 0) { p.backInput(s, dx, dy, w, n, h, h); } else { p.backWeight(s, dw, x, dy, n, h, h); }
+                s.sync();
+                int64 t1 = Clock.nanoTime();
+                if (pass == 0) { Conv.backwardInput<float32>(dx, dy, w, n, c, h, h, oc, (int64) k, (int64) k, oh, oh, st, pd); }
+                else { Conv.backwardWeight<float32>(dw, dy, x, n, c, h, h, oc, (int64) k, (int64) k, oh, oh, st, pd); }
+                s.sync();
+                int64 t2 = Clock.nanoTime();
+                if (it >= 0) { V.tp[it] = t1 - t0; V.tn[it] = t2 - t1; }
+                it = it + 1;
+            }
+            if (pass == 0) { V.row(what + " backInput", 0); } else { V.row(what + " backWeight", 0); }
+            pass = pass + 1;
+        }
+    }
+
+    static void pool(String what, int32 kind, int64 n, int64 c, int64 h, int32 k, int32 st, int32 pd) {
+        Window g #= Window.of(k, k);
+        g.stride(st, st);
+        g.pad(pd, pd);
+        PoolPlan<float32> p #= Patterns.maxPool(g);
+        if (kind == 1) { p #= Patterns.avgPool(g, true); }
+        if (kind == 2) { p #= Patterns.adaptiveAvgPool(1L, 1L); }
+        int64 oh = p.outH(h);
+        int64 planes = n * c;
+        KernelBuffer<float32> x #= V.buf(planes * h * h, 1L);
+        KernelBuffer<float32> dy #= V.buf(planes * oh * oh, 3L);
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (planes * oh * oh));
+        KernelBuffer<float32> af = heap KernelBuffer<float32>((uint64) (planes * oh * oh));
+        KernelBuffer<int32> ai = heap KernelBuffer<int32>((uint64) (planes * oh * oh));
+        KernelBuffer<float32> dx = heap KernelBuffer<float32>((uint64) (planes * h * h));
+        KernelStream s #= KernelStream.current();
+        int32 pass = 0;
+        while (pass < 2) {
+            int32 it = 0 - 2;
+            while (it < 9) {
+                s.sync();
+                int64 t0 = Clock.nanoTime();
+                if (pass == 0) {
+                    if (kind == 0) { p.forwardArg(s, y, ai, x, planes, h, h); } else { p.forward(s, y, x, planes, h, h); }
+                } else {
+                    p.back(s, dx, dy, ai, planes, h, h);
+                }
+                s.sync();
+                int64 t1 = Clock.nanoTime();
+                if (pass == 0) {
+                    if (kind == 0) { Pool.max<float32>(y, af, x, n, c, h, h, oh, oh, k, st, pd); }
+                    else if (kind == 1) { Pool.avg<float32>(y, x, n, c, h, h, oh, oh, k, st, pd); }
+                    else { Pool.adaptive<float32>(y, x, n, c, h, h, 1L, 1L); }
+                } else {
+                    if (kind == 0) { Pool.maxBackward<float32>(dx, dy, af, n, c, h, h, oh, oh, k, st, pd); }
+                    else if (kind == 1) { Pool.avgBackward<float32>(dx, dy, n, c, h, h, oh, oh, k, st, pd); }
+                    else { Pool.adaptiveBackward<float32>(dx, dy, n, c, h, h, 1L, 1L); }
+                }
+                s.sync();
+                int64 t2 = Clock.nanoTime();
+                if (it >= 0) { V.tp[it] = t1 - t0; V.tn[it] = t2 - t1; }
+                it = it + 1;
+            }
+            if (pass == 0) { V.row(what + " forward", 0); } else { V.row(what + " back", 0); }
+            pass = pass + 1;
+        }
+    }
+
+    public static void main() {
+        System.stdout.println("level poolMaxArgPlain " + Device.cpuKernelLevel("poolMaxArgPlain_float32") + " max2d " + Device.cpuKernelLevel("max2d_float32") + " poolMaxBackPlain " + Device.cpuKernelLevel("poolMaxBackPlain_float32") + " maxBack " + Device.cpuKernelLevel("maxBack_float32"));
+        V.tp #= heap int64[9];
+        V.tn #= heap int64[9];
+        V.conv("conv 3x3 64->64 32x32 n32", 32L, 64L, 64L, 32L, 3, 1, 1);
+        V.conv("conv 5x5 32->64 28x28 n32", 32L, 32L, 64L, 28L, 5, 1, 2);
+        V.pool("max 3x3/2 64ch 56x56 n8", 0, 8L, 64L, 56L, 3, 2, 1);
+        V.pool("avg 2x2/2 64ch 56x56 n8", 1, 8L, 64L, 56L, 2, 2, 0);
+        V.pool("global avg 512ch 7x7 n8", 2, 8L, 512L, 7L, 1, 1, 0);
+    }
+}

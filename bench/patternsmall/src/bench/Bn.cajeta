@@ -1,0 +1,71 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.nn.BatchNorm;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+
+/** kernel-patterns 10.2.1.6: batch norm's channel statistics and parameter gradients, hand against chain in ns, each after a launch of itself. */
+public class Bn {
+    static void one(int32 kind, int64 n, int64 c, int64 hw) {
+        int32 reps = 200;
+        int64 total = n * c * hw;
+        if (total > 4000000L) { reps = 60; }
+        KernelBuffer<float32> x #= Sm.filled(total, 3L);
+        KernelBuffer<float32> g #= Sm.filled(total, 7L);
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) c);
+        KernelBuffer<float32> d1 #= Sm.filled(c, 5L);
+        KernelBuffer<float32> d2 #= Sm.filled(c, 9L);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) total);
+        KernelBuffer<float32> hat = heap KernelBuffer<float32>((uint64) total);
+        KernelStream s #= KernelStream.current();
+        BatchNorm.channelStats<float32>(a, b, x, n, c, hw);
+        int64[] th = heap int64[reps];
+        int64[] tp = heap int64[reps];
+        int32 it = 0 - 20;
+        while (it < reps) {
+            int32 w = 0;
+            while (w < 4) {
+                int64 t0 = Clock.nanoTime();
+                if (w < 2) {
+                    if (kind == 0) { BatchNorm.channelStats<float32>(a, b, x, n, c, hw); }
+                    if (kind == 1) { BatchNorm.channelParamGrads<float32>(a, b, g, x, n, c, hw); }
+                    if (kind == 2) { BatchNorm.apply<float32>(out, hat, d1, x, d2, d2, a, b, n, c, hw, 0.00001f); }
+                    if (kind == 3) { BatchNorm.backwardInput<float32>(out, g, x, d1, d2, a, b, n, c, hw, true); }
+                } else {
+                    if (kind == 0) { Patterns.channelStats(s, a, b, x, n, c, hw); }
+                    if (kind == 1) { Patterns.batchNormParamsBack(s, a, b, g, x, n, c, hw); }
+                    if (kind == 2) { Patterns.batchNorm(s, out, hat, d1, x, d2, d2, a, b, n, c, hw, 0.00001f); }
+                    if (kind == 3) { Patterns.batchNormBack(s, out, g, x, d1, d2, a, b, n, c, hw, true); }
+                }
+                s.sync();
+                int64 d = Clock.nanoTime() - t0;
+                if (it >= 0 && w == 1) { th[it] = d; }
+                if (it >= 0 && w == 3) { tp[it] = d; }
+                w = w + 1;
+            }
+            it = it + 1;
+        }
+        String what = "stats";
+        if (kind == 1) { what = "params"; }
+        if (kind == 2) { what = "normalize"; }
+        if (kind == 3) { what = "backin"; }
+        System.stdout.println("row\t" + what + "\t" + n + "x" + c + "x" + hw + "\t" + Sm.med(th) + "\t" + Sm.med(tp));
+    }
+
+    public static void main() {
+        int32 kind = 0;
+        while (kind < 4) {
+            Bn.one(kind, 8L, 8L, 49L);
+            Bn.one(kind, 32L, 16L, 196L);
+            Bn.one(kind, 64L, 32L, 196L);
+            Bn.one(kind, 64L, 8L, 784L);
+            Bn.one(kind, 32L, 64L, 3136L);
+            Bn.one(kind, 16L, 512L, 49L);
+            kind = kind + 1;
+        }
+    }
+}

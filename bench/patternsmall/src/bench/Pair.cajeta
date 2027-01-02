@@ -1,0 +1,81 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.gemm.Linear;
+import dev.cajeta.ml.kernels.gemm.dense.Across;
+import dev.cajeta.ml.kernels.gemm.dense.Along;
+import dev.cajeta.ml.kernels.gemm.dense.DenseTileSmall;
+import dev.cajeta.ml.kernels.pattern.Product;
+import dev.cajeta.ml.kernels.pattern.ProductPlan;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBias;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBiasRelu;
+
+/** kernel-patterns 10a.2.4: the mlp's two forward layers as one step (64x512x784 then 64x10x512), hand kernel against the plans. */
+public class Pair {
+    static final int32 STEPS = 1000;
+    static final int32 ROUNDS = 7;
+
+    /** One step through variant `v`, queued on `s`: 0 hand, 1 the plans, 2 the small tiles, 3 one small tile twice, 4 hand then small tile. */
+    static void step(int32 v, KernelStream s, KernelBuffer<float32> x, KernelBuffer<float32> w1, KernelBuffer<float32> b1, KernelBuffer<float32> h,
+                     KernelBuffer<float32> w2, KernelBuffer<float32> b2, KernelBuffer<float32> y, ProductPlan<float32> relu, ProductPlan<float32> bias,
+                     DenseTileSmall<Along, Across, ColumnBiasRelu, float32> tileRelu, DenseTileSmall<Along, Across, ColumnBias, float32> tileBias) {
+        ColumnBiasRelu noRelu = null;
+        ColumnBias noBias = null;
+        if (v == 0) {
+            Linear.run<float32>(h, x, w1, b1, 64L, 512L, 784L, true, 1);
+            Linear.run<float32>(y, h, w2, b2, 64L, 10L, 512L, true, 0);
+        } else if (v == 1) {
+            relu.run(s, h, x, w1, 64L, 512L, 784L, b1);
+            bias.run(s, y, h, w2, 64L, 10L, 512L, b2);
+        } else if (v == 2) {
+            tileRelu.runOn(s, h, x, w1, 64L, 512L, 784L, b1, noRelu);
+            tileBias.runOn(s, y, h, w2, 64L, 10L, 512L, b2, noBias);
+        } else if (v == 3) {
+            tileRelu.runOn(s, h, x, w1, 64L, 512L, 784L, b1, noRelu);
+            tileRelu.runOn(s, y, h, w2, 64L, 10L, 512L, b2, noRelu);
+        } else {
+            Linear.run<float32>(h, x, w1, b1, 64L, 512L, 784L, true, 1);
+            tileBias.runOn(s, y, h, w2, 64L, 10L, 512L, b2, noBias);
+        }
+    }
+
+    public static void main() {
+        KernelBuffer<float32> x #= Sm.filled(64L * 784L, 3L);
+        KernelBuffer<float32> w1 #= Sm.filled(784L * 512L, 11L);
+        KernelBuffer<float32> b1 #= Sm.filled(512L, 17L);
+        KernelBuffer<float32> w2 #= Sm.filled(512L * 10L, 19L);
+        KernelBuffer<float32> b2 #= Sm.filled(10L, 23L);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) (64L * 512L));
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (64L * 10L));
+        Product<epilogue: ColumnBiasRelu> first = heap Product<epilogue: ColumnBiasRelu>();
+        ProductPlan<float32> relu #= first.prepare();
+        Product<epilogue: ColumnBias> second = heap Product<epilogue: ColumnBias>();
+        ProductPlan<float32> bias #= second.prepare();
+        DenseTileSmall<Along, Across, ColumnBiasRelu, float32> tileRelu = heap DenseTileSmall<Along, Across, ColumnBiasRelu, float32>();
+        DenseTileSmall<Along, Across, ColumnBias, float32> tileBias = heap DenseTileSmall<Along, Across, ColumnBias, float32>();
+        KernelStream s #= KernelStream.current();
+        int64[] t = heap int64[Pair.STEPS];
+        int32 round = 0;
+        while (round < Pair.ROUNDS) {
+            String line = "row\t" + round;
+            int32 v = 0;
+            while (v < 5) {
+                int32 it = 0 - 20;
+                while (it < Pair.STEPS) {
+                    int64 t0 = Clock.nanoTime();
+                    Pair.step(v, s, x, w1, b1, h, w2, b2, y, relu, bias, tileRelu, tileBias);
+                    s.sync();
+                    if (it >= 0) { t[it] = Clock.nanoTime() - t0; }
+                    it = it + 1;
+                }
+                line = line + "\t" + (Sm.med(t) / 10L);
+                v = v + 1;
+            }
+            System.stdout.println(line);
+            round = round + 1;
+        }
+    }
+}

@@ -1,0 +1,76 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.pattern.Product;
+import dev.cajeta.ml.kernels.pattern.ProductPlan;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBias;
+import dev.cajeta.ml.kernels.pattern.piece.Plain;
+
+/** kernel-patterns 10a.3.1 (G2): the wide tile with a column bias, hand against the plan, at the transformer block's layer shapes. */
+public class Bias {
+    static final int32 REPS = 40;
+
+    /** Medians in microseconds: hand bias, plan bias, hand plain, plan plain, then three bias launches before one sync, hand and plan. */
+    static void shape(int64 m, int64 n, int64 k, ProductPlan<float32> biased, ProductPlan<float32> plain) {
+        KernelBuffer<float32> a #= Sm.filled(m * k, 3L);
+        KernelBuffer<float32> b #= Sm.filled(k * n, 11L);
+        KernelBuffer<float32> b2 #= Sm.filled(k * n, 13L);
+        KernelBuffer<float32> b3 #= Sm.filled(k * n, 15L);
+        KernelBuffer<float32> bias #= Sm.filled(n, 17L);
+        KernelBuffer<float32> c = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> c2 = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> c3 = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Bias.REPS];
+        int64[] tp = heap int64[Bias.REPS];
+        int64[] thn = heap int64[Bias.REPS];
+        int64[] tpn = heap int64[Bias.REPS];
+        int64[] th3 = heap int64[Bias.REPS];
+        int64[] tp3 = heap int64[Bias.REPS];
+        int32 it = 0 - 4;
+        while (it < Bias.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Gemm.tiled128Bias<float32>(c, a, b, bias, m, n, k, 0);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            biased.run(s, c, a, b, m, n, k, bias);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            Gemm.tiled128Rolled<float32>(c, a, b, m, n, k);
+            s.sync();
+            int64 t3 = Clock.nanoTime();
+            plain.run(s, c, a, b, m, n, k);
+            s.sync();
+            int64 t4 = Clock.nanoTime();
+            Gemm.tiled128Bias<float32>(c, a, b, bias, m, n, k, 0);
+            Gemm.tiled128Bias<float32>(c2, a, b2, bias, m, n, k, 0);
+            Gemm.tiled128Bias<float32>(c3, a, b3, bias, m, n, k, 0);
+            s.sync();
+            int64 t5 = Clock.nanoTime();
+            biased.run(s, c, a, b, m, n, k, bias);
+            biased.run(s, c2, a, b2, m, n, k, bias);
+            biased.run(s, c3, a, b3, m, n, k, bias);
+            s.sync();
+            int64 t6 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; thn[it] = t3 - t2; tpn[it] = t4 - t3; th3[it] = t5 - t4; tp3[it] = t6 - t5; }
+            it = it + 1;
+        }
+        int64 q = 1000L;
+        System.stdout.println("row\t" + m + "x" + n + "x" + k + "\t" + (Sm.med(th) / q) + "\t" + (Sm.med(tp) / q) + "\t" + (Sm.med(thn) / q) + "\t" + (Sm.med(tpn) / q)
+            + "\t" + (Sm.med(th3) / q) + "\t" + (Sm.med(tp3) / q));
+    }
+
+    public static void main() {
+        Product<epilogue: ColumnBias> first = heap Product<epilogue: ColumnBias>();
+        ProductPlan<float32> biased #= first.prepare();
+        Product<epilogue: Plain> second = heap Product<epilogue: Plain>();
+        ProductPlan<float32> plain #= second.prepare();
+        Bias.shape(8192L, 512L, 512L, biased, plain);
+        Bias.shape(8192L, 2048L, 512L, biased, plain);
+        Bias.shape(8192L, 512L, 2048L, biased, plain);
+    }
+}

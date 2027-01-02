@@ -1,0 +1,68 @@
+package bench;
+
+import cajeta.lang.Math;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.gemm.PackQ8K;
+import dev.cajeta.ml.kernels.pattern.At;
+import dev.cajeta.ml.kernels.pattern.Decoder;
+import dev.cajeta.ml.kernels.pattern.Free;
+import dev.cajeta.ml.kernels.pattern.Glu;
+import dev.cajeta.ml.kernels.pattern.Heads;
+import dev.cajeta.ml.kernels.pattern.KvCache;
+import dev.cajeta.ml.kernels.pattern.Layer;
+import dev.cajeta.ml.kernels.pattern.LayerPlan;
+import dev.cajeta.ml.kernels.pattern.Norm;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Rotary;
+import dev.cajeta.ml.kernels.pattern.Weight;
+import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.quant.Q6kBlock;
+
+/** kernel-patterns 9g cpu decode: each projection's one-token mat-vec alone over eight distinct Q4_K weights, median us and GB/s. */
+public class M {
+    /** Eight distinct `rows` by `cols` Q4_K weights each run once against one packed token, per-weight median us. */
+    static void shape(String name, int64 rows, int64 cols) {
+        Weight[] ws = heap Weight[8];
+        int32 n = 0;
+        while (n < 8) { ws[n] #= L.weight(false, rows, cols, (int64) n * 7L + 3L); n = n + 1; }
+        float32[] xh #= heap float32[cols];
+        int64 i = 0L;
+        while (i < cols) { xh[i] = (float32) ((i * 31L) % 2001L - 1000L) * 0.001f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) cols);
+        x.upload(xh);
+        KernelBuffer<int8> xq = heap KernelBuffer<int8>((uint64) (cols / 256L * 320L));
+        PackQ8K.rows(xq, x, 1L, cols);
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) rows);
+        KernelStream s #= KernelStream.current();
+        int64[] t = heap int64[41];
+        int32 it = 0 - 3;
+        while (it < 41) {
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            int32 k = 0;
+            while (k < 8) { ws[k].run(s, y, x, xq, 1L); k = k + 1; }
+            s.sync();
+            if (it >= 0) { t[it] = (Clock.nanoTime() - t0) / 8L; }
+            it = it + 1;
+        }
+        int64 ns = A.med(t);
+        int64 bytes = rows * cols / 256L * 144L;
+        System.stdout.println("row\t" + name + " " + rows + "x" + cols + "\tus " + (ns / 1000L) + "\tGB/s " + (bytes / ns) + "\t" + ws[0].kernel());
+    }
+
+    public static void main() {
+        M.shape("gemma q", 2048L, 2560L);
+        M.shape("gemma kv", 1024L, 2560L);
+        M.shape("gemma o", 2560L, 2048L);
+        M.shape("gemma gate", 10240L, 2560L);
+        M.shape("gemma down", 2560L, 10240L);
+        M.shape("llama q", 4096L, 4096L);
+        M.shape("llama kv", 1024L, 4096L);
+        M.shape("llama gate", 14336L, 4096L);
+        M.shape("llama down", 4096L, 14336L);
+    }
+}

@@ -1,0 +1,23 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.xpu.KernelBuffer;
+import dev.cajeta.ml.kernels.Fill;
+import dev.cajeta.ml.kernels.Gather;
+import dev.cajeta.ml.kernels.Histogram;
+import dev.cajeta.ml.kernels.Partition;
+import dev.cajeta.ml.kernels.Scan;
+import dev.cajeta.ml.kernels.Scatter;
+import dev.cajeta.ml.kernels.TopK;
+
+/** The hand kernels under their own names, apart from the patterns of the same simple names. */
+public final class Hand {
+    public static void gather(KernelBuffer<float32> out, KernelBuffer<float32> in, KernelBuffer<int32> idx, int64 n) { Gather.by<float32>(out, in, idx, n); }
+    public static void scatter(KernelBuffer<float32> out, KernelBuffer<float32> in, KernelBuffer<int32> idx, int64 n) { Scatter.by<float32>(out, in, idx, n); }
+    public static void scatterAdd(KernelBuffer<int32> out, KernelBuffer<int32> in, KernelBuffer<int32> idx, int64 n) { Scatter.add<int32>(out, in, idx, n); }
+    public static void scan(KernelBuffer<float32> out, KernelBuffer<float32> in, int64 segLen, int64 segments) { Scan.segmented<float32>(out, in, segLen, segments, true); }
+    public static void partition(KernelBuffer<float32> out, KernelBuffer<int32> counts, KernelBuffer<float32> in, KernelBuffer<int32> flags, int64 segLen, int64 segments) { Partition.stable<float32>(out, counts, in, flags, segLen, segments); }
+    public static void topk(KernelBuffer<int32> idx, KernelBuffer<float32> in, int64 rows, int64 cols, int64 k) { TopK.rows<float32>(idx, in, rows, cols, k); }
+    public static void zero(KernelBuffer<int64> hist, int64 n) { Fill.with<int64>(hist, n, 0L); }
+    public static void histGlobal(KernelBuffer<int64> hist, KernelBuffer<int32> bins, int64 segLen, int64 segments, int64 nbins) { Histogram.runVariant(0, hist, bins, segLen, segments, nbins); }
+    public static void histTuned(KernelBuffer<int64> hist, KernelBuffer<int32> bins, int64 segLen, int64 segments, int64 nbins, String dir) { int32 v = Histogram.segments(hist, bins, segLen, segments, nbins, dir); }
+}

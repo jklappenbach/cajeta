@@ -1,0 +1,14 @@
+package bench;
+import cajeta.xpu.KernelBuffer;
+import dev.cajeta.ml.kernels.ArgMax;
+import dev.cajeta.ml.kernels.Reduce;
+
+/** The hand kernels, apart from the pattern of the same simple name. */
+public class Hand {
+    public static void segments(KernelBuffer<float32> out, KernelBuffer<float32> x, int64 segLen, int64 segments, int32 op) {
+        Reduce.segments<float32>(out, x, segLen, segments, op);
+    }
+    public static void argmax(KernelBuffer<int32> idx, KernelBuffer<float32> x, int64 rows, int64 cols) {
+        ArgMax.rows<float32>(idx, x, rows, cols);
+    }
+}

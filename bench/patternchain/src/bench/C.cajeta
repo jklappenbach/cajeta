@@ -1,0 +1,116 @@
+package bench;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.nn.Act;
+import dev.cajeta.ml.kernels.nn.Norm;
+import dev.cajeta.ml.kernels.pattern.RowChain;
+import dev.cajeta.ml.kernels.pattern.RowChain2;
+import dev.cajeta.ml.kernels.pattern.RowPlan;
+import dev.cajeta.ml.kernels.pattern.RowsPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.piece.ExpSum;
+import dev.cajeta.ml.kernels.pattern.piece.Max;
+import dev.cajeta.ml.kernels.pattern.piece.RmsScale;
+import dev.cajeta.ml.kernels.pattern.piece.SoftmaxOut;
+import dev.cajeta.ml.kernels.pattern.piece.SumSq;
+
+/** kernel-patterns 4.3.1 (G2): the RMS-norm chain against Norm.rms, interleaved on one set of buffers. */
+public class C {
+    static final int32 REPS = 60;
+
+    static int64 med(int64[] t) {
+        int32 n = (int32) t.count();
+        int32 i = 1;
+        while (i < n) {
+            int64 v = t[i];
+            int32 j = i - 1;
+            while (j >= 0 && t[j] > v) { t[j + 1] = t[j]; j = j - 1; }
+            t[j + 1] = v;
+            i = i + 1;
+        }
+        return t[n / 2];
+    }
+
+    static void rms(int64 rows, int64 cols) {
+        float32[] hx = heap float32[rows * cols];
+        float32[] hw = heap float32[cols];
+        int64 i = 0L;
+        while (i < rows * cols) { hx[(int32) i] = (float32) ((i * 7919L) % 2003L - 1001L) * 0.003f; i = i + 1L; }
+        i = 0L;
+        while (i < cols) { hw[(int32) i] = (float32) (i % 17L) * 0.1f + 0.5f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> w = heap KernelBuffer<float32>((uint64) cols);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) (rows * cols));
+        x.upload(hx);
+        w.upload(hw);
+        RowChain<SumSq, RmsScale, Rows, Stable, float32> op = heap RowChain<SumSq, RmsScale, Rows, Stable, float32>();
+        RowPlan<float32> p #= op.prepare();
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[C.REPS];
+        int64[] tp = heap int64[C.REPS];
+        int32 k = 0 - 8;
+        while (k < C.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Norm.rms<float32>(out, x, w, rows, cols, 0.000001f);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, out, x, w, rows, cols, 0.000001f);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (k >= 0) { th[k] = t1 - t0; tp[k] = t2 - t1; }
+            k = k + 1;
+        }
+        int64 mh = C.med(th);
+        int64 mp = C.med(tp);
+        System.stdout.println("row\trms " + rows + "x" + cols + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void soft(int64 rows, int64 cols) {
+        float32[] hx = heap float32[rows * cols];
+        int64 i = 0L;
+        while (i < rows * cols) { hx[(int32) i] = (float32) ((i * 7919L) % 2003L - 1001L) * 0.003f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) (rows * cols));
+        x.upload(hx);
+        RowChain2<Max, ExpSum, SoftmaxOut, Rows, Stable, float32> op = heap RowChain2<Max, ExpSum, SoftmaxOut, Rows, Stable, float32>();
+        RowsPlan<float32> p #= op.prepare();
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[C.REPS];
+        int64[] tp = heap int64[C.REPS];
+        int32 k = 0 - 8;
+        while (k < C.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Act.softmaxRows<float32>(out, x, rows, cols);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, out, x, rows, cols, 0.0f);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (k >= 0) { th[k] = t1 - t0; tp[k] = t2 - t1; }
+            k = k + 1;
+        }
+        int64 mh = C.med(th);
+        int64 mp = C.med(tp);
+        System.stdout.println("row\tsoftmax " + rows + "x" + cols + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    public static void main() {
+        C.soft(8192L, 512L);
+        C.soft(4096L, 10L);
+        C.soft(4096L, 100L);
+        C.soft(4096L, 512L);
+        C.soft(1024L, 1000L);
+        C.soft(512L, 2048L);
+        C.soft(64L, 32000L);
+        C.soft(1L, 128256L);
+        C.rms(1L, 4096L);
+        C.rms(1L, 2560L);
+        C.rms(64L, 4096L);
+        C.rms(512L, 4096L);
+        C.rms(512L, 2560L);
+        C.rms(4096L, 4096L);
+    }
+}

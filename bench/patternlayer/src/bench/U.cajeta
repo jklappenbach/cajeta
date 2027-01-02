@@ -1,0 +1,74 @@
+package bench;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.nn.Conv;
+import dev.cajeta.ml.kernels.pattern.ConvPlan;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.Window;
+
+/** kernel-patterns 9e.3.1 (G2): `Patterns.conv<Stable>` against `nn/Conv` on the callers' and the backbones' shapes, median us, interleaved. */
+public class U {
+    static #KernelBuffer<float32> buf(int64 n, int64 seed) {
+        float32[] h #= heap float32[n];
+        int64 i = 0L;
+        while (i < n) { h[i] = (float32) (((i + seed) * 7919L) % 2001L - 1000L) * 0.001f; i = i + 1L; }
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        b.upload(h);
+        return #b;
+    }
+
+    static void one(String what, int64 n, int64 c, int64 oc, int64 groups, int64 h, int64 wd, int32 k, int32 st, int32 pd) {
+        Window g #= Window.of(k, k);
+        g.stride(st, st);
+        g.pad(pd, pd);
+        int64 oh = g.outH(h);
+        int64 ow = g.outW(wd);
+        KernelBuffer<float32> x #= U.buf(n * c * h * wd, 1L);
+        KernelBuffer<float32> w #= U.buf(oc * (c / groups) * (int64) (k * k), 2L);
+        KernelBuffer<float32> b #= U.buf(oc, 3L);
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (n * oc * oh * ow));
+        ConvPlan<float32> p #= Patterns.conv<Stable>(g, c, oc, groups);
+        KernelStream s #= KernelStream.current();
+        int64[] tp = heap int64[9];
+        int64[] tn = heap int64[9];
+        int32 it = 0 - 2;
+        while (it < 9) {
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            p.forward(s, y, x, w, b, n, h, wd);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            if (groups == 1L) { Conv.forward<float32>(y, x, w, b, n, c, h, wd, oc, (int64) k, (int64) k, oh, ow, st, pd); }
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { tp[it] = t1 - t0; tn[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 a = A.med(tp) / 1000L;
+        int64 r = A.med(tn) / 1000L;
+        String k2 #= p.kernel();
+        if (groups == 1L) {
+            System.stdout.println("conv\t" + what + "\tpattern " + a + " us\tnn " + r + " us\tratio " + (float32) a / (float32) r + "\t" + k2);
+        } else {
+            System.stdout.println("conv\t" + what + "\tpattern " + a + " us\tnn -\t" + k2);
+        }
+    }
+
+    public static void main() {
+        U.one("3x3 64->64 32x32 n32", 32L, 64L, 64L, 1L, 32L, 32L, 3, 1, 1);
+        U.one("5x5 32->64 28x28 n32", 32L, 32L, 64L, 1L, 28L, 28L, 5, 1, 2);
+        U.one("1x1 256->64 32x32 n8", 8L, 256L, 64L, 1L, 32L, 32L, 1, 1, 0);
+        U.one("1x1 256->64 56x56 n8", 8L, 256L, 64L, 1L, 56L, 56L, 1, 1, 0);
+        U.one("1x1 64->256 56x56 n8", 8L, 64L, 256L, 1L, 56L, 56L, 1, 1, 0);
+        U.one("1x1 512->2048 7x7 n8", 8L, 512L, 2048L, 1L, 7L, 7L, 1, 1, 0);
+        U.one("1x1 256->64 32x32 n1", 1L, 256L, 64L, 1L, 32L, 32L, 1, 1, 0);
+        U.one("patch 16/16 3->768 224x224 n8", 8L, 3L, 768L, 1L, 224L, 224L, 16, 16, 0);
+        U.one("7x7/2 3->64 224x224 n8", 8L, 3L, 64L, 1L, 224L, 224L, 7, 2, 3);
+        U.one("dw 3x3 128 56x56 n8", 8L, 128L, 128L, 128L, 56L, 56L, 3, 1, 1);
+    }
+}

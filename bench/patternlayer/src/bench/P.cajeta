@@ -1,0 +1,215 @@
+package bench;
+
+import cajeta.lang.Math;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.gemm.PackQ8K;
+import dev.cajeta.ml.kernels.pattern.At;
+import dev.cajeta.ml.kernels.pattern.Decoder;
+import dev.cajeta.ml.kernels.pattern.Free;
+import dev.cajeta.ml.kernels.pattern.Glu;
+import dev.cajeta.ml.kernels.pattern.Heads;
+import dev.cajeta.ml.kernels.pattern.KvCache;
+import dev.cajeta.ml.kernels.pattern.Layer;
+import dev.cajeta.ml.kernels.pattern.LayerPlan;
+import dev.cajeta.ml.kernels.pattern.Norm;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Rotary;
+import dev.cajeta.ml.kernels.pattern.Weight;
+import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.quant.Q6kBlock;
+
+/** kernel-patterns 9i: one decoder layer under Free at Llama 3.1 8B and Gemma 3 4B shapes, Q4_K_M's two layer mixes, prefill of 512 rows only, for a profiler. */
+public class P {
+    /** `bytes` of random block data with each block's float16 scales at `d0` and `d1` (-1 for none) set small. */
+    static #int8[] blocks(int64 n, int64 per, int64 d0, int64 d1, int64 seed) {
+        int8[] raw #= heap int8[n * per];
+        int64 s = seed;
+        int64 i = 0L;
+        while (i < n * per) {
+            s = (s * 1103515245L + 12345L) % 2147483648L;
+            raw[i] = (int8) ((s >> 16) % 256L);
+            i = i + 1L;
+        }
+        int64 b = 0L;
+        while (b < n) {
+            raw[b * per + d0 + 1L] = (int8) 20;
+            if (d1 >= 0L) { raw[b * per + d1 + 1L] = (int8) 18; }
+            b = b + 1L;
+        }
+        return #raw;
+    }
+
+    /** A Q4_K or Q6_K weight of `rows` by `cols` on the device, loaded for `Free`. */
+    static #Weight weight(boolean six, int64 rows, int64 cols, int64 seed) {
+        int64 n = rows * cols / 256L;
+        if (six) {
+            int8[] f #= L.blocks(n, 210L, 208L, -1L, seed);
+            return Weight.blocks<Q6kBlock, Free>(f, 0L, rows, cols);
+        }
+        int8[] f #= L.blocks(n, 144L, 0L, 2L, seed);
+        return Weight.blocks<Q4kBlock, Free>(f, 0L, rows, cols);
+    }
+
+    static #KernelBuffer<float32> ones(int64 n) {
+        float32[] h #= heap float32[n];
+        int64 i = 0L;
+        while (i < n) { h[i] = 1.0f + (float32) (i % 7L) * 0.01f; i = i + 1L; }
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        b.upload(h);
+        return #b;
+    }
+
+    /** One layer variant (`six`: v and down as Q6_K) of `d`: prefill of 512 rows and decode at 512 on, medians in us. */
+    static void variant(String what, Decoder d, boolean six, int64[] out) {
+        int64 h = (int64) d.hidden;
+        int64 f = (int64) d.ffn;
+        int64 qd = (int64) (d.nH * d.hd);
+        int64 kvd = (int64) (d.nKv * d.hd);
+        Weight[] wq = heap Weight[8];
+        Weight[] wk = heap Weight[8];
+        Weight[] wv = heap Weight[8];
+        Weight[] wo = heap Weight[8];
+        Weight[] wg = heap Weight[8];
+        Weight[] wu = heap Weight[8];
+        Weight[] wd = heap Weight[8];
+        int32 n = 0;
+        while (n < 8) {
+            int64 sd = (int64) n * 16L;
+            wq[n] #= L.weight(false, qd, h, sd + 1L);
+            wk[n] #= L.weight(false, kvd, h, sd + 2L);
+            wv[n] #= L.weight(six, kvd, h, sd + 3L);
+            wo[n] #= L.weight(false, h, qd, sd + 4L);
+            wg[n] #= L.weight(false, f, h, sd + 5L);
+            wu[n] #= L.weight(false, f, h, sd + 6L);
+            wd[n] #= L.weight(six, h, f, sd + 7L);
+            n = n + 1;
+        }
+        KernelBuffer<float32> an #= L.ones(h);
+        KernelBuffer<float32> fn #= L.ones(h);
+        KernelBuffer<float32> qn #= L.ones((int64) d.hd);
+        KernelBuffer<float32> kn #= L.ones((int64) d.hd);
+        KernelBuffer<float32> pa #= L.ones(h);
+        KernelBuffer<float32> pf #= L.ones(h);
+        Layer[] ls = heap Layer[8];
+        n = 0;
+        while (n < 8) {
+            ls[n] #= Layer.of(an, fn, wq[n], wk[n], wv[n], wo[n], wg[n], wu[n], wd[n]);
+            ls[n].qkNorm(qn, kn);
+            ls[n].fourNorm(pa, pf);
+            n = n + 1;
+        }
+        int64 cap = 1024L;
+        float16[] zh #= heap float16[cap * kvd];
+        KernelBuffer<float16>[] kc = heap KernelBuffer<float16>[8];
+        KernelBuffer<float16>[] vc = heap KernelBuffer<float16>[8];
+        n = 0;
+        while (n < 8) {
+            KernelBuffer<float16> kb = heap KernelBuffer<float16>((uint64) (cap * kvd));
+            KernelBuffer<float16> vb = heap KernelBuffer<float16>((uint64) (cap * kvd));
+            kb.upload(zh);
+            vb.upload(zh);
+            kc[n] #= kb;
+            vc[n] #= vb;
+            n = n + 1;
+        }
+        int32[] tab #= heap int32[16];
+        int32 i = 0;
+        while (i < 16) { tab[i] = (i * 5 + 3) % 16; i = i + 1; }
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) 16L);
+        pt.upload(tab);
+        KvCache[] c = heap KvCache[8];
+        n = 0;
+        while (n < 8) {
+            c[n] #= KvCache.of(kc[n], vc[n], pt);
+            n = n + 1;
+        }
+        float32[] xh #= heap float32[512L * h];
+        int64 e = 0L;
+        while (e < 512L * h) { xh[e] = (float32) ((e * 31L) % 2001L - 1000L) * 0.001f; e = e + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (512L * h));
+        KernelBuffer<float32> x1 = heap KernelBuffer<float32>((uint64) h);
+        LayerPlan p #= Patterns.decoderLayer<Free>(d);
+        KernelStream s #= KernelStream.current();
+        At pre #= At.from(0, 0, 512);
+        int64[] tp = heap int64[15];
+        int32 it = 0 - 2;
+        while (it < 15) {
+            x.upload(xh);
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            p.run(s, x, ls[0], c[0], pre);
+            s.sync();
+            if (it >= 0) { tp[it] = Clock.nanoTime() - t0; }
+            it = it + 1;
+        }
+        out[0] = A.med(tp) / 1000L;
+        out[1] = 0L;
+        System.stdout.println("row\t" + what + "\tprefill 512 us " + out[0] + "\tdecode us " + out[1]);
+        System.stdout.println(p.steps());
+    }
+
+    /** The Q6_K head's decode mat-vec of `rows` by `cols` for one token, packed first, median us. */
+    static void head(String name, int64 rows, int64 cols) {
+        Weight w #= L.weight(true, rows, cols, 9L);
+        float32[] xh #= heap float32[cols];
+        int64 i = 0L;
+        while (i < cols) { xh[i] = (float32) ((i * 31L) % 2001L - 1000L) * 0.001f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) cols);
+        x.upload(xh);
+        KernelBuffer<int8> xq = heap KernelBuffer<int8>((uint64) (cols / 256L * 320L));
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) rows);
+        KernelStream s #= KernelStream.current();
+        int64[] t = heap int64[31];
+        int32 it = 0 - 3;
+        while (it < 31) {
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            PackQ8K.rows(xq, x, 1L, cols);
+            w.run(s, y, x, xq, 1L);
+            s.sync();
+            if (it >= 0) { t[it] = Clock.nanoTime() - t0; }
+            it = it + 1;
+        }
+        System.stdout.println("row\t" + name + " head Q6_K " + rows + "x" + cols + "\tdecode us " + (A.med(t) / 1000L) + "\t" + w.kernel());
+    }
+
+    static void model(String name, Decoder d) {
+        int64[] a = heap int64[2];
+        int64[] b = heap int64[2];
+        P.variant(name + " v,down Q6_K", d, true, a);
+        P.variant(name + " all Q4_K", d, false, b);
+        System.stdout.println("row\t" + name + " layer mean\tprefill 512 us " + ((a[0] + b[0]) / 2L) + "\tdecode us " + ((a[1] + b[1]) / 2L));
+    }
+
+    public static void main() {
+        float32[] ih #= heap float32[128];
+        int64 j = 0L;
+        while (j < 128L) { ih[j] = (float32) Math.pow(500000.0, 0.0 - 2.0 * (float64) j / 128.0); j = j + 1L; }
+        KernelBuffer<float32> inv8 = heap KernelBuffer<float32>((uint64) 64L);
+        inv8.upload(ih, 64L);
+        float32[] gh #= heap float32[128];
+        j = 0L;
+        while (j < 128L) { gh[j] = (float32) Math.pow(10000.0, 0.0 - 2.0 * (float64) j / 256.0); j = j + 1L; }
+        KernelBuffer<float32> inv4 = heap KernelBuffer<float32>((uint64) 128L);
+        inv4.upload(gh);
+        Rotary r8 #= Rotary.of(inv8);
+        Rotary r4 #= Rotary.of(inv4);
+        Heads h8 #= Heads.of(32, 8, 128, 0.0883883f);
+        Decoder llama #= Decoder.of(h8, 4096, 14336);
+        llama.rope(r8);
+        P.model("llama 8B", llama);
+        Heads h4 #= Heads.of(8, 4, 256, 0.0625f);
+        Decoder gemma #= Decoder.of(h4, 2560, 10240);
+        gemma.rope(r4);
+        gemma.norm(0.000001f, Norm.ZERO_CENTERED);
+        gemma.fourNorm();
+        gemma.qkNorm();
+        gemma.window(1024);
+        gemma.ffn(Glu.GELU_TANH);
+        P.model("gemma3 4B", gemma);
+    }
+}

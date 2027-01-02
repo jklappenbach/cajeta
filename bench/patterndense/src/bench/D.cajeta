@@ -1,0 +1,104 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Copy;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.gemm.dense.Across;
+import dev.cajeta.ml.kernels.gemm.dense.Along;
+import dev.cajeta.ml.kernels.gemm.dense.DenseTile128;
+import dev.cajeta.ml.kernels.pattern.piece.Plain;
+
+/** kernel-patterns 10a (G2): the templated wide tile, as stored and with either operand read transposed in place, against the hand tile. */
+public class D {
+    static final int32 REPS = 30;
+
+    static int64 med(int64[] t) {
+        int32 n = (int32) t.count();
+        int32 i = 1;
+        while (i < n) {
+            int64 v = t[i];
+            int32 j = i - 1;
+            while (j >= 0 && t[j] > v) { t[j + 1] = t[j]; j = j - 1; }
+            t[j + 1] = v;
+            i = i + 1;
+        }
+        return t[n / 2];
+    }
+
+    static #KernelBuffer<float32> filled(int64 n, int64 seed) {
+        float32[] h = heap float32[n];
+        int64 i = 0L;
+        while (i < n) { h[i] = (float32) (((i + seed) * 7919L) % 2003L - 1001L) * 0.003f; i = i + 1L; }
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        b.upload(h);
+        return #b;
+    }
+
+    /** One shape: `c` (m x n) from `a` (m x k) and `b` (k x n); the transposed operands hold other values of the same size. */
+    static void shape(int64 m, int64 n, int64 k) {
+        KernelBuffer<float32> a #= D.filled(m * k, 3L);
+        KernelBuffer<float32> b #= D.filled(k * n, 11L);
+        KernelBuffer<float32> c = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> unused = heap KernelBuffer<float32>((uint64) 1L);
+        KernelBuffer<float32> bt = heap KernelBuffer<float32>((uint64) (k * n));
+        int64[] dims = [k, n];
+        int64[] from = [1L, k];
+        int64[] to = [n, 1L];
+        Plain none = null;
+        DenseTile128<Along, Across, Plain, float32> nn = heap DenseTile128<Along, Across, Plain, float32>();
+        DenseTile128<Along, Along, Plain, float32> nt = heap DenseTile128<Along, Along, Plain, float32>();
+        DenseTile128<Across, Across, Plain, float32> tn = heap DenseTile128<Across, Across, Plain, float32>();
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[D.REPS];
+        int64[] tp = heap int64[D.REPS];
+        int64[] tr = heap int64[D.REPS];
+        int64[] tl = heap int64[D.REPS];
+        int64[] t2nd = heap int64[D.REPS];
+        int64[] tc = heap int64[D.REPS];
+        int32 it = 0 - 5;
+        while (it < D.REPS) {
+            int64 t0 = Clock.nanoTime();
+            nn.runOn(s, c, a, b, m, n, k, unused, none);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            Gemm.tiled128Rolled<float32>(c, a, b, m, n, k);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            nt.runOn(s, c, a, b, m, n, k, unused, none);
+            s.sync();
+            int64 t3 = Clock.nanoTime();
+            tn.runOn(s, c, a, b, m, n, k, unused, none);
+            s.sync();
+            int64 t4 = Clock.nanoTime();
+            Gemm.tiled128Rolled<float32>(c, a, b, m, n, k);
+            s.sync();
+            int64 t5 = Clock.nanoTime();
+            Copy.stridedInto<float32>(bt, b, dims, from, to, 0L, 0L);
+            nn.runOn(s, c, a, bt, m, n, k, unused, none);
+            s.sync();
+            int64 t6 = Clock.nanoTime();
+            if (it >= 0) { tp[it] = t1 - t0; th[it] = t2 - t1; tr[it] = t3 - t2; tl[it] = t4 - t3; t2nd[it] = t5 - t4; tc[it] = t6 - t5; }
+            it = it + 1;
+        }
+        int64 mh = D.med(th);
+        int64 mp = D.med(tp);
+        int64 mr = D.med(tr);
+        int64 ml = D.med(tl);
+        int64 m2 = D.med(t2nd);
+        int64 mc = D.med(tc);
+        System.stdout.println("row\t" + m + "x" + n + "x" + k + "\thand us " + (mh / 1000L) + "\ttile " + (mp * 1000L / mh)
+            + "\tright transposed " + (mr * 1000L / mh) + "\tleft transposed " + (ml * 1000L / mh) + "\thand again " + (m2 * 1000L / mh) + "\tcopy then tile " + (mc * 1000L / mh));
+    }
+
+    public static void main() {
+        D.shape(8192L, 2048L, 512L);
+        D.shape(8192L, 512L, 2048L);
+        D.shape(4096L, 1024L, 1024L);
+        D.shape(1024L, 4096L, 1024L);
+        D.shape(512L, 512L, 512L);
+        D.shape(2048L, 2048L, 768L);
+    }
+}

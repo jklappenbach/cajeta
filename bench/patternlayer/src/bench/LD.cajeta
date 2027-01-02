@@ -1,0 +1,24 @@
+package bench;
+
+import cajeta.lang.Math;
+import cajeta.xpu.KernelBuffer;
+import dev.cajeta.ml.kernels.pattern.Decoder;
+import dev.cajeta.ml.kernels.pattern.Heads;
+import dev.cajeta.ml.kernels.pattern.Rotary;
+
+/** Bench L's Llama 3.1 8B all-Q4_K layer alone, for a profile whose tail is the decode loop. */
+public class LD {
+    public static void main() {
+        float32[] ih #= heap float32[128];
+        int64 j = 0L;
+        while (j < 128L) { ih[j] = (float32) Math.pow(500000.0, 0.0 - 2.0 * (float64) j / 128.0); j = j + 1L; }
+        KernelBuffer<float32> inv8 = heap KernelBuffer<float32>((uint64) 64L);
+        inv8.upload(ih, 64L);
+        Rotary r8 #= Rotary.of(inv8);
+        Heads h8 #= Heads.of(32, 8, 128, 0.0883883f);
+        Decoder llama #= Decoder.of(h8, 4096, 14336);
+        llama.rope(r8);
+        int64[] a = heap int64[2];
+        L.variant("llama 8B v,down Q6_K", llama, true, a);
+    }
+}

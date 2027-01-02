@@ -1,0 +1,292 @@
+package bench;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.pattern.Tally;
+import dev.cajeta.ml.kernels.pattern.Binned;
+import dev.cajeta.ml.kernels.pattern.Gather;
+import dev.cajeta.ml.kernels.pattern.MovePlan;
+import dev.cajeta.ml.kernels.pattern.OneWriter;
+import dev.cajeta.ml.kernels.pattern.PickPlan;
+import dev.cajeta.ml.kernels.pattern.PrefixPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.Scan;
+import dev.cajeta.ml.kernels.pattern.Scatter;
+import dev.cajeta.ml.kernels.pattern.Select;
+import dev.cajeta.ml.kernels.pattern.SplitPlan;
+import dev.cajeta.ml.kernels.pattern.Stored;
+import dev.cajeta.ml.kernels.pattern.Top;
+import dev.cajeta.ml.kernels.pattern.piece.Descending;
+import dev.cajeta.ml.kernels.pattern.piece.One;
+import dev.cajeta.ml.kernels.pattern.piece.Pass;
+import dev.cajeta.ml.kernels.pattern.piece.Positive;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+
+/** kernel-patterns 6.3.1 (G2): the move, scan and select patterns against their hand kernels, interleaved on one buffer. */
+public class M {
+    static final int64 N = 4194304L;
+    static final int32 REPS = 30;
+
+    static int64 med(int64[] t) {
+        int32 n = (int32) t.count();
+        int32 i = 1;
+        while (i < n) {
+            int64 v = t[i];
+            int32 j = i - 1;
+            while (j >= 0 && t[j] > v) { t[j + 1] = t[j]; j = j - 1; }
+            t[j + 1] = v;
+            i = i + 1;
+        }
+        return t[n / 2];
+    }
+
+    static void gather(KernelBuffer<float32> x, KernelBuffer<int32> idx, int64 n) {
+        KernelStream s #= KernelStream.current();
+        Gather<Stored, float32> op = heap Gather<Stored, float32>();
+        MovePlan<float32, float32> p #= op.prepare();
+        p.bind(Stored.of(idx));
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        int64[] th = heap int64[M.REPS];
+        int64[] tp = heap int64[M.REPS];
+        int32 it = 0 - 5;
+        while (it < M.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.gather(a, x, idx, n);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, b, x, n);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = M.med(th);
+        int64 mp = M.med(tp);
+        System.stdout.println("row\t" + "gather " + n + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void scatter(KernelBuffer<float32> x, KernelBuffer<int32> idx, int64 n) {
+        KernelStream s #= KernelStream.current();
+        Scatter<Stored, OneWriter, float32> op = heap Scatter<Stored, OneWriter, float32>();
+        MovePlan<float32, float32> p #= op.prepare();
+        p.bind(Stored.of(idx));
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        int64[] th = heap int64[M.REPS];
+        int64[] tp = heap int64[M.REPS];
+        int32 it = 0 - 5;
+        while (it < M.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.scatter(a, x, idx, n);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, b, x, n);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = M.med(th);
+        int64 mp = M.med(tp);
+        System.stdout.println("row\t" + "scatter " + n + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void scatterAdd(KernelBuffer<int32> x, KernelBuffer<int32> idx, int64 n, int64 bins) {
+        KernelStream s #= KernelStream.current();
+        Tally<Stored, Pass, int32, int32> op = heap Tally<Stored, Pass, int32, int32>();
+        MovePlan<int32, int32> p #= op.prepare();
+        p.bind(Stored.of(idx, (uint32) bins));
+        KernelBuffer<int32> a = heap KernelBuffer<int32>((uint64) bins);
+        KernelBuffer<int32> b = heap KernelBuffer<int32>((uint64) bins);
+        int64[] th = heap int64[M.REPS];
+        int64[] tp = heap int64[M.REPS];
+        int32 it = 0 - 5;
+        while (it < M.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.scatterAdd(a, x, idx, n);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, b, x, n);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = M.med(th);
+        int64 mp = M.med(tp);
+        System.stdout.println("row\t" + "scatterAdd " + n + " into " + bins + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void scan(KernelBuffer<float32> x, int64 segLen, int64 segments) {
+        KernelStream s #= KernelStream.current();
+        Scan<Sum, Rows, float32, float32> op = heap Scan<Sum, Rows, float32, float32>();
+        PrefixPlan<float32, float32> p #= op.prepare();
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) (segLen * segments));
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) (segLen * segments));
+        int64[] th = heap int64[M.REPS];
+        int64[] tp = heap int64[M.REPS];
+        int32 it = 0 - 5;
+        while (it < M.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.scan(a, x, segLen, segments);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, b, x, segLen, segments, true);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = M.med(th);
+        int64 mp = M.med(tp);
+        System.stdout.println("row\t" + "scan " + segLen + "x" + segments + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void select(KernelBuffer<float32> x, KernelBuffer<int32> flags, int64 segLen, int64 segments) {
+        KernelStream s #= KernelStream.current();
+        Select<Positive, Rows, float32> op = heap Select<Positive, Rows, float32>();
+        SplitPlan<float32> p #= op.prepare();
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) (segLen * segments));
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) (segLen * segments));
+        KernelBuffer<int32> ca = heap KernelBuffer<int32>((uint64) segments);
+        KernelBuffer<int32> cb = heap KernelBuffer<int32>((uint64) segments);
+        int64[] th = heap int64[M.REPS];
+        int64[] tp = heap int64[M.REPS];
+        int32 it = 0 - 5;
+        while (it < M.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.partition(a, ca, x, flags, segLen, segments);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, b, cb, x, segLen, segments);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = M.med(th);
+        int64 mp = M.med(tp);
+        System.stdout.println("row\t" + "select " + segLen + "x" + segments + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void top(KernelBuffer<float32> x, int64 rows, int64 cols, int64 k) {
+        KernelStream s #= KernelStream.current();
+        Top<Descending, Rows, float32> op = heap Top<Descending, Rows, float32>();
+        PickPlan<float32> p #= op.prepare();
+        KernelBuffer<int32> a = heap KernelBuffer<int32>((uint64) (rows * k));
+        KernelBuffer<int32> b = heap KernelBuffer<int32>((uint64) (rows * k));
+        int64[] th = heap int64[M.REPS];
+        int64[] tp = heap int64[M.REPS];
+        int32 it = 0 - 5;
+        while (it < M.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.topk(a, x, rows, cols, k);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, b, x, rows, cols, k);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = M.med(th);
+        int64 mp = M.med(tp);
+        System.stdout.println("row\t" + "top" + k + " " + rows + "x" + cols + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void hist(KernelBuffer<int32> bins, int64 segLen, int64 segments, int64 nbins) {
+        KernelStream s #= KernelStream.current();
+        Tally<Binned, One, int32, int64> op = heap Tally<Binned, One, int32, int64>();
+        MovePlan<int32, int64> p #= op.prepare();
+        p.bind(Binned.of(bins, (uint32) segLen, (uint32) nbins));
+        KernelBuffer<int64> a = heap KernelBuffer<int64>((uint64) (segments * nbins));
+        KernelBuffer<int64> b = heap KernelBuffer<int64>((uint64) (segments * nbins));
+        int64[] th = heap int64[M.REPS];
+        int64[] tp = heap int64[M.REPS];
+        int32 it = 0 - 5;
+        while (it < M.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.histGlobal(a, bins, segLen, segments, nbins);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            Hand.zero(b, segments * nbins);
+            p.run(s, b, bins, segLen * segments);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = M.med(th);
+        int64 mp = M.med(tp);
+        System.stdout.println("row\t" + "hist global " + segLen + "x" + segments + " bins " + nbins + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void histTuned(KernelBuffer<int32> bins, int64 segLen, int64 segments, int64 nbins) {
+        KernelStream s #= KernelStream.current();
+        Tally<Binned, One, int32, int64> op = heap Tally<Binned, One, int32, int64>();
+        MovePlan<int32, int64> p #= op.prepare();
+        p.bind(Binned.of(bins, (uint32) segLen, (uint32) nbins));
+        KernelBuffer<int64> a = heap KernelBuffer<int64>((uint64) (segments * nbins));
+        KernelBuffer<int64> b = heap KernelBuffer<int64>((uint64) (segments * nbins));
+        int64[] th = heap int64[M.REPS];
+        int64[] tp = heap int64[M.REPS];
+        int32 it = 0 - 5;
+        while (it < M.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.histTuned(a, bins, segLen, segments, nbins, "/tmp/patternmove-tune");
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            Hand.zero(b, segments * nbins);
+            p.run(s, b, bins, segLen * segments);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = M.med(th);
+        int64 mp = M.med(tp);
+        System.stdout.println("row\t" + "hist tuned " + segLen + "x" + segments + " bins " + nbins + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    public static void main() {
+        float32[] src = heap float32[M.N];
+        int32[] perm = heap int32[M.N];
+        int32[] bin = heap int32[M.N];
+        int32[] ints = heap int32[M.N];
+        int32[] flag = heap int32[M.N];
+        int64 i = 0L;
+        while (i < M.N) {
+            src[(int32) i] = (float32) ((i * 7919L) % 100003L - 50001L) * 0.00137f;
+            perm[(int32) i] = (int32) ((i * 2654435L + 12345L) % M.N);
+            bin[(int32) i] = (int32) ((i * 7919L + 3L) % 256L);
+            ints[(int32) i] = (int32) (i % 7L);
+            if (src[(int32) i] > 0.0f) { flag[(int32) i] = 1; }
+            i = i + 1L;
+        }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) M.N);
+        KernelBuffer<int32> idx = heap KernelBuffer<int32>((uint64) M.N);
+        KernelBuffer<int32> bins = heap KernelBuffer<int32>((uint64) M.N);
+        KernelBuffer<int32> xi = heap KernelBuffer<int32>((uint64) M.N);
+        KernelBuffer<int32> flags = heap KernelBuffer<int32>((uint64) M.N);
+        x.upload(src);
+        idx.upload(perm);
+        bins.upload(bin);
+        xi.upload(ints);
+        flags.upload(flag);
+        M.gather(x, idx, M.N);
+        M.scatter(x, idx, M.N);
+        M.scatterAdd(xi, bins, M.N, 256L);
+        M.scan(x, M.N, 1L);
+        M.scan(x, 4096L, 1024L);
+        M.select(x, flags, M.N, 1L);
+        M.select(x, flags, 4096L, 1024L);
+        M.top(x, 1024L, 4096L, 8L);
+        M.top(x, 64L, 32000L, 40L);
+        M.hist(bins, M.N, 1L, 256L);
+        M.hist(bins, 65536L, 64L, 256L);
+        M.histTuned(bins, M.N, 1L, 256L);
+        M.histTuned(bins, 65536L, 64L, 256L);
+    }
+}

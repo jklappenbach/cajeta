@@ -1,0 +1,150 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.attn.AttnDecodeRows;
+import dev.cajeta.ml.kernels.attn.AttnDecodeSeg;
+import dev.cajeta.ml.kernels.attn.AttnDecodeWave;
+import dev.cajeta.ml.kernels.attn.AttnPrefillRows;
+import dev.cajeta.ml.kernels.attn.AttnPrefillTile;
+import dev.cajeta.ml.kernels.pattern.AttendRange;
+import dev.cajeta.ml.kernels.pattern.AttentionPlan;
+import dev.cajeta.ml.kernels.pattern.Causal;
+import dev.cajeta.ml.kernels.pattern.Free;
+import dev.cajeta.ml.kernels.pattern.Heads;
+import dev.cajeta.ml.kernels.pattern.Span;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+
+/** kernel-patterns 9b.3.1 (G2): attention against the hand drivers, interleaved on the same buffers: decode's partials, decode with the join, and prefill. */
+public class B {
+    static final int32 REPS = 30;
+    static final int64 HD = 128L;
+    static final float32 SCALE = 0.0883883f;
+
+    static #AttentionPlan make(boolean free, Heads hs) {
+        if (free) { return Patterns.attend<Free>(hs); }
+        return Patterns.attend<Stable>(hs);
+    }
+
+    static void decode(int32 nKv, int32 group, int32 count, boolean joined,
+            KernelBuffer<float32> q, KernelBuffer<float16> k, KernelBuffer<float16> v, KernelBuffer<int32> pt) {
+        KernelStream s #= KernelStream.current();
+        int32 nH = nKv * group;
+        Heads hs #= Heads.of(nH, nKv, 128, B.SCALE);
+        AttentionPlan a #= Patterns.attend<Free>(hs);
+        a.cache(k, v, pt);
+        AttendRange range #= Span.of(1, 0, 0, count);
+        int32 splits = a.splitsFor(range);
+        KernelBuffer<float32> part2 = heap KernelBuffer<float32>((uint64) ((int64) nH * (int64) splits * (B.HD + 2L)));
+        KernelBuffer<float32> part = heap KernelBuffer<float32>((uint64) ((int64) nH * (int64) splits * (B.HD + 2L)));
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) ((int64) nH * B.HD));
+        boolean cpu = Device.kernelAvailable("AttnDecodeRows_128_decode");
+        AttnDecodeRows<128> rows = heap AttnDecodeRows<128>();
+        AttnDecodeWave<4, 4, 16, 4, 16> wave = heap AttnDecodeWave<4, 4, 16, 4, 16>();
+        int64[] th = heap int64[B.REPS];
+        int64[] tp = heap int64[B.REPS];
+        int32 it = 0 - 3;
+        while (it < B.REPS) {
+            int64 t0 = Clock.nanoTime();
+            if (cpu) { rows.runOn(s, part, q, k, v, pt, 0, nKv, group, count, 0, splits, B.SCALE); }
+            else if (group == 1) { AttnDecodeSeg.runOn(s, part, q, k, v, pt, 0, nH, count, 0, splits / 4, B.SCALE); }
+            else { wave.runOn(s, part, q, k, v, pt, 0, nKv, group, count, 0, splits, B.SCALE); }
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            if (joined) { a.run(s, out, q, range); }
+            else { a.runPartials(s, part2, q, range); }
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = A.med(th);
+        int64 mp = A.med(tp);
+        String kn #= a.kernelFor(range);
+        String what = "decode partials ";
+        if (joined) { what = "decode joined "; }
+        System.stdout.println("row\t" + what + nKv + "x" + group + " heads, " + count + " positions, " + splits + " splits (" + kn + ")\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void prefill(boolean free, int32 nKv, int32 group, int32 rows, int32 startPos,
+            KernelBuffer<float32> q, KernelBuffer<float16> k, KernelBuffer<float16> v, KernelBuffer<int32> pt) {
+        KernelStream s #= KernelStream.current();
+        int32 nH = nKv * group;
+        Heads hs #= Heads.of(nH, nKv, 128, B.SCALE);
+        AttentionPlan a #= B.make(free, hs);
+        a.cache(k, v, pt);
+        AttendRange range #= Causal.of(rows, 0, startPos, 0);
+        int64 qn = (int64) rows * (int64) nH * B.HD;
+        KernelBuffer<float32> oa = heap KernelBuffer<float32>((uint64) qn);
+        KernelBuffer<float32> ob = heap KernelBuffer<float32>((uint64) qn);
+        boolean cpu = Device.kernelUsable("AttnPrefillRows_128_prefill");
+        boolean tile = Device.kernelUsable("prefillTile128");
+        if (!cpu && !tile) { System.stdout.println("row\tprefill: no hand driver on this device\t0\t0\t0"); return; }
+        AttnPrefillRows<128> hand = heap AttnPrefillRows<128>();
+        int64[] th = heap int64[B.REPS];
+        int64[] tp = heap int64[B.REPS];
+        int32 it = 0 - 3;
+        while (it < B.REPS) {
+            int64 t0 = Clock.nanoTime();
+            if (cpu) { hand.runOn(s, oa, q, k, v, pt, 0, rows, nH, nKv, startPos, B.SCALE, 0, 8); }
+            else { AttnPrefillTile.run128On(s, oa, q, k, v, pt, 0, rows, nH, nKv, startPos, B.SCALE, 0); }
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            a.run(s, ob, q, range);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = A.med(th);
+        int64 mp = A.med(tp);
+        String kn #= a.kernelFor(range);
+        String mode = "prefill Stable ";
+        if (free) { mode = "prefill Free "; }
+        System.stdout.println("row\t" + mode + nKv + "x" + group + " heads, " + rows + " rows from " + startPos + " (" + kn + ")\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    public static void main() {
+        int64 pos = 4096L;
+        int64 kvMax = 32L * B.HD;
+        float16[] kh = heap float16[pos * kvMax];
+        float16[] vh = heap float16[pos * kvMax];
+        int64 i = 0L;
+        while (i < pos * kvMax) {
+            kh[i] = (float16) ((float32) ((i * 7919L) % 2001L - 1000L) * 0.001f);
+            vh[i] = (float16) ((float32) ((i * 104729L) % 2001L - 1000L) * 0.001f);
+            i = i + 1L;
+        }
+        int64 qn = 512L * 32L * B.HD;
+        float32[] qh = heap float32[qn];
+        i = 0L;
+        while (i < qn) { qh[i] = (float32) ((i * 31L) % 2001L - 1000L) * 0.003f; i = i + 1L; }
+        int32[] tab = heap int32[64];
+        i = 0L;
+        while (i < 64L) { tab[i] = (int32) ((i * 37L + 5L) % 64L); i = i + 1L; }
+        KernelBuffer<float16> k = heap KernelBuffer<float16>((uint64) (pos * kvMax));
+        KernelBuffer<float16> v = heap KernelBuffer<float16>((uint64) (pos * kvMax));
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) qn);
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) 64L);
+        k.upload(kh);
+        v.upload(vh);
+        q.upload(qh);
+        pt.upload(tab);
+        B.decode(8, 4, 4096, false, q, k, v, pt);
+        B.decode(8, 4, 4096, true, q, k, v, pt);
+        B.decode(8, 4, 512, false, q, k, v, pt);
+        B.decode(8, 4, 512, true, q, k, v, pt);
+        B.decode(32, 1, 4096, false, q, k, v, pt);
+        B.decode(32, 1, 4096, true, q, k, v, pt);
+        B.prefill(true, 8, 4, 512, 0, q, k, v, pt);
+        B.prefill(true, 8, 4, 64, 2048, q, k, v, pt);
+        B.prefill(true, 8, 4, 16, 4000, q, k, v, pt);
+        B.prefill(false, 8, 4, 512, 0, q, k, v, pt);
+        B.prefill(false, 8, 4, 64, 2048, q, k, v, pt);
+        B.prefill(false, 8, 4, 16, 4000, q, k, v, pt);
+    }
+}

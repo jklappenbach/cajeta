@@ -1,0 +1,70 @@
+package bench;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.gemm.FusedPack;
+
+/** kernel-patterns 9i: the fused norm-and-pack and GLU-and-pack launches at 512 rows, median us and GB/s. */
+public class S {
+    static #KernelBuffer<float32> buf(int64 n) {
+        float32[] h #= heap float32[n];
+        int64 i = 0L;
+        while (i < n) { h[i] = (float32) ((i * 31L) % 2001L - 1000L) * 0.001f; i = i + 1L; }
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        b.upload(h);
+        return #b;
+    }
+
+    static void norm(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= S.buf(rows * cols);
+        KernelBuffer<float32> w #= S.buf(cols);
+        KernelBuffer<float32> o = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<int8> q = heap KernelBuffer<int8>((uint64) (rows * cols / 256L * 320L));
+        KernelStream s #= KernelStream.current();
+        int64[] t = heap int64[11];
+        int32 it = 0 - 2;
+        while (it < 11) {
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            int32 k = 0;
+            while (k < 10) { FusedPack.normPackOn(s, o, q, x, w, rows, cols, 0.00001f, 0); k = k + 1; }
+            s.sync();
+            if (it >= 0) { t[it] = (Clock.nanoTime() - t0) / 10L; }
+            it = it + 1;
+        }
+        int64 us = A.med(t) / 1000L;
+        int64 bytes = rows * cols * 8L + rows * cols / 256L * 320L;
+        System.stdout.println("fused\tnormPack " + rows + "x" + cols + "\t" + us + " us\t" + (bytes / (us * 1000L)) + " GB/s");
+    }
+
+    static void glu(int64 rows, int64 cols) {
+        KernelBuffer<float32> g #= S.buf(rows * cols);
+        KernelBuffer<float32> u #= S.buf(rows * cols);
+        KernelBuffer<int8> q = heap KernelBuffer<int8>((uint64) (rows * cols / 256L * 320L));
+        KernelStream s #= KernelStream.current();
+        int64[] t = heap int64[11];
+        int32 it = 0 - 2;
+        while (it < 11) {
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            int32 k = 0;
+            while (k < 10) { FusedPack.gluPackOn(s, g, q, g, u, rows * cols, false); k = k + 1; }
+            s.sync();
+            if (it >= 0) { t[it] = (Clock.nanoTime() - t0) / 10L; }
+            it = it + 1;
+        }
+        int64 us = A.med(t) / 1000L;
+        int64 bytes = rows * cols * 12L + rows * cols / 256L * 320L;
+        System.stdout.println("fused\tgluPack " + rows + "x" + cols + "\t" + us + " us\t" + (bytes / (us * 1000L)) + " GB/s");
+    }
+
+    public static void main() {
+        S.norm(512L, 4096L);
+        S.norm(512L, 2560L);
+        S.glu(512L, 14336L);
+        S.glu(512L, 10240L);
+    }
+}

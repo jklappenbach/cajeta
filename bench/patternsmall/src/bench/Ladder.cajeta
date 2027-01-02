@@ -1,0 +1,66 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.pattern.Product;
+import dev.cajeta.ml.kernels.pattern.ProductPlan;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBias;
+import dev.cajeta.ml.kernels.pattern.piece.Plain;
+
+/** kernel-patterns 10a.3.1: what a column bias costs the wide tile. Medians in us: hand bias, plan plain, plan bias, load only, add only. */
+public class Ladder {
+    static final int32 REPS = 40;
+
+    static void shape(int64 m, int64 n, int64 k, ProductPlan<float32> plain, ProductPlan<float32> biased, ProductPlan<float32> loads, ProductPlan<float32> adds) {
+        KernelBuffer<float32> a #= Sm.filled(m * k, 3L);
+        KernelBuffer<float32> b #= Sm.filled(k * n, 11L);
+        KernelBuffer<float32> bias #= Sm.filled(n, 17L);
+        KernelBuffer<float32> c = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelStream s #= KernelStream.current();
+        int64[] t0s = heap int64[Ladder.REPS];
+        int64[] t1s = heap int64[Ladder.REPS];
+        int64[] t2s = heap int64[Ladder.REPS];
+        int64[] t3s = heap int64[Ladder.REPS];
+        int64[] t4s = heap int64[Ladder.REPS];
+        int32 it = 0 - 4;
+        while (it < Ladder.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Gemm.tiled128Bias<float32>(c, a, b, bias, m, n, k, 0);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            plain.run(s, c, a, b, m, n, k);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            biased.run(s, c, a, b, m, n, k, bias);
+            s.sync();
+            int64 t3 = Clock.nanoTime();
+            loads.run(s, c, a, b, m, n, k, bias);
+            s.sync();
+            int64 t4 = Clock.nanoTime();
+            adds.run(s, c, a, b, m, n, k);
+            s.sync();
+            int64 t5 = Clock.nanoTime();
+            if (it >= 0) { t0s[it] = t1 - t0; t1s[it] = t2 - t1; t2s[it] = t3 - t2; t3s[it] = t4 - t3; t4s[it] = t5 - t4; }
+            it = it + 1;
+        }
+        int64 q = 1000L;
+        System.stdout.println("row\t" + m + "x" + n + "x" + k + "\t" + (Sm.med(t0s) / q) + "\t" + (Sm.med(t1s) / q) + "\t" + (Sm.med(t2s) / q) + "\t" + (Sm.med(t3s) / q) + "\t" + (Sm.med(t4s) / q));
+    }
+
+    public static void main() {
+        Product<epilogue: Plain> f0 = heap Product<epilogue: Plain>();
+        ProductPlan<float32> plain #= f0.prepare();
+        Product<epilogue: ColumnBias> f1 = heap Product<epilogue: ColumnBias>();
+        ProductPlan<float32> biased #= f1.prepare();
+        Product<epilogue: LoadOnly> f2 = heap Product<epilogue: LoadOnly>();
+        ProductPlan<float32> loads #= f2.prepare();
+        Product<epilogue: AddConst> f3 = heap Product<epilogue: AddConst>();
+        ProductPlan<float32> adds #= f3.prepare();
+        Ladder.shape(8192L, 512L, 512L, plain, biased, loads, adds);
+        Ladder.shape(8192L, 2048L, 512L, plain, biased, loads, adds);
+        Ladder.shape(8192L, 512L, 2048L, plain, biased, loads, adds);
+    }
+}

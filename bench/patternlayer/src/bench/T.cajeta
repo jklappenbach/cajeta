@@ -1,0 +1,55 @@
+package bench;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.attn.AttnPrefillRows;
+
+/** kernel-patterns 9i: the cpu one-key prefill attention at Llama's shape, 512 rows, on inputs of a modest and of a large scale. */
+public class T {
+    static void one(float32 amp) {
+        int64 rows = 512L;
+        int64 nH = 32L;
+        int64 nKv = 8L;
+        int64 hd = 128L;
+        float32[] qh #= heap float32[rows * nH * hd];
+        int64 i = 0L;
+        while (i < qh.count()) { qh[i] = amp * (float32) ((i * 7919L) % 2001L - 1000L) * 0.001f; i = i + 1L; }
+        float16[] kh #= heap float16[1024L * nKv * hd];
+        i = 0L;
+        while (i < kh.count()) { kh[i] = (float16) (amp * (float32) ((i * 104729L) % 2001L - 1000L) * 0.001f); i = i + 1L; }
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) qh.count());
+        q.upload(qh);
+        KernelBuffer<float16> k = heap KernelBuffer<float16>((uint64) kh.count());
+        k.upload(kh);
+        KernelBuffer<float16> v = heap KernelBuffer<float16>((uint64) kh.count());
+        v.upload(kh);
+        int32[] tab #= heap int32[16];
+        int32 j = 0;
+        while (j < 16) { tab[j] = j; j = j + 1; }
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) 16L);
+        pt.upload(tab);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) qh.count());
+        AttnPrefillRows<128> a = heap AttnPrefillRows<128>();
+        KernelStream s #= KernelStream.current();
+        int64[] tm = heap int64[7];
+        int32 it = 0 - 1;
+        while (it < 7) {
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            a.runOn(s, out, q, k, v, pt, 0, 512, 32, 8, 0, 0.0883883f, 0, 8);
+            s.sync();
+            if (it >= 0) { tm[it] = Clock.nanoTime() - t0; }
+            it = it + 1;
+        }
+        System.stdout.println("attn\tamp " + amp + "\t" + (A.med(tm) / 1000L) + " us");
+    }
+
+    public static void main() {
+        T.one(1.0f);
+        T.one(10.0f);
+        T.one(100.0f);
+    }
+}

@@ -1,0 +1,44 @@
+package bench;
+import cajeta.lang.System;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.nn.Loss;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+
+/** A loop of small launches for a host profile: hand() then chain(), the cross-entropy VJP at 64x10. */
+public class Lt {
+    static void loop(boolean hand) {
+        KernelBuffer<float32> x #= Sm.filled(640L, 3L);
+        KernelBuffer<float32> cr #= Sm.filled(64L, 13L);
+        KernelBuffer<float32> tg #= Sm.filled(64L, 5L);
+        KernelBuffer<float32> one #= Sm.filled(1L, 5L);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) 640L);
+        KernelStream s #= KernelStream.current();
+        int32 i = 0;
+        while (i < 600000) {
+            if (hand) { Loss.nllBackward<float32>(h, x, cr, tg, one, 64L, 10L); } else { Patterns.crossEntropyBack(s, h, x, cr, tg, one, 64L, 10L); }
+            s.sync();
+            i = i + 1;
+        }
+    }
+
+    public static void hand() { Lt.loop(true); }
+
+    public static void chain() { Lt.loop(false); }
+
+    static void means(boolean hand) {
+        KernelBuffer<float32> x #= Sm.filled(65536L, 3L);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) 1L);
+        KernelStream s #= KernelStream.current();
+        int32 i = 0;
+        while (i < 100000) {
+            if (hand) { Loss.meanOf<float32>(h, x, 65536L); } else { Patterns.meanOf(s, h, x, 65536L); }
+            s.sync();
+            i = i + 1;
+        }
+    }
+
+    public static void meanHand() { Lt.means(true); }
+
+    public static void meanChain() { Lt.means(false); }
+}

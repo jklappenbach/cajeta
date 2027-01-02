@@ -1,0 +1,414 @@
+package bench;
+
+import cajeta.lang.Math;
+import cajeta.xpu.Barrier;
+import cajeta.xpu.GroupOp;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import cajeta.xpu.KernelThread;
+import cajeta.xpu.Shared;
+import cajeta.xpu.Vector;
+import cajeta.xpu.Workgroup;
+import dev.cajeta.ml.kernels.attn.PagedRows;
+
+/** llm's prep kernels (cajeta-llm 0.1.9, AttnKernel and Prim), copied as the hand side of kernel-patterns 9d.3.1. */
+public class LlmPrep {
+    public LlmPrep() { return; }
+
+    @Kernel @Wave(width = 32)
+    public static void qkPrepKernel(KernelBuffer<float32> q,
+            KernelBuffer<float32> k, KernelBuffer<float32> v,
+            KernelBuffer<float16> kPool, KernelBuffer<float16> vPool,
+            KernelBuffer<float32> qw, KernelBuffer<float32> kw,
+            KernelBuffer<float32> invFreq, uint32 nH, uint32 nKv,
+            uint32 hd, uint32 norm, float32 eps, int32 form,
+            uint32 row, float32 pos) {
+        uint32 lane = KernelThread.x();
+        uint32 head = Workgroup.x();
+        if (head >= nH + nKv) { return; }
+        boolean isQ = head < nH;
+        uint32 kh = head - nH;
+        uint32 base = 0;
+        if (isQ) { base = head * hd; } else { base = kh * hd; }
+        uint32 half = hd / 2;
+        if (norm != 0) {
+            float32 ss = 0.0f;
+            uint32 i = lane;
+            while (i < hd) {
+                float32 x = 0.0f;
+                if (isQ) { x = q[(int64) (base + i)]; }
+                else { x = k[(int64) (base + i)]; }
+                ss = ss + x * x;
+                i = i + 128;
+            }
+            float32 tot = Workgroup.reduce(GroupOp.Add, ss);
+            float32 scale = 1.0f
+                / Math.sqrt(tot / (float32) hd + eps);
+            uint32 j = lane;
+            while (j < hd) {
+                float32 wi = 0.0f;
+                if (isQ) { wi = qw[(int64) j]; } else { wi = kw[(int64) j]; }
+                if (form == 1) { wi = 1.0f + wi; }
+                if (isQ) {
+                    q[(int64) (base + j)] = q[(int64) (base + j)]
+                        * scale * wi;
+                } else {
+                    k[(int64) (base + j)] = k[(int64) (base + j)]
+                        * scale * wi;
+                }
+                j = j + 128;
+            }
+            Barrier.workgroup();
+        }
+        // RoPE: thread d < half owns the pair.
+        uint32 d = lane;
+        while (d < half) {
+            float32 ang = pos * invFreq[(int64) d];
+            float32 c = Math.cos(ang);
+            float32 sn = Math.sin(ang);
+            float32 a = 0.0f;
+            float32 b = 0.0f;
+            if (isQ) {
+                a = q[(int64) (base + d)];
+                b = q[(int64) (base + d + half)];
+                q[(int64) (base + d)] = a * c - b * sn;
+                q[(int64) (base + d + half)] = a * sn + b * c;
+            } else {
+                a = k[(int64) (base + d)];
+                b = k[(int64) (base + d + half)];
+                float32 ra = a * c - b * sn;
+                float32 rb = a * sn + b * c;
+                k[(int64) (base + d)] = ra;
+                k[(int64) (base + d + half)] = rb;
+                uint32 o = row * (nKv * hd) + base;
+                kPool[(int64) (o + d)] = (float16) ra;
+                kPool[(int64) (o + d + half)] = (float16) rb;
+            }
+            d = d + 128;
+        }
+        if (!isQ) {
+            uint32 o2 = row * (nKv * hd) + base;
+            uint32 e = lane;
+            while (e < hd) {
+                vPool[(int64) (o2 + e)] = (float16) v[(int64) (base + e)];
+                e = e + 128;
+            }
+        }
+    }
+
+    @Device
+    static float32 cpuSq16(KernelBuffer<float32> x, int64 b) {
+        float32 a0 = x[b + 0L] * x[b + 0L] + x[b + 1L] * x[b + 1L];
+        float32 a1 = x[b + 2L] * x[b + 2L] + x[b + 3L] * x[b + 3L];
+        float32 a2 = x[b + 4L] * x[b + 4L] + x[b + 5L] * x[b + 5L];
+        float32 a3 = x[b + 6L] * x[b + 6L] + x[b + 7L] * x[b + 7L];
+        float32 a4 = x[b + 8L] * x[b + 8L] + x[b + 9L] * x[b + 9L];
+        float32 a5 = x[b + 10L] * x[b + 10L] + x[b + 11L] * x[b + 11L];
+        float32 a6 = x[b + 12L] * x[b + 12L] + x[b + 13L] * x[b + 13L];
+        float32 a7 = x[b + 14L] * x[b + 14L] + x[b + 15L] * x[b + 15L];
+        float32 c0 = a0 + a1;
+        float32 c1 = a2 + a3;
+        float32 c2 = a4 + a5;
+        float32 c3 = a6 + a7;
+        float32 e0 = c0 + c1;
+        float32 e1 = c2 + c3;
+        return e0 + e1;
+    }
+
+    @Device
+    static void cpuHeadNorm(KernelBuffer<float32> x, KernelBuffer<float32> w, int64 b, float32 eps, int32 form) {
+        float32 w0 = LlmPrep.cpuSq16(x, b + 0L) + LlmPrep.cpuSq16(x, b + 16L);
+        float32 w1 = LlmPrep.cpuSq16(x, b + 32L) + LlmPrep.cpuSq16(x, b + 48L);
+        float32 w2 = LlmPrep.cpuSq16(x, b + 64L) + LlmPrep.cpuSq16(x, b + 80L);
+        float32 w3 = LlmPrep.cpuSq16(x, b + 96L) + LlmPrep.cpuSq16(x, b + 112L);
+        float32 tot = ((w0 + w1) + w2) + w3;
+        float32 scale = 1.0f / Math.sqrt(tot / 128.0f + eps);
+        uint32 j = 0;
+        while (j < 128) {
+            float32 wi = w[(int64) j];
+            if (form == 1) { wi = 1.0f + wi; }
+            x[b + (int64) j] = x[b + (int64) j] * scale * wi;
+            j = j + 1;
+        }
+    }
+
+    @Kernel(targets = {"cpu"})
+    public static void qkPrepCpuKernel(KernelBuffer<float32> q,
+            KernelBuffer<float32> k, KernelBuffer<float32> v,
+            KernelBuffer<float16> kPool, KernelBuffer<float16> vPool,
+            KernelBuffer<float32> qw, KernelBuffer<float32> kw,
+            KernelBuffer<float32> invFreq, KernelBuffer<float32> cs, uint32 nH, uint32 nKv,
+            uint32 norm, float32 eps, int32 form, uint32 row, float32 pos) {
+        if (KernelThread.globalIdX() == 0) {
+            int64 nq = (int64) nH;
+            int64 nk = (int64) nKv;
+            if (norm != 0) {
+                int64 hn = 0;
+                while (hn < nq) { LlmPrep.cpuHeadNorm(q, qw, hn * 128L, eps, form); hn = hn + 1L; }
+                hn = 0;
+                while (hn < nk) { LlmPrep.cpuHeadNorm(k, kw, hn * 128L, eps, form); hn = hn + 1L; }
+            }
+            int64 d = 0;
+            while (d < 64L) {
+                float32 ang = pos * invFreq[d];
+                cs[d] = Math.cos(ang);
+                cs[64L + d] = Math.sin(ang);
+                d = d + 1L;
+            }
+            Vector<float32,16> c0 = cs.vload<16>(0L);
+            Vector<float32,16> c1 = cs.vload<16>(16L);
+            Vector<float32,16> c2 = cs.vload<16>(32L);
+            Vector<float32,16> c3 = cs.vload<16>(48L);
+            Vector<float32,16> s0 = cs.vload<16>(64L);
+            Vector<float32,16> s1 = cs.vload<16>(80L);
+            Vector<float32,16> s2 = cs.vload<16>(96L);
+            Vector<float32,16> s3 = cs.vload<16>(112L);
+            int64 h = 0;
+            while (h < nq) {
+                int64 b = h * 128L;
+                Vector<float32,16> a0 = q.vload<16>(b + 0L);
+                Vector<float32,16> r0 = q.vload<16>(b + 64L);
+                q.vstore(b + 0L, a0 * c0 - r0 * s0);
+                q.vstore(b + 64L, a0 * s0 + r0 * c0);
+                Vector<float32,16> a1 = q.vload<16>(b + 16L);
+                Vector<float32,16> r1 = q.vload<16>(b + 80L);
+                q.vstore(b + 16L, a1 * c1 - r1 * s1);
+                q.vstore(b + 80L, a1 * s1 + r1 * c1);
+                Vector<float32,16> a2 = q.vload<16>(b + 32L);
+                Vector<float32,16> r2 = q.vload<16>(b + 96L);
+                q.vstore(b + 32L, a2 * c2 - r2 * s2);
+                q.vstore(b + 96L, a2 * s2 + r2 * c2);
+                Vector<float32,16> a3 = q.vload<16>(b + 48L);
+                Vector<float32,16> r3 = q.vload<16>(b + 112L);
+                q.vstore(b + 48L, a3 * c3 - r3 * s3);
+                q.vstore(b + 112L, a3 * s3 + r3 * c3);
+                h = h + 1L;
+            }
+            h = 0;
+            while (h < nk) {
+                int64 b = h * 128L;
+                Vector<float32,16> a0 = k.vload<16>(b + 0L);
+                Vector<float32,16> r0 = k.vload<16>(b + 64L);
+                k.vstore(b + 0L, a0 * c0 - r0 * s0);
+                k.vstore(b + 64L, a0 * s0 + r0 * c0);
+                Vector<float32,16> a1 = k.vload<16>(b + 16L);
+                Vector<float32,16> r1 = k.vload<16>(b + 80L);
+                k.vstore(b + 16L, a1 * c1 - r1 * s1);
+                k.vstore(b + 80L, a1 * s1 + r1 * c1);
+                Vector<float32,16> a2 = k.vload<16>(b + 32L);
+                Vector<float32,16> r2 = k.vload<16>(b + 96L);
+                k.vstore(b + 32L, a2 * c2 - r2 * s2);
+                k.vstore(b + 96L, a2 * s2 + r2 * c2);
+                Vector<float32,16> a3 = k.vload<16>(b + 48L);
+                Vector<float32,16> r3 = k.vload<16>(b + 112L);
+                k.vstore(b + 48L, a3 * c3 - r3 * s3);
+                k.vstore(b + 112L, a3 * s3 + r3 * c3);
+                h = h + 1L;
+            }
+            int64 o = (int64) row * nk * 128L;
+            int64 n = nk * 128L;
+            int64 i = 0;
+            while (i < n) {
+                kPool[o + i] = (float16) k[i];
+                vPool[o + i] = (float16) v[i];
+                i = i + 1L;
+            }
+        }
+    }
+
+    @Kernel @Wave(width = 32)
+    public static void qkPrepBatchKernel(KernelBuffer<float32> q,
+            KernelBuffer<float32> k, KernelBuffer<float32> v,
+            KernelBuffer<float16> kPool, KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab,
+            KernelBuffer<float32> qw, KernelBuffer<float32> kw,
+            KernelBuffer<float32> invFreq, uint32 nH, uint32 nKv,
+            uint32 hd, uint32 norm, float32 eps, int32 form,
+            KernelBuffer<int32> rowTab, uint32 qStride, uint32 kvStride) {
+        uint32 lane = KernelThread.x();
+        uint32 r = Workgroup.x() / (nH + nKv);
+        uint32 head = Workgroup.x() % (nH + nKv);
+        uint32 slotBase = (uint32) rowTab[(int64) (r * 4)];
+        uint32 row = (uint32) rowTab[(int64) (r * 4 + 1)];
+        float32 pos = (float32) rowTab[(int64) (r * 4 + 1)];
+        boolean isQ = head < nH;
+        uint32 kh = head - nH;
+        uint32 base = 0;
+        if (isQ) { base = r * qStride + head * hd; } else { base = r * kvStride + kh * hd; }
+        uint32 half = hd / 2;
+        if (norm != 0) {
+            float32 ss = 0.0f;
+            uint32 i = lane;
+            while (i < hd) {
+                float32 x = 0.0f;
+                if (isQ) { x = q[(int64) (base + i)]; }
+                else { x = k[(int64) (base + i)]; }
+                ss = ss + x * x;
+                i = i + 128;
+            }
+            float32 tot = Workgroup.reduce(GroupOp.Add, ss);
+            float32 scale = 1.0f
+                / Math.sqrt(tot / (float32) hd + eps);
+            uint32 j = lane;
+            while (j < hd) {
+                float32 wi = 0.0f;
+                if (isQ) { wi = qw[(int64) j]; } else { wi = kw[(int64) j]; }
+                if (form == 1) { wi = 1.0f + wi; }
+                if (isQ) {
+                    q[(int64) (base + j)] = q[(int64) (base + j)]
+                        * scale * wi;
+                } else {
+                    k[(int64) (base + j)] = k[(int64) (base + j)]
+                        * scale * wi;
+                }
+                j = j + 128;
+            }
+            Barrier.workgroup();
+        }
+        uint32 d = lane;
+        while (d < half) {
+            float32 ang = pos * invFreq[(int64) d];
+            float32 c = Math.cos(ang);
+            float32 sn = Math.sin(ang);
+            float32 a = 0.0f;
+            float32 b = 0.0f;
+            if (isQ) {
+                a = q[(int64) (base + d)];
+                b = q[(int64) (base + d + half)];
+                q[(int64) (base + d)] = a * c - b * sn;
+                q[(int64) (base + d + half)] = a * sn + b * c;
+            } else {
+                a = k[(int64) (base + d)];
+                b = k[(int64) (base + d + half)];
+                float32 ra = a * c - b * sn;
+                float32 rb = a * sn + b * c;
+                k[(int64) (base + d)] = ra;
+                k[(int64) (base + d + half)] = rb;
+                uint32 o = PagedRows.row(pgTab, slotBase, row) * (nKv * hd) + kh * hd;
+                kPool[(int64) (o + d)] = (float16) ra;
+                kPool[(int64) (o + d + half)] = (float16) rb;
+            }
+            d = d + 128;
+        }
+        if (!isQ) {
+            uint32 o2 = PagedRows.row(pgTab, slotBase, row) * (nKv * hd) + kh * hd;
+            uint32 e = lane;
+            while (e < hd) {
+                vPool[(int64) (o2 + e)] = (float16) v[(int64) (base + e)];
+                e = e + 128;
+            }
+        }
+    }
+
+    @Kernel
+    public static void ropeAppendRowsKernel(KernelBuffer<float32> q,
+            KernelBuffer<float32> k, KernelBuffer<float32> v,
+            KernelBuffer<float16> kPool, KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab, uint32 pgBase,
+            KernelBuffer<float32> invFreq, KernelBuffer<int32> pos,
+            uint32 rows, uint32 nH, uint32 nKv, uint32 hd, uint32 fromRow) {
+        uint32 id = KernelThread.globalIdX();
+        uint32 half = hd / 2;
+        uint32 lanes = rows * nH * half;
+        if (id < lanes) {
+            uint32 r = id / (nH * half);
+            uint32 rem = id % (nH * half);
+            uint32 h = rem / half;
+            uint32 d = rem % half;
+            float32 ang = (float32) pos[r] * invFreq[d];
+            float32 c = Math.cos(ang);
+            float32 s = Math.sin(ang);
+            uint32 qb = r * (nH * hd) + h * hd;
+            float32 a = q[qb + d];
+            float32 b = q[qb + d + half];
+            q[qb + d] = a * c - b * s;
+            q[qb + d + half] = a * s + b * c;
+            if (h < nKv) {
+                uint32 kvDim = nKv * hd;
+                uint32 kb = r * kvDim + h * hd;
+                float32 ka = k[kb + d];
+                float32 kb2 = k[kb + d + half];
+                float32 k0 = ka * c - kb2 * s;
+                float32 k1 = ka * s + kb2 * c;
+                k[kb + d] = k0;
+                k[kb + d + half] = k1;
+                uint32 o = PagedRows.row(pgTab, pgBase, fromRow + r) * kvDim + h * hd;
+                kPool[o + d] = (float16) k0;
+                kPool[o + d + half] = (float16) k1;
+                vPool[o + d] = (float16) v[kb + d];
+                vPool[o + d + half] = (float16) v[kb + d + half];
+            }
+        }
+    }
+
+    @Kernel
+    public static void rmsnormRowsF32(KernelBuffer<float32> out,
+            KernelBuffer<float32> x, KernelBuffer<float32> w,
+            uint32 dim, float32 eps, int32 form) {
+        Shared<float32> part = shared float32[256];
+        uint32 lane = KernelThread.x();
+        uint32 row = Workgroup.x();
+        uint32 base = row * dim;
+        float32 ss = 0.0f;
+        uint32 i = lane;
+        while (i < dim) {
+            float32 v = x[base + i];
+            ss = ss + v * v;
+            i = i + 256;
+        }
+        part[lane] = ss;
+        Barrier.workgroup();
+        uint32 sred = 128;
+        while (sred > 0) {
+            if (lane < sred) {
+                part[lane] = part[lane] + part[lane + sred];
+            }
+            Barrier.workgroup();
+            sred = sred / 2;
+        }
+        float32 scale = 1.0f
+            / Math.sqrt(part[0] / (float32) dim + eps);
+        uint32 j = lane;
+        while (j < dim) {
+            float32 wi = w[j];
+            if (form == 1) { wi = 1.0f + wi; }
+            out[base + j] = x[base + j] * scale * wi;
+            j = j + 256;
+        }
+    }
+
+    /** llm's decode prep: the cpu kernel at head size 128 when `cpu`, else the workgroup kernel; `row` is the plane row. */
+    public static void decode(KernelStream s, boolean cpu, KernelBuffer<float32> q, KernelBuffer<float32> k, KernelBuffer<float32> v,
+            KernelBuffer<float16> kp, KernelBuffer<float16> vp, KernelBuffer<float32> qw, KernelBuffer<float32> kw,
+            KernelBuffer<float32> inv, KernelBuffer<float32> cs, int32 nH, int32 nKv, int32 hd, uint32 norm, float32 eps, int32 form,
+            int32 row, int32 pos) {
+        if (cpu && hd == 128) {
+            qkPrepCpuKernel.launch(s, grid: [1], block: [1])
+                (q, k, v, kp, vp, qw, kw, inv, cs, (uint32) nH, (uint32) nKv, norm, eps, form, (uint32) row, (float32) pos);
+            return;
+        }
+        qkPrepKernel.launch(s, grid: [(uint32) (nH + nKv)], block: [128])
+            (q, k, v, kp, vp, qw, kw, inv, (uint32) nH, (uint32) nKv, (uint32) hd, norm, eps, form, (uint32) row, (float32) pos);
+    }
+
+    /** llm's batched decode prep over `n` rows of `rowTab`. */
+    public static void batch(KernelStream s, KernelBuffer<float32> q, KernelBuffer<float32> k, KernelBuffer<float32> v,
+            KernelBuffer<float16> kp, KernelBuffer<float16> vp, KernelBuffer<int32> pt, KernelBuffer<float32> qw, KernelBuffer<float32> kw,
+            KernelBuffer<float32> inv, int32 nH, int32 nKv, int32 hd, uint32 norm, float32 eps, int32 form, KernelBuffer<int32> rowTab, int32 n) {
+        qkPrepBatchKernel.launch(s, grid: [(uint32) ((nH + nKv) * n)], block: [128])
+            (q, k, v, kp, vp, pt, qw, kw, inv, (uint32) nH, (uint32) nKv, (uint32) hd, norm, eps, form, rowTab,
+             (uint32) (nH * hd), (uint32) (nKv * hd));
+    }
+
+    /** llm's prefill prep: the batch norm on q and k when `norm`, then the fused rotation and append. */
+    public static void prefill(KernelStream s, KernelBuffer<float32> q, KernelBuffer<float32> k, KernelBuffer<float32> v,
+            KernelBuffer<float16> kp, KernelBuffer<float16> vp, KernelBuffer<int32> pt, KernelBuffer<float32> qw, KernelBuffer<float32> kw,
+            KernelBuffer<float32> inv, KernelBuffer<int32> pos, int32 nH, int32 nKv, int32 hd, boolean norm, float32 eps, int32 form,
+            int32 rows, int32 startPos) {
+        if (norm) {
+            rmsnormRowsF32.launch(s, grid: [(uint32) (rows * nH)], block: [256])(q, q, qw, (uint32) hd, eps, form);
+            rmsnormRowsF32.launch(s, grid: [(uint32) (rows * nKv)], block: [256])(k, k, kw, (uint32) hd, eps, form);
+        }
+        uint32 lanes = (uint32) (rows * nH * (hd / 2));
+        ropeAppendRowsKernel.launch(s, grid: [(lanes + 127) / 128], block: [128])
+            (q, k, v, kp, vp, pt, 0, inv, pos, (uint32) rows, (uint32) nH, (uint32) nKv, (uint32) hd, (uint32) startPos);
+    }
+}

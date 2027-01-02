@@ -1,0 +1,152 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.attn.AttnDecodeRows;
+import dev.cajeta.ml.kernels.attn.AttnDecodeWave;
+import dev.cajeta.ml.kernels.attn.AttnReduce;
+import dev.cajeta.ml.kernels.gemm.PackQ8K;
+import dev.cajeta.ml.kernels.pattern.AttendRange;
+import dev.cajeta.ml.kernels.pattern.AttentionPlan;
+import dev.cajeta.ml.kernels.pattern.Free;
+import dev.cajeta.ml.kernels.pattern.Heads;
+import dev.cajeta.ml.kernels.pattern.PerRow;
+import dev.cajeta.ml.kernels.pattern.Span;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+
+/** kernel-patterns 9c.3.1 (G2): batched decode and the output views against llm's route through the drivers (decode driver, then llm's reduce or reduce-and-pack), interleaved on the same buffers. */
+public class F {
+    static final int32 REPS = 30;
+    static final float32 SCALE = 0.0883883f;
+
+    /** The hand route: the decode driver over `range` (its table filled by `a`), then llm's join into form `form` (0 float32, 1 slot-major float16, 2 q8_K). */
+    static void hand(KernelStream s, AttentionPlan a, AttendRange range, int32 hd, int32 nKv, int32 group, int32 form,
+            KernelBuffer<float32> part, KernelBuffer<float32> f, KernelBuffer<float16> h, KernelBuffer<int8> p8,
+            KernelBuffer<float32> q, KernelBuffer<float16> k, KernelBuffer<float16> v, KernelBuffer<int32> pt,
+            AttnDecodeRows<128> rows, AttnDecodeWave<4, 4, 16, 4, 16> w128, AttnDecodeWave<2, 8, 16, 1, 8> w256, boolean cpu) {
+        int32 nH = nKv * group;
+        int32 splits = a.splitsFor(range);
+        int32 qs = nH * hd;
+        int32 ps = nH * splits * (hd + 2);
+        int32 n = range.rows;
+        if (range.kind == AttendRange.PER_ROW) {
+            if (cpu) { rows.runBatchOn(s, part, q, k, v, pt, nKv, group, range.table, n, splits, qs, ps, F.SCALE); }
+            else if (hd == 128) { w128.runBatchOn(s, part, q, k, v, pt, nKv, group, range.table, n, splits, qs, ps, F.SCALE); }
+            else { w256.runBatchOn(s, part, q, k, v, pt, nKv, group, range.table, n, splits, qs, ps, F.SCALE); }
+        } else {
+            if (cpu) { rows.runOn(s, part, q, k, v, pt, 0, nKv, group, range.b, range.a, splits, F.SCALE); }
+            else if (hd == 128) { w128.runOn(s, part, q, k, v, pt, 0, nKv, group, range.b, range.a, splits, F.SCALE); }
+            else { w256.runOn(s, part, q, k, v, pt, 0, nKv, group, range.b, range.a, splits, F.SCALE); }
+        }
+        int32 tabbed = 0;
+        KernelBuffer<int32> tab = pt;
+        if (range.kind == AttendRange.PER_ROW) { tabbed = 1; tab = range.table; }
+        if (hd == 256) {
+            AttnReduce.run256On(s, f, part, n, nH, splits, tab, tabbed, ps, qs);
+            if (form == 2) { PackQ8K.rows(p8, f, (int64) n, (int64) qs); }
+            return;
+        }
+        if (form == 0) { AttnReduce.run128On(s, f, part, n, nH, splits, tab, tabbed, ps, qs); }
+        else if (form == 1) { AttnReduce.runSlotsOn(s, h, part, n, nH, splits, tab, tabbed, ps, qs); }
+        else { AttnReduce.runPackOn(s, p8, part, n, nH, splits, tab, tabbed, ps, qs / 256 * 320, cpu); }
+    }
+
+    static void row(String what, int32 hd, int32 nKv, int32 group, AttendRange range, int32 form,
+            KernelBuffer<float32> q, KernelBuffer<float16> k, KernelBuffer<float16> v, KernelBuffer<int32> pt) {
+        KernelStream s #= KernelStream.current();
+        int32 nH = nKv * group;
+        Heads hs #= Heads.of(nH, nKv, hd, F.SCALE);
+        AttentionPlan a #= Patterns.attend<Free>(hs);
+        a.cache(k, v, pt);
+        int32 splits = a.splitsFor(range);
+        int64 n = (int64) range.rows * (int64) nH * (int64) hd;
+        KernelBuffer<float32> part = heap KernelBuffer<float32>((uint64) ((int64) range.rows * (int64) nH * (int64) splits * (int64) (hd + 2)));
+        KernelBuffer<float32> f = heap KernelBuffer<float32>((uint64) n);
+        KernelBuffer<float16> h = heap KernelBuffer<float16>((uint64) n);
+        KernelBuffer<int8> p8 = heap KernelBuffer<int8>((uint64) (n / 256L * 320L));
+        boolean cpu = Device.kernelUsable("AttnDecodeRows_128_decode");
+        if (cpu && (hd == 256 || form == 1)) { System.stdout.println("row\t" + what + ": no cpu driver for this form\t0\t0\t0"); return; }
+        AttnDecodeRows<128> rows = heap AttnDecodeRows<128>();
+        AttnDecodeWave<4, 4, 16, 4, 16> w128 = heap AttnDecodeWave<4, 4, 16, 4, 16>();
+        AttnDecodeWave<2, 8, 16, 1, 8> w256 = heap AttnDecodeWave<2, 8, 16, 1, 8>();
+        int64[] th = heap int64[F.REPS];
+        int64[] tp = heap int64[F.REPS];
+        int32 it = 0 - 3;
+        while (it < F.REPS) {
+            int64 t0 = Clock.nanoTime();
+            F.hand(s, a, range, hd, nKv, group, form, part, f, h, p8, q, k, v, pt, rows, w128, w256, cpu);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            if (form == 0) { a.run(s, f, q, range); }
+            else if (form == 1) { a.runF16Slots(s, h, q, range); }
+            else { a.runQ8k(s, p8, q, range); }
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = A.med(th);
+        int64 mp = A.med(tp);
+        String kn #= a.kernelFor(range);
+        String vn = "f32";
+        if (form == 1) { vn = "f16 slots"; }
+        if (form == 2) { vn = "q8k"; }
+        System.stdout.println("row\t" + what + " " + vn + " " + nKv + "x" + group + " hd " + hd + " (" + kn + ")\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    public static void main() {
+        int64 pos = 4096L;
+        int64 kvMax = 8L * 256L;
+        float16[] kh = heap float16[pos * kvMax];
+        float16[] vh = heap float16[pos * kvMax];
+        int64 i = 0L;
+        while (i < pos * kvMax) {
+            kh[i] = (float16) ((float32) ((i * 7919L) % 2001L - 1000L) * 0.001f);
+            vh[i] = (float16) ((float32) ((i * 104729L) % 2001L - 1000L) * 0.001f);
+            i = i + 1L;
+        }
+        int64 qn = 32L * 32L * 128L;
+        float32[] qh = heap float32[qn];
+        i = 0L;
+        while (i < qn) { qh[i] = (float32) ((i * 31L) % 2001L - 1000L) * 0.003f; i = i + 1L; }
+        int32[] tab = heap int32[64 * 8];
+        i = 0L;
+        while (i < 512L) { tab[i] = (int32) ((i * 37L + 5L) % 64L); i = i + 1L; }
+        KernelBuffer<float16> k = heap KernelBuffer<float16>((uint64) (pos * kvMax));
+        KernelBuffer<float16> v = heap KernelBuffer<float16>((uint64) (pos * kvMax));
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) qn);
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) 512L);
+        k.upload(kh);
+        v.upload(vh);
+        q.upload(qh);
+        pt.upload(tab);
+        int32[] b8 = heap int32[8];
+        int32[] l8 = heap int32[8];
+        int32[] b32 = heap int32[32];
+        int32[] l32 = heap int32[32];
+        i = 0L;
+        while (i < 32L) {
+            if (i < 8L) { b8[i] = (int32) (i * 64L); l8[i] = (int32) ((i * 509L + 300L) % 4000L); }
+            b32[i] = (int32) ((i % 8L) * 64L);
+            l32[i] = (int32) ((i * 389L + 100L) % 3000L);
+            i = i + 1L;
+        }
+        AttendRange r8 #= PerRow.of(b8, l8, 8, 0);
+        AttendRange r32 #= PerRow.of(b32, l32, 32, 0);
+        AttendRange d1 #= Span.of(1, 0, 0, 4000);
+        int32 form = 0;
+        while (form < 3) {
+            F.row("decode 1 row", 128, 8, 4, d1, form, q, k, v, pt);
+            F.row("batch 8 rows", 128, 8, 4, r8, form, q, k, v, pt);
+            F.row("batch 32 rows", 128, 8, 4, r32, form, q, k, v, pt);
+            form = form + 1;
+        }
+        F.row("batch 8 rows", 256, 4, 2, r8, 0, q, k, v, pt);
+        F.row("batch 8 rows", 256, 4, 2, r8, 2, q, k, v, pt);
+        F.row("batch 32 rows", 256, 4, 2, r32, 2, q, k, v, pt);
+        F.row("decode 1 row", 256, 4, 2, d1, 2, q, k, v, pt);
+    }
+}

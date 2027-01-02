@@ -1,0 +1,10 @@
+package bench;
+import cajeta.xpu.KernelBuffer;
+import dev.cajeta.ml.kernels.Reduce;
+
+/** The hand axis kernel, apart from the pattern of the same simple name. */
+public class Hand {
+    public static void alongAxis(KernelBuffer<float32> out, KernelBuffer<float32> x, int64 outer, int64 axisLen, int64 inner, int32 op) {
+        Reduce.alongAxis<float32>(out, x, outer, axisLen, inner, op);
+    }
+}

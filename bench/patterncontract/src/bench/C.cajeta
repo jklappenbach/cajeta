@@ -1,0 +1,106 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.pattern.Columns;
+import dev.cajeta.ml.kernels.pattern.Contract;
+import dev.cajeta.ml.kernels.pattern.ContractPlan;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.piece.AddMul;
+
+/** kernel-patterns 7.3.1 (G2): Contract's general form against the hand mat-vec and the wide dense GEMM, interleaved on one buffer. */
+public class C {
+    static final int64 N = 33554432L;
+    static final int32 REPS = 30;
+
+    static int64 med(int64[] t) {
+        int32 n = (int32) t.count();
+        int32 i = 1;
+        while (i < n) {
+            int64 v = t[i];
+            int32 j = i - 1;
+            while (j >= 0 && t[j] > v) { t[j + 1] = t[j]; j = j - 1; }
+            t[j + 1] = v;
+            i = i + 1;
+        }
+        return t[n / 2];
+    }
+
+    static void matvec(String what, ContractPlan<float32, float32> p, KernelBuffer<float32> w, KernelBuffer<float32> x, int64 rows, int64 cols) {
+        KernelStream s #= KernelStream.current();
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) rows);
+        int64[] th = heap int64[C.REPS];
+        int64[] tp = heap int64[C.REPS];
+        int32 it = 0 - 5;
+        while (it < C.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.matvec(a, w, x, rows, cols);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, b, w, x, 1L, rows, cols);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = C.med(th);
+        int64 mp = C.med(tp);
+        System.stdout.println("row\t" + what + " " + rows + "x" + cols + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    static void gemm(String what, ContractPlan<float32, float32> p, KernelBuffer<float32> w, KernelBuffer<float32> x, int64 tokens, int64 rows, int64 cols) {
+        KernelStream s #= KernelStream.current();
+        KernelBuffer<float32> a = heap KernelBuffer<float32>((uint64) (tokens * rows));
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) (tokens * rows));
+        int64[] th = heap int64[C.REPS];
+        int64[] tp = heap int64[C.REPS];
+        int32 it = 0 - 3;
+        while (it < C.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.gemm(a, x, w, tokens, rows, cols);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, b, w, x, tokens, rows, cols);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        int64 mh = C.med(th);
+        int64 mp = C.med(tp);
+        System.stdout.println("row\t" + what + " " + tokens + "x" + rows + "x" + cols + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    public static void main() {
+        float32[] src = heap float32[C.N];
+        int64 i = 0L;
+        while (i < C.N) { src[(int32) i] = (float32) ((i * 7919L) % 100003L - 50001L) * 0.0000137f; i = i + 1L; }
+        KernelBuffer<float32> w = heap KernelBuffer<float32>((uint64) C.N);
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) 1048576L);
+        w.upload(src);
+        float32[] hx = heap float32[1048576L];
+        i = 0L;
+        while (i < 1048576L) { hx[(int32) i] = src[(int32) (i * 3L)]; i = i + 1L; }
+        x.upload(hx);
+        Contract<Rows, Rows, AddMul, Exact, float32, float32> er = heap Contract<Rows, Rows, AddMul, Exact, float32, float32>();
+        Contract<Columns, Rows, AddMul, Exact, float32, float32> ec = heap Contract<Columns, Rows, AddMul, Exact, float32, float32>();
+        ContractPlan<float32, float32> exactRows #= er.prepare();
+        ContractPlan<float32, float32> exactCols #= ec.prepare();
+        ContractPlan<float32, float32> mv #= Patterns.matVec();
+        ContractPlan<float32, float32> gm #= Patterns.gemm();
+        C.matvec("matvec stable", mv, w, x, 4096L, 4096L);
+        C.matvec("matvec stable", mv, w, x, 16384L, 2048L);
+        C.matvec("matvec stable", mv, w, x, 1024L, 16384L);
+        C.matvec("matvec stable", mv, w, x, 128256L, 256L);
+        C.matvec("matvec exact", exactRows, w, x, 4096L, 4096L);
+        C.matvec("matvec exact", exactRows, w, x, 128256L, 256L);
+        C.gemm("gemm stable", gm, w, x, 128L, 1024L, 1024L);
+        C.gemm("gemm stable", gm, w, x, 512L, 1024L, 1024L);
+        C.gemm("gemm exact", exactCols, w, x, 128L, 1024L, 1024L);
+    }
+}

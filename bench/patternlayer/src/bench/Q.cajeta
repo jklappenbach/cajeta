@@ -1,0 +1,53 @@
+package bench;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.gemm.PackQ8K;
+import dev.cajeta.ml.kernels.pattern.Weight;
+
+/** kernel-patterns 9i: each prefill projection alone at 512 tokens under Free, Llama 3.1 8B and Gemma 3 4B shapes, Q4_K and Q6_K, median us and the member chosen. */
+public class Q {
+    static void one(String what, boolean six, int64 rows, int64 cols) {
+        Weight w #= L.weight(six, rows, cols, 77L + rows);
+        int64 t = 512L;
+        int64 tp = w.tokensFor(t);
+        float32[] xh #= heap float32[tp * cols];
+        int64 i = 0L;
+        while (i < tp * cols) { xh[i] = (float32) ((i * 31L) % 2001L - 1000L) * 0.001f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (tp * cols));
+        x.upload(xh);
+        KernelBuffer<int8> xq = heap KernelBuffer<int8>((uint64) (tp * (cols / 256L) * 320L));
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (tp * rows));
+        KernelStream s #= KernelStream.current();
+        PackQ8K.rows(xq, x, tp, cols);
+        int64[] tm = heap int64[9];
+        int32 it = 0 - 2;
+        while (it < 9) {
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            w.run(s, y, x, xq, t);
+            s.sync();
+            if (it >= 0) { tm[it] = Clock.nanoTime() - t0; }
+            it = it + 1;
+        }
+        System.stdout.println("proj\t" + what + "\t" + rows + "x" + cols + "\t" + (A.med(tm) / 1000L) + " us\t" + w.kernel());
+    }
+
+    public static void main() {
+        Q.one("llama q/o Q4_K", false, 4096L, 4096L);
+        Q.one("llama k/v Q4_K", false, 1024L, 4096L);
+        Q.one("llama v Q6_K", true, 1024L, 4096L);
+        Q.one("llama gate/up Q4_K", false, 14336L, 4096L);
+        Q.one("llama down Q4_K", false, 4096L, 14336L);
+        Q.one("llama down Q6_K", true, 4096L, 14336L);
+        Q.one("gemma q Q4_K", false, 2048L, 2560L);
+        Q.one("gemma k/v Q4_K", false, 1024L, 2560L);
+        Q.one("gemma o Q4_K", false, 2560L, 2048L);
+        Q.one("gemma gate/up Q4_K", false, 10240L, 2560L);
+        Q.one("gemma down Q4_K", false, 2560L, 10240L);
+        Q.one("gemma down Q6_K", true, 2560L, 10240L);
+    }
+}

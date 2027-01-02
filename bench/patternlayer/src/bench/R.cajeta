@@ -1,0 +1,67 @@
+package bench;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.gemm.BlockGemmCoopHalf;
+import dev.cajeta.ml.kernels.gemm.BlockGemmCoopTile;
+import dev.cajeta.ml.kernels.gemm.PackQ8K;
+import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.quant.Q6kBlock;
+
+/** kernel-patterns 9i: the q8_K coop tile against the f16-activation coop tile at 512 tokens, median us. */
+public class R {
+    static void one(String what, boolean six, int64 outDim, int64 cols) {
+        int64 t = 512L;
+        int64 nb = cols / 256L;
+        int8[] f #= L.blocks(outDim * nb, 144L, 0L, 2L, 5L + outDim);
+        if (six) { f #= L.blocks(outDim * nb, 210L, 208L, -1L, 5L + outDim); }
+        KernelBuffer<int8> w = heap KernelBuffer<int8>((uint64) f.count());
+        w.upload(f);
+        float32[] xh #= heap float32[t * cols];
+        float16[] hh #= heap float16[t * cols];
+        int64 i = 0L;
+        while (i < t * cols) { xh[i] = (float32) ((i * 31L) % 2001L - 1000L) * 0.001f; hh[i] = (float16) xh[i]; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) (t * cols));
+        x.upload(xh);
+        KernelBuffer<float16> xf = heap KernelBuffer<float16>((uint64) (t * cols));
+        xf.upload(hh);
+        KernelBuffer<int8> xq = heap KernelBuffer<int8>((uint64) (t * nb * 320L));
+        KernelBuffer<float32> y = heap KernelBuffer<float32>((uint64) (t * outDim));
+        KernelBuffer<float32> part = heap KernelBuffer<float32>((uint64) 1L);
+        KernelStream s #= KernelStream.current();
+        PackQ8K.rows(xq, x, t, cols);
+        BlockGemmCoopTile<Q4kBlock, 128, 128, 64, 32, 64> a4 = heap BlockGemmCoopTile<Q4kBlock, 128, 128, 64, 32, 64>();
+        BlockGemmCoopHalf<Q4kBlock, 128, 128, 32, 64, 64> h4 = heap BlockGemmCoopHalf<Q4kBlock, 128, 128, 32, 64, 64>();
+        BlockGemmCoopTile<Q6kBlock, 128, 128, 64, 32, 64> a6 = heap BlockGemmCoopTile<Q6kBlock, 128, 128, 64, 32, 64>();
+        BlockGemmCoopHalf<Q6kBlock, 128, 128, 32, 64, 64> h6 = heap BlockGemmCoopHalf<Q6kBlock, 128, 128, 32, 64, 64>();
+        int64[] ta = heap int64[11];
+        int64[] th = heap int64[11];
+        int32 it = 0 - 2;
+        while (it < 11) {
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            if (six) { a6.runOn(s, y, w, xq, t, outDim, cols, part, 1L, 0); } else { a4.runOn(s, y, w, xq, t, outDim, cols, part, 1L, 0); }
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            if (six) { h6.runHalfOn(s, y, w, xf, t, outDim, cols, part, 1L, 0, 0); } else { h4.runHalfOn(s, y, w, xf, t, outDim, cols, part, 1L, 0, 0); }
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { ta[it] = t1 - t0; th[it] = t2 - t1; }
+            it = it + 1;
+        }
+        System.stdout.println("coop\t" + what + "\t" + outDim + "x" + cols + "\tq8 " + (A.med(ta) / 1000L) + " us\tf16 " + (A.med(th) / 1000L) + " us");
+    }
+
+    public static void main() {
+        R.one("llama q/o Q4_K", false, 4096L, 4096L);
+        R.one("llama k/v Q4_K", false, 1024L, 4096L);
+        R.one("llama gate/up Q4_K", false, 14336L, 4096L);
+        R.one("llama down Q4_K", false, 4096L, 14336L);
+        R.one("llama down Q6_K", true, 4096L, 14336L);
+        R.one("gemma gate/up Q4_K", false, 10240L, 2560L);
+        R.one("gemma down Q4_K", false, 2560L, 10240L);
+    }
+}

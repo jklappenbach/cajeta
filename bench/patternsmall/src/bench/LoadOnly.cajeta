@@ -1,0 +1,17 @@
+package bench;
+
+/** Ladder rung: reads its column's bound value and keeps the sum. */
+public final class LoadOnly {
+    public LoadOnly() { return; }
+    @Device
+    public static int32 columns() { return 1; }
+    @Device
+    public static int32 cells() { return 0; }
+    @Device
+    public static uint32 extent(uint32 cells, uint32 columns) { return columns; }
+    @Device
+    public static float32 apply(float32 sum, float32 column, float32 cell) {
+        if (column != column) { return column; }
+        return sum;
+    }
+}

@@ -1,0 +1,40 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Fill;
+
+/** kernel-patterns 10a.3.3: what a fresh device buffer costs against a kept one. Medians in us: fill a kept buffer; allocate, fill and free one. */
+public class Alloc {
+    static final int32 REPS = 30;
+
+    static void size(int64 elements) {
+        KernelStream s #= KernelStream.current();
+        KernelBuffer<float32> kept = heap KernelBuffer<float32>((uint64) elements);
+        int64[] tk = heap int64[Alloc.REPS];
+        int64[] tf = heap int64[Alloc.REPS];
+        int32 it = 0 - 3;
+        while (it < Alloc.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Fill.on<float32>(s, kept, elements, 1.0f);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            KernelBuffer<float32> fresh = heap KernelBuffer<float32>((uint64) elements);
+            Fill.on<float32>(s, fresh, elements, 1.0f);
+            s.sync();
+            fresh.free();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { tk[it] = t1 - t0; tf[it] = t2 - t1; }
+            it = it + 1;
+        }
+        System.stdout.println("row\t" + (elements * 4L / 1048576L) + " MB\t" + (Sm.med(tk) / 1000L) + "\t" + (Sm.med(tf) / 1000L));
+    }
+
+    public static void main() {
+        Alloc.size(262144L);
+        Alloc.size(4194304L);
+        Alloc.size(16777216L);
+    }
+}

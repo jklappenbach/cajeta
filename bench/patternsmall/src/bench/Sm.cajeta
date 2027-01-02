@@ -1,0 +1,123 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Copy;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.gemm.Linear;
+import dev.cajeta.ml.kernels.gemm.dense.Across;
+import dev.cajeta.ml.kernels.gemm.dense.Along;
+import dev.cajeta.ml.kernels.gemm.dense.DenseTile16;
+import dev.cajeta.ml.kernels.gemm.dense.DenseTileSmall;
+import dev.cajeta.ml.kernels.pattern.piece.ColumnBiasRelu;
+import dev.cajeta.ml.kernels.pattern.piece.Plain;
+
+/** kernel-patterns 10a (G2): the templated small tile against the hand linear kernel and the plain 16-wide tiles, below Gemm.large. */
+public class Sm {
+    static final int32 REPS = 200;
+
+    static int64 med(int64[] t) {
+        int32 n = (int32) t.count();
+        int32 i = 1;
+        while (i < n) {
+            int64 v = t[i];
+            int32 j = i - 1;
+            while (j >= 0 && t[j] > v) { t[j + 1] = t[j]; j = j - 1; }
+            t[j + 1] = v;
+            i = i + 1;
+        }
+        return t[n / 2];
+    }
+
+    static #KernelBuffer<float32> filled(int64 n, int64 seed) {
+        float32[] h = heap float32[n];
+        int64 i = 0L;
+        while (i < n) { h[i] = (float32) (((i + seed) * 7919L) % 2003L - 1001L) * 0.003f; i = i + 1L; }
+        KernelBuffer<float32> b = heap KernelBuffer<float32>((uint64) n);
+        b.upload(h);
+        return #b;
+    }
+
+    static void shape(int64 m, int64 n, int64 k) {
+        KernelBuffer<float32> a #= Sm.filled(m * k, 3L);
+        KernelBuffer<float32> b #= Sm.filled(k * n, 11L);
+        KernelBuffer<float32> bias #= Sm.filled(n, 17L);
+        KernelBuffer<float32> c = heap KernelBuffer<float32>((uint64) (m * n));
+        KernelBuffer<float32> bt = heap KernelBuffer<float32>((uint64) (k * n));
+        int64[] dims = [k, n];
+        int64[] from = [1L, k];
+        int64[] to = [n, 1L];
+        Plain none = null;
+        ColumnBiasRelu noRelu = null;
+        DenseTileSmall<Along, Across, ColumnBiasRelu, float32> layer = heap DenseTileSmall<Along, Across, ColumnBiasRelu, float32>();
+        DenseTileSmall<Along, Across, Plain, float32> nn = heap DenseTileSmall<Along, Across, Plain, float32>();
+        DenseTileSmall<Along, Along, Plain, float32> nt = heap DenseTileSmall<Along, Along, Plain, float32>();
+        DenseTileSmall<Across, Across, Plain, float32> tn = heap DenseTileSmall<Across, Across, Plain, float32>();
+        DenseTile16<Along, Across, Plain, float32> plain = heap DenseTile16<Along, Across, Plain, float32>();
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Sm.REPS];
+        int64[] tl = heap int64[Sm.REPS];
+        int64[] th2 = heap int64[Sm.REPS];
+        int64[] t16 = heap int64[Sm.REPS];
+        int64[] tsp = heap int64[Sm.REPS];
+        int64[] tt16 = heap int64[Sm.REPS];
+        int64[] tnt = heap int64[Sm.REPS];
+        int64[] ttn = heap int64[Sm.REPS];
+        int64[] tcp = heap int64[Sm.REPS];
+        int32 it = 0 - 5;
+        while (it < Sm.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Linear.run<float32>(c, a, b, bias, m, n, k, true, 1);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            layer.runOn(s, c, a, b, m, n, k, bias, noRelu);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            Linear.run<float32>(c, a, b, bias, m, n, k, true, 1);
+            s.sync();
+            int64 t3 = Clock.nanoTime();
+            Gemm.tiled16<float32>(c, a, b, m, n, k);
+            s.sync();
+            int64 t4 = Clock.nanoTime();
+            nn.runOn(s, c, a, b, m, n, k, bias, none);
+            s.sync();
+            int64 t5 = Clock.nanoTime();
+            plain.runOn(s, c, a, b, m, n, k, 1L, bias, none);
+            s.sync();
+            int64 t6 = Clock.nanoTime();
+            nt.runOn(s, c, a, b, m, n, k, bias, none);
+            s.sync();
+            int64 t7 = Clock.nanoTime();
+            tn.runOn(s, c, a, b, m, n, k, bias, none);
+            s.sync();
+            int64 t8 = Clock.nanoTime();
+            Copy.stridedInto<float32>(bt, b, dims, from, to, 0L, 0L);
+            Gemm.tiled16<float32>(c, a, bt, m, n, k);
+            s.sync();
+            int64 t9 = Clock.nanoTime();
+            if (it >= 0) {
+                th[it] = t1 - t0; tl[it] = t2 - t1; th2[it] = t3 - t2; t16[it] = t4 - t3; tsp[it] = t5 - t4;
+                tt16[it] = t6 - t5; tnt[it] = t7 - t6; ttn[it] = t8 - t7; tcp[it] = t9 - t8;
+            }
+            it = it + 1;
+        }
+        int64 q = 100L;
+        System.stdout.println("row\t" + m + "x" + n + "x" + k + "\t" + (Sm.med(th) / q) + "\t" + (Sm.med(tl) / q) + "\t" + (Sm.med(th2) / q) + "\t" + (Sm.med(t16) / q)
+            + "\t" + (Sm.med(tsp) / q) + "\t" + (Sm.med(tt16) / q) + "\t" + (Sm.med(tnt) / q) + "\t" + (Sm.med(ttn) / q) + "\t" + (Sm.med(tcp) / q));
+    }
+
+    public static void main() {
+        Sm.shape(64L, 512L, 784L);
+        Sm.shape(64L, 10L, 512L);
+        Sm.shape(64L, 256L, 784L);
+        Sm.shape(64L, 10L, 256L);
+        Sm.shape(32L, 64L, 64L);
+        Sm.shape(256L, 256L, 256L);
+        Sm.shape(128L, 1024L, 512L);
+        Sm.shape(512L, 512L, 512L);
+        Sm.shape(1000L, 10L, 100L);
+        Sm.shape(640L, 640L, 1000L);
+    }
+}

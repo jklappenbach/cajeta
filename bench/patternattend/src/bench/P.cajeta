@@ -1,0 +1,137 @@
+package bench;
+
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.attn.AttnPrep;
+import dev.cajeta.ml.kernels.pattern.At;
+import dev.cajeta.ml.kernels.pattern.Heads;
+import dev.cajeta.ml.kernels.pattern.Norm;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.PrepPlan;
+import dev.cajeta.ml.kernels.pattern.Rotary;
+
+/** kernel-patterns 9d.3.1 (G2): attendPrep against llm's prep kernels, interleaved on the same buffers, each side first on alternate repetitions. */
+public class P {
+    static final int32 REPS = 30;
+
+    /** `what` on `nH` over `nKv` heads of `hd`: norm form `form` (-1 none), `n` rows decoding (`batch`) or one sequence from `start`. */
+    static void row(String what, int32 nH, int32 nKv, int32 hd, int32 form, int32 n, boolean batch, int32 start, int32[] tab, KernelBuffer<int32> pt) {
+        KernelStream s #= KernelStream.current();
+        int64 qn = (int64) n * (int64) nH * (int64) hd;
+        int64 kn = (int64) n * (int64) nKv * (int64) hd;
+        int64 plane = 4096L * (int64) nKv * (int64) hd;
+        float32[] qh = heap float32[qn];
+        float32[] kh = heap float32[kn];
+        int64 i = 0L;
+        while (i < qn) { qh[i] = (float32) ((i * 31L) % 2001L - 1000L) * 0.003f; i = i + 1L; }
+        i = 0L;
+        while (i < kn) { kh[i] = (float32) ((i * 17L) % 2001L - 1000L) * 0.002f; i = i + 1L; }
+        float32[] ih = heap float32[(int64) (hd / 2)];
+        i = 0L;
+        while (i < (int64) (hd / 2)) { ih[i] = 1.0f / (float32) (i + 1L); i = i + 1L; }
+        float32[] wh = heap float32[(int64) hd];
+        i = 0L;
+        while (i < (int64) hd) { wh[i] = 0.9f + (float32) (i % 7L) * 0.03f; i = i + 1L; }
+        KernelBuffer<float32> q = heap KernelBuffer<float32>((uint64) qn);
+        KernelBuffer<float32> k = heap KernelBuffer<float32>((uint64) kn);
+        KernelBuffer<float32> v = heap KernelBuffer<float32>((uint64) kn);
+        KernelBuffer<float16> kp = heap KernelBuffer<float16>((uint64) plane);
+        KernelBuffer<float16> vp = heap KernelBuffer<float16>((uint64) plane);
+        KernelBuffer<float32> inv = heap KernelBuffer<float32>((uint64) (hd / 2));
+        KernelBuffer<float32> w = heap KernelBuffer<float32>((uint64) hd);
+        KernelBuffer<float32> cs = heap KernelBuffer<float32>((uint64) hd);
+        KernelBuffer<int32> pos = heap KernelBuffer<int32>((uint64) n);
+        q.upload(qh);
+        k.upload(kh);
+        v.upload(kh);
+        inv.upload(ih);
+        w.upload(wh);
+        int32[] ph = heap int32[(int64) n];
+        i = 0L;
+        while (i < (int64) n) { ph[i] = start + (int32) i; i = i + 1L; }
+        pos.upload(ph);
+        Heads hs #= Heads.of(nH, nKv, hd, 0.1f);
+        Rotary rot #= Rotary.of(inv);
+        PrepPlan p #= Patterns.attendPrep(hs, rot);
+        boolean norm = form >= 0;
+        int32 f = 0;
+        if (norm) { p.norm(w, w, 0.000001f, form); f = form; }
+        uint32 nn = 0;
+        if (norm) { nn = 1; }
+        int32[] bases = heap int32[(int64) n];
+        int32[] posn = heap int32[(int64) n];
+        i = 0L;
+        while (i < (int64) n) { bases[i] = (int32) ((i % 8L) * 8L); posn[i] = (int32) ((i * 389L + 100L) % 500L); i = i + 1L; }
+        At at #= At.from(0, start, n);
+        if (batch) { at #= At.rows(bases, posn, n); }
+        boolean cpu = Device.kernelUsable("prepDecodeCpu");
+        int32 prow = tab[(int64) (start / 64)] * 64 + start % 64;
+        int64[] th = heap int64[P.REPS];
+        int64[] tp = heap int64[P.REPS];
+        int64[] td = heap int64[P.REPS];
+        int32 form = p.formFor(at);
+        int32 it = 0 - 3;
+        while (it < P.REPS) {
+            int32 o = 0;
+            while (o < 3) {
+                int32 side = (o + it + 3) % 3;
+                int64 a0 = Clock.nanoTime();
+                if (side == 0) {
+                    if (batch) { LlmPrep.batch(s, q, k, v, kp, vp, pt, w, w, inv, nH, nKv, hd, nn, 0.000001f, f, at.deviceTable(), n); }
+                    else if (n == 1) { LlmPrep.decode(s, cpu, q, k, v, kp, vp, w, w, inv, cs, nH, nKv, hd, nn, 0.000001f, f, prow, start); }
+                    else { LlmPrep.prefill(s, q, k, v, kp, vp, pt, w, w, inv, pos, nH, nKv, hd, norm, 0.000001f, f, n, start); }
+                } else if (side == 1) {
+                    p.run(s, q, k, v, kp, vp, pt, at);
+                } else {
+                    P.driver(s, form, p, at, q, k, v, kp, vp, pt, w, inv, cs, nH, nKv, hd, norm, f, start);
+                }
+                s.sync();
+                int64 d = Clock.nanoTime() - a0;
+                if (it >= 0) {
+                    if (side == 0) { th[it] = d; } else if (side == 1) { tp[it] = d; } else { td[it] = d; }
+                }
+                o = o + 1;
+            }
+            it = it + 1;
+        }
+        int64 mh = A.med(th);
+        int64 mp = A.med(tp);
+        int64 md = A.med(td);
+        String knm #= p.kernelFor(at);
+        System.stdout.println("row\t" + what + " " + nH + "x" + nKv + " hd " + hd + " (" + knm + ")\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh)
+            + "\t" + (md / 1000L) + "\t" + (mp * 1000L / md) + "\t" + (md * 1000L / mh));
+    }
+
+    /** The library's driver for `form`, called directly; the general form runs the plan. */
+    static void driver(KernelStream s, int32 form, PrepPlan p, At at, KernelBuffer<float32> q, KernelBuffer<float32> k, KernelBuffer<float32> v,
+            KernelBuffer<float16> kp, KernelBuffer<float16> vp, KernelBuffer<int32> pt, KernelBuffer<float32> w, KernelBuffer<float32> inv,
+            KernelBuffer<float32> cs, int32 nH, int32 nKv, int32 hd, boolean norm, int32 f, int32 start) {
+        if (form == PrepPlan.DECODE_CPU) { AttnPrep.runDecodeCpuOn(s, q, k, v, kp, vp, pt, w, w, inv, nH, nKv, hd, norm, 0.000001f, f, 0, start); }
+        else if (form == PrepPlan.DECODE) { AttnPrep.runDecodeOn(s, q, k, v, kp, vp, pt, w, w, inv, nH, nKv, hd, norm, 0.000001f, f, 0, start); }
+        else if (form == PrepPlan.BATCH) { AttnPrep.runBatchOn(s, q, k, v, kp, vp, pt, w, w, inv, nH, nKv, hd, norm, 0.000001f, f, at.deviceTable(), at.rows); }
+        else if (form == PrepPlan.NORM_ROWS) { AttnPrep.runNormRowsOn(s, q, k, v, kp, vp, pt, w, w, inv, nH, nKv, hd, 0.000001f, f, pt, false, 0, start, at.rows); }
+        else { p.run(s, q, k, v, kp, vp, pt, at); }
+    }
+
+    public static void main() {
+        int32[] tab = heap int32[64];
+        int64 i = 0L;
+        while (i < 64L) { tab[i] = (int32) ((i * 37L + 5L) % 64L); i = i + 1L; }
+        KernelBuffer<int32> pt = heap KernelBuffer<int32>((uint64) 64L);
+        pt.upload(tab);
+        P.row("decode llama", 32, 8, 128, -1, 1, false, 3000, tab, pt);
+        P.row("decode qwen3", 32, 8, 128, Norm.PLAIN, 1, false, 3000, tab, pt);
+        P.row("decode gemma3", 8, 4, 256, Norm.ZERO_CENTERED, 1, false, 3000, tab, pt);
+        P.row("batch 8 qwen3", 32, 8, 128, Norm.PLAIN, 8, true, 0, tab, pt);
+        P.row("batch 32 qwen3", 32, 8, 128, Norm.PLAIN, 32, true, 0, tab, pt);
+        P.row("batch 8 gemma3", 8, 4, 256, Norm.ZERO_CENTERED, 8, true, 0, tab, pt);
+        P.row("prefill 512 llama", 32, 8, 128, -1, 512, false, 0, tab, pt);
+        P.row("prefill 512 qwen3", 32, 8, 128, Norm.PLAIN, 512, false, 0, tab, pt);
+        P.row("prefill 512 gemma3", 8, 4, 256, Norm.ZERO_CENTERED, 512, false, 0, tab, pt);
+        P.row("prefill 64 qwen3", 32, 8, 128, Norm.PLAIN, 64, false, 2048, tab, pt);
+    }
+}

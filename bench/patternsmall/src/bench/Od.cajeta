@@ -1,0 +1,57 @@
+package bench;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.nn.Norm;
+import dev.cajeta.ml.kernels.pattern.RowChain;
+import dev.cajeta.ml.kernels.pattern.RowPlan;
+import dev.cajeta.ml.kernels.pattern.Rows;
+import dev.cajeta.ml.kernels.pattern.Stable;
+import dev.cajeta.ml.kernels.pattern.piece.RmsScale;
+import dev.cajeta.ml.kernels.pattern.piece.SumSq;
+
+/** RMS norm, hand and chain, each timed after a launch of itself and after a launch of the other. */
+public class Od {
+    static void one(int64 rows, int64 cols) {
+        int32 reps = 200;
+        KernelBuffer<float32> x #= Sm.filled(rows * cols, 11L);
+        KernelBuffer<float32> w #= Sm.filled(cols, 5L);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) (rows * cols));
+        RowChain<SumSq, RmsScale, Rows, Stable, float32> op = heap RowChain<SumSq, RmsScale, Rows, Stable, float32>();
+        RowPlan<float32> p #= op.prepare();
+        KernelStream s #= KernelStream.current();
+        int64[] hh = heap int64[reps];
+        int64[] ch = heap int64[reps];
+        int64[] hc = heap int64[reps];
+        int64[] cc = heap int64[reps];
+        int32 it = 0 - 20;
+        while (it < reps) {
+            int32 v = 0;
+            while (v < 4) {
+                boolean hand = v == 0 || v == 1;
+                int64 t0 = Clock.nanoTime();
+                if (hand) { Norm.rms<float32>(out, x, w, rows, cols, 0.000001f); } else { p.run(s, out, x, w, rows, cols, 0.000001f); }
+                s.sync();
+                int64 d = Clock.nanoTime() - t0;
+                if (it >= 0) {
+                    if (v == 0) { ch[it] = d; }
+                    if (v == 1) { hh[it] = d; }
+                    if (v == 2) { hc[it] = d; }
+                    if (v == 3) { cc[it] = d; }
+                }
+                v = v + 1;
+            }
+            it = it + 1;
+        }
+        System.stdout.println("row\t" + rows + "x" + cols + "\thand after hand " + Sm.med(hh) + "\thand after chain " + Sm.med(ch)
+            + "\tchain after hand " + Sm.med(hc) + "\tchain after chain " + Sm.med(cc));
+    }
+
+    public static void main() {
+        Od.one(512L, 2560L);
+        Od.one(512L, 4096L);
+        Od.one(64L, 4096L);
+        Od.one(1L, 4096L);
+    }
+}

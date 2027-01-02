@@ -1,0 +1,79 @@
+package bench;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.pattern.Axis;
+import dev.cajeta.ml.kernels.pattern.Exact;
+import dev.cajeta.ml.kernels.pattern.Reduce;
+import dev.cajeta.ml.kernels.pattern.SegmentPlan;
+import dev.cajeta.ml.kernels.pattern.piece.Max;
+import dev.cajeta.ml.kernels.pattern.piece.Sum;
+
+/** kernel-patterns 3.9 (G2): Reduce through Axis against the hand axis kernel, interleaved on one buffer. */
+public class A {
+    static final int64 N = 16777216L;
+    static final int32 REPS = 40;
+
+    static int64 med(int64[] t) {
+        int32 n = (int32) t.count();
+        int32 i = 1;
+        while (i < n) {
+            int64 v = t[i];
+            int32 j = i - 1;
+            while (j >= 0 && t[j] > v) { t[j + 1] = t[j]; j = j - 1; }
+            t[j + 1] = v;
+            i = i + 1;
+        }
+        return t[n / 2];
+    }
+
+    static void pair<P>(String what, int32 op, int64 outer, int64 axisLen, int64 inner, KernelBuffer<float32> x) {
+        KernelStream s #= KernelStream.current();
+        int64 runs = outer * inner;
+        Reduce<P, Axis, Exact, float32> r = heap Reduce<P, Axis, Exact, float32>();
+        SegmentPlan<float32, float32> p #= r.prepare();
+        p.bind(Axis.of((uint32) inner, (uint32) axisLen));
+        KernelBuffer<float32> oh = heap KernelBuffer<float32>((uint64) runs);
+        KernelBuffer<float32> op2 = heap KernelBuffer<float32>((uint64) runs);
+        int64[] th = heap int64[A.REPS];
+        int64[] tp = heap int64[A.REPS];
+        int32 k = 0 - 5;
+        while (k < A.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Hand.alongAxis(oh, x, outer, axisLen, inner, op);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            p.run(s, op2, x, axisLen, runs);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (k >= 0) { th[k] = t1 - t0; tp[k] = t2 - t1; }
+            k = k + 1;
+        }
+        int64 mh = A.med(th);
+        int64 mp = A.med(tp);
+        System.stdout.println("row\t" + what + " " + outer + "x" + axisLen + "x" + inner + "\t" + (mh / 1000L) + "\t" + (mp / 1000L) + "\t" + (mp * 1000L / mh));
+    }
+
+    public static void main() {
+        float32[] src = heap float32[A.N];
+        int64 i = 0L;
+        while (i < A.N) { src[(int32) i] = (float32) ((i * 7919L) % 100003L - 50001L) * 0.00137f; i = i + 1L; }
+        KernelBuffer<float32> x = heap KernelBuffer<float32>((uint64) A.N);
+        x.upload(src);
+        A.pair<Sum>("sum", 0, 1L, 64L, 512L, x);
+        A.pair<Sum>("sum", 0, 1L, 64L, 4096L, x);
+        A.pair<Sum>("sum", 0, 64L, 128L, 512L, x);
+        A.pair<Sum>("sum", 0, 1L, 4096L, 4096L, x);
+        A.pair<Sum>("sum", 0, 1L, 65536L, 16L, x);
+        A.pair<Sum>("sum", 0, 4096L, 4096L, 1L, x);
+        A.pair<Sum>("sum", 0, 8192L, 9L, 64L, x);
+        A.pair<Sum>("sum", 0, 1024L, 1024L, 4L, x);
+        A.pair<Sum>("sum", 0, 256L, 256L, 16L, x);
+        A.pair<Sum>("sum", 0, 64L, 64L, 32L, x);
+        A.pair<Sum>("sum", 0, 1L, 8192L, 512L, x);
+        A.pair<Sum>("sum", 0, 1L, 8192L, 2048L, x);
+        A.pair<Max>("max", 2, 64L, 128L, 512L, x);
+        A.pair<Max>("max", 2, 1L, 4096L, 4096L, x);
+    }
+}

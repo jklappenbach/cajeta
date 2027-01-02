@@ -1,0 +1,77 @@
+package bench;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.Reduce;
+import dev.cajeta.ml.kernels.pattern.Axis;
+import dev.cajeta.ml.kernels.pattern.CellChain;
+import dev.cajeta.ml.kernels.pattern.CellPlan;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+import dev.cajeta.ml.kernels.pattern.piece.RowMean;
+import dev.cajeta.ml.kernels.pattern.piece.SumRows;
+import dev.cajeta.ml.kernels.pattern.piece.Unmapped;
+
+/** kernel-patterns 10.2.1.4.4: sums along an axis in ns, the hand kernel, the `Reduce` pattern and the axis chain in rotating order. */
+public class As {
+    static void one(int64 outer, int64 len, int64 inner) {
+        int32 reps = 300;
+        int64 n = outer * len * inner;
+        int64 runs = outer * inner;
+        if (n > 1000000L) { reps = 60; }
+        KernelBuffer<float32> x #= Sm.filled(n, 11L);
+        KernelBuffer<float32> out = heap KernelBuffer<float32>((uint64) runs);
+        KernelStream s #= KernelStream.current();
+        CellChain<RowMean, Unmapped, SumRows, Axis> op = heap CellChain<RowMean, Unmapped, SumRows, Axis>();
+        CellPlan<float32> sum #= op.prepare();
+        sum.bind(Axis.of((uint32) inner, (uint32) len));
+        int64[] th = heap int64[reps];
+        int64[] tr = heap int64[reps];
+        int64[] tc = heap int64[reps];
+        int32 it = 0 - 21;
+        while (it < reps) {
+            int32 v = 0;
+            while (v < 3) {
+                int32 w = (v + it + 21) % 3;
+                int64 t0 = Clock.nanoTime();
+                if (w == 0) { Reduce.alongAxis<float32>(out, x, outer, len, inner, Reduce.SUM); }
+                if (w == 1) { Patterns.sumAxis(s, out, x, outer, len, inner); }
+                if (w == 2) { sum.run(s, out, runs, len, 0.0f, x); }
+                s.sync();
+                int64 d = Clock.nanoTime() - t0;
+                if (it >= 0 && w == 0) { th[it] = d; }
+                if (it >= 0 && w == 1) { tr[it] = d; }
+                if (it >= 0 && w == 2) { tc[it] = d; }
+                v = v + 1;
+            }
+            it = it + 1;
+        }
+        System.stdout.println("row\tsumaxis\t" + outer + "x" + len + "x" + inner + "\t" + Sm.med(th) + "\t" + Sm.med(tr) + "\t" + Sm.med(tc));
+    }
+
+    public static void main() {
+        As.one(1L, 64L, 100L);
+        As.one(8L, 32L, 128L);
+        As.one(64L, 128L, 512L);
+        As.one(256L, 256L, 16L);
+        As.one(8192L, 9L, 64L);
+        As.one(1024L, 1024L, 4L);
+        As.one(1L, 8192L, 512L);
+        As.one(1L, 65536L, 16L);
+        As.one(1L, 4096L, 4096L);
+        As.one(256L, 16L, 1024L);
+    }
+
+    /** Where the chain passes the pattern as the inner extent grows, at three run lengths. */
+    public static void sweep() {
+        int64 inner = 2L;
+        while (inner <= 64L) {
+            As.one(8192L / inner, 16L, inner);
+            As.one(4096L / inner, 1024L, inner);
+            As.one(256L / inner, 8192L, inner);
+            As.one(65536L / inner, 64L, inner);
+            inner = inner * 2L;
+        }
+    }
+}

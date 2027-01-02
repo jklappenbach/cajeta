@@ -1,0 +1,16 @@
+package bench;
+
+/** Ladder rung: adds a constant and reads no bound value. */
+public final class AddConst {
+    public AddConst() { return; }
+    @Device
+    public static int32 columns() { return 0; }
+    @Device
+    public static int32 cells() { return 0; }
+    @Device
+    public static uint32 extent(uint32 cells, uint32 columns) { return 0; }
+    @Device
+    public static float32 apply(float32 sum, float32 column, float32 cell) {
+        return sum + 1.5f;
+    }
+}

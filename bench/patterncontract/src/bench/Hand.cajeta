@@ -1,0 +1,10 @@
+package bench;
+import cajeta.xpu.KernelBuffer;
+import dev.cajeta.ml.kernels.Gemm;
+import dev.cajeta.ml.kernels.MatVec;
+
+/** The hand dense kernels under their own names. */
+public final class Hand {
+    public static void gemm(KernelBuffer<float32> c, KernelBuffer<float32> a, KernelBuffer<float32> b, int64 m, int64 n, int64 k) { Gemm.wide<float32>(c, a, b, m, n, k); }
+    public static void matvec(KernelBuffer<float32> y, KernelBuffer<float32> w, KernelBuffer<float32> x, int64 rows, int64 cols) { MatVec.run<float32>(y, w, x, rows, cols); }
+}

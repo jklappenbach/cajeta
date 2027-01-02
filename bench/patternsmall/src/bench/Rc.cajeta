@@ -1,0 +1,369 @@
+package bench;
+import cajeta.lang.Cajeta;
+import cajeta.lang.String;
+import cajeta.lang.System;
+import cajeta.time.Clock;
+import cajeta.xpu.Device;
+import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.KernelStream;
+import dev.cajeta.ml.kernels.nn.Act;
+import dev.cajeta.ml.kernels.nn.Loss;
+import dev.cajeta.ml.kernels.nn.Norm;
+import dev.cajeta.ml.kernels.pattern.Patterns;
+
+/** kernel-patterns 10.2.1.5 prototype: the several-operand group chain against the hand L2 and layer norm VJPs. Medians in us: hand, chain; then elements that differ in bits. */
+public class Rc {
+    static final int32 REPS = 40;
+
+    static int64 differ(KernelBuffer<float32> a, KernelBuffer<float32> b, int64 n) {
+        float32[] ha = heap float32[n];
+        float32[] hb = heap float32[n];
+        a.download(ha);
+        b.download(hb);
+        int64 bad = 0L;
+        int64 i = 0L;
+        while (i < n) {
+            if (Cajeta.f32ToBits(ha[(int32) i]) != Cajeta.f32ToBits(hb[(int32) i])) { bad = bad + 1L; }
+            i = i + 1L;
+        }
+        return bad;
+    }
+
+    static void l2(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= Sm.filled(rows * cols, 3L);
+        KernelBuffer<float32> y #= Sm.filled(rows * cols, 11L);
+        KernelBuffer<float32> g #= Sm.filled(rows * cols, 23L);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> p = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Rc.REPS];
+        int64[] tp = heap int64[Rc.REPS];
+        int32 it = 0 - 4;
+        while (it < Rc.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Norm.l2rowsBack<float32>(h, x, y, g, rows, cols, 0.00000001f);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            Patterns.l2RowsBack(s, p, x, y, g, rows, cols, 0.00000001f);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        System.stdout.println("row\tl2back\t" + rows + "x" + cols + "\t" + (Sm.med(th) / 1000L) + "\t" + (Sm.med(tp) / 1000L) + "\t" + Rc.differ(h, p, rows * cols));
+    }
+
+    static void layer(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= Sm.filled(rows * cols, 3L);
+        KernelBuffer<float32> g #= Sm.filled(rows * cols, 23L);
+        KernelBuffer<float32> w #= Sm.filled(cols, 5L);
+        KernelBuffer<float32> mean #= Sm.filled(rows, 7L);
+        KernelBuffer<float32> inv #= Sm.filled(rows, 13L);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> p = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Rc.REPS];
+        int64[] tp = heap int64[Rc.REPS];
+        int32 it = 0 - 4;
+        while (it < Rc.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Norm.layerBack<float32>(h, g, x, w, mean, inv, rows, cols);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            Patterns.layerNormBack(s, p, g, x, w, mean, inv, rows, cols);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        System.stdout.println("row\tlayerback\t" + rows + "x" + cols + "\t" + (Sm.med(th) / 1000L) + "\t" + (Sm.med(tp) / 1000L) + "\t" + Rc.differ(h, p, rows * cols));
+    }
+
+    /** Largest relative difference between `a` and `b`, in parts per million. */
+    static int64 apart(KernelBuffer<float32> a, KernelBuffer<float32> b, int64 n) {
+        float32[] ha = heap float32[n];
+        float32[] hb = heap float32[n];
+        a.download(ha);
+        b.download(hb);
+        float32 worst = 0.0f;
+        int64 i = 0L;
+        while (i < n) {
+            float32 d = ha[(int32) i] - hb[(int32) i];
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 m = hb[(int32) i];
+            if (m < 0.0f) { m = 0.0f - m; }
+            if (m < 0.001f) { m = 0.001f; }
+            if (d / m > worst) { worst = d / m; }
+            i = i + 1L;
+        }
+        return (int64) (worst * 1000000.0f);
+    }
+
+    /** The softmax VJP at one shape, hand then chain: medians in us, elements that differ in bits, worst relative difference. */
+    static void soft(int64 rows, int64 cols, boolean logForm) {
+        KernelBuffer<float32> y #= Sm.filled(rows * cols, 3L);
+        KernelBuffer<float32> g #= Sm.filled(rows * cols, 23L);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> p = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Rc.REPS];
+        int64[] tp = heap int64[Rc.REPS];
+        int32 it = 0 - 4;
+        while (it < Rc.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Act.softmaxBackward<float32>(h, y, g, rows, cols, logForm);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            Patterns.softmaxBack(s, p, y, g, rows, cols, logForm);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        System.stdout.println("row\t" + (logForm ? "logsoftback" : "softback") + "\t" + rows + "x" + cols + "\t" + (Sm.med(th) / 1000L) + "\t" + (Sm.med(tp) / 1000L) + "\t" + Rc.differ(h, p, rows * cols) + "\t" + Rc.apart(h, p, rows * cols) + "ppm");
+    }
+
+    /** The cosine rows at one shape, hand then chain: medians in us, rows whose cosine differs in bits. */
+    static void cos(int64 rows, int64 cols) {
+        KernelBuffer<float32> a #= Sm.filled(rows * cols, 3L);
+        KernelBuffer<float32> b #= Sm.filled(rows * cols, 11L);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> p = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> hc = heap KernelBuffer<float32>((uint64) (rows * 3L));
+        KernelBuffer<float32> pc = heap KernelBuffer<float32>((uint64) (rows * 3L));
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Rc.REPS];
+        int64[] tp = heap int64[Rc.REPS];
+        int32 it = 0 - 4;
+        while (it < Rc.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Loss.cosineRows<float32>(h, hc, a, b, rows, cols, 0.00000001f);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            Patterns.cosineRows(s, p, pc, a, b, rows, cols, 0.00000001f);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        System.stdout.println("row\tcosine\t" + rows + "x" + cols + "\t" + (Sm.med(th) / 1000L) + "\t" + (Sm.med(tp) / 1000L) + "\t" + Rc.differ(h, p, rows) + "\t" + Rc.apart(h, p, rows) + "ppm");
+    }
+
+    /** Layer norm with saved statistics at one shape, hand then chain: medians in us, elements that differ in bits, rows whose mean or 1/std differ. */
+    static void saved(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= Sm.filled(rows * cols, 3L);
+        KernelBuffer<float32> w #= Sm.filled(cols, 5L);
+        KernelBuffer<float32> b #= Sm.filled(cols, 7L);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> p = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> hm = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> pm = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> hi = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> pi = heap KernelBuffer<float32>((uint64) rows);
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Rc.REPS];
+        int64[] tp = heap int64[Rc.REPS];
+        int32 it = 0 - 4;
+        while (it < Rc.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Norm.layerSaved<float32>(h, hm, hi, x, w, b, rows, cols, 0.00001f);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            Patterns.layerNormSaved(s, p, pm, pi, x, w, b, rows, cols, 0.00001f);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        System.stdout.println("row\tlayersaved\t" + rows + "x" + cols + "\t" + (Sm.med(th) / 1000L) + "\t" + (Sm.med(tp) / 1000L) + "\t" + Rc.differ(h, p, rows * cols) + "\t" + (Rc.differ(hm, pm, rows) + Rc.differ(hi, pi, rows)));
+    }
+
+    /** The cross-entropy rows at one shape, hand then chain: medians in us, rows whose log-sum-exp differs in bits, rows whose loss differs. */
+    static void xent(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= Sm.filled(rows * cols, 3L);
+        float32[] tg = heap float32[rows];
+        int64 r = 0L;
+        while (r < rows) { tg[(int32) r] = (float32) ((r * 7L + 3L) % cols); r = r + 1L; }
+        KernelBuffer<float32> targets = heap KernelBuffer<float32>((uint64) rows);
+        targets.upload(tg);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> p = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> hl = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> pl = heap KernelBuffer<float32>((uint64) rows);
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Rc.REPS];
+        int64[] tp = heap int64[Rc.REPS];
+        int32 it = 0 - 4;
+        while (it < Rc.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Act.crossEntropyRows<float32>(h, hl, x, targets, rows, cols);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            Patterns.crossEntropyRows(s, p, pl, x, targets, rows, cols);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        System.stdout.println("row\tcrossentropy\t" + rows + "x" + cols + "\t" + (Sm.med(th) / 1000L) + "\t" + (Sm.med(tp) / 1000L) + "\t" + Rc.differ(h, p, rows) + "\t" + Rc.differ(hl, pl, rows));
+    }
+
+    static void l2f(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= Sm.filled(rows * cols, 3L);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelBuffer<float32> p = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[Rc.REPS];
+        int64[] tp = heap int64[Rc.REPS];
+        int32 it = 0 - 4;
+        while (it < Rc.REPS) {
+            int64 t0 = Clock.nanoTime();
+            Norm.l2rows<float32>(h, x, rows, cols, 0.00000001f);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            Patterns.l2Rows(s, p, x, rows, cols, 0.00000001f);
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (it >= 0) { th[it] = t1 - t0; tp[it] = t2 - t1; }
+            it = it + 1;
+        }
+        System.stdout.println("row\tl2rows\t" + rows + "x" + cols + "\t" + (Sm.med(th) / 1000L) + "\t" + (Sm.med(tp) / 1000L) + "\t" + Rc.differ(h, p, rows * cols));
+    }
+
+    /** The cross-entropy rows at one shape in ns, hand then chain, 400 repetitions with the call order alternating. */
+    static void xentFine(int64 rows, int64 cols) {
+        KernelBuffer<float32> x #= Sm.filled(rows * cols, 3L);
+        float32[] tg = heap float32[rows];
+        int64 r = 0L;
+        while (r < rows) { tg[(int32) r] = (float32) ((r * 7L + 3L) % cols); r = r + 1L; }
+        KernelBuffer<float32> targets = heap KernelBuffer<float32>((uint64) rows);
+        targets.upload(tg);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) rows);
+        KernelBuffer<float32> hl = heap KernelBuffer<float32>((uint64) rows);
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[400];
+        int64[] tp = heap int64[400];
+        int32 it = 0 - 20;
+        while (it < 400) {
+            int32 v = 0;
+            while (v < 2) {
+                boolean hand = (v + it + 20) % 2 == 0;
+                int64 t0 = Clock.nanoTime();
+                if (hand) { Act.crossEntropyRows<float32>(h, hl, x, targets, rows, cols); } else { Patterns.crossEntropyRows(s, h, hl, x, targets, rows, cols); }
+                s.sync();
+                int64 d = Clock.nanoTime() - t0;
+                if (it >= 0 && hand) { th[it] = d; }
+                if (it >= 0 && !hand) { tp[it] = d; }
+                v = v + 1;
+            }
+            it = it + 1;
+        }
+        System.stdout.println("row\txentfine\t" + rows + "x" + cols + "\t" + Sm.med(th) + "\t" + Sm.med(tp));
+    }
+
+    /** Cross-entropy shapes around the wave form's limit, finely timed. */
+    public static void fine() {
+        Rc.xentFine(64L, 10L);
+        Rc.xentFine(8192L, 128L);
+        Rc.xentFine(8192L, 256L);
+        Rc.xentFine(8192L, 512L);
+        Rc.xentFine(32768L, 512L);
+        Rc.xentFine(8192L, 1024L);
+    }
+
+    /** The cross-entropy VJP (`kind` 0) or the cosine VJP (1), hand against chain in ns, alternating order. */
+    static void backFine(int32 kind, int64 rows, int64 cols) {
+        int32 reps = 400;
+        if (rows * cols > 1000000L) { reps = 100; }
+        KernelBuffer<float32> x #= Sm.filled(rows * cols, 3L);
+        KernelBuffer<float32> y #= Sm.filled(rows * cols, 11L);
+        KernelBuffer<float32> cr #= Sm.filled(rows, 13L);
+        KernelBuffer<float32> cache #= Sm.filled(rows * 3L, 17L);
+        KernelBuffer<float32> one #= Sm.filled(1L, 5L);
+        float32[] tg = heap float32[rows];
+        int64 r = 0L;
+        while (r < rows) { tg[(int32) r] = (float32) ((r * 7L + 3L) % cols); r = r + 1L; }
+        KernelBuffer<float32> targets = heap KernelBuffer<float32>((uint64) rows);
+        targets.upload(tg);
+        KernelBuffer<float32> h = heap KernelBuffer<float32>((uint64) (rows * cols));
+        KernelStream s #= KernelStream.current();
+        int64[] th = heap int64[reps];
+        int64[] tp = heap int64[reps];
+        int32 it = 0 - 20;
+        while (it < reps) {
+            int32 v = 0;
+            while (v < 2) {
+                boolean hand = (v + it + 20) % 2 == 0;
+                int64 t0 = Clock.nanoTime();
+                if (kind == 0) {
+                    if (hand) { Loss.nllBackward<float32>(h, x, cr, targets, one, rows, cols); } else { Patterns.crossEntropyBack(s, h, x, cr, targets, one, rows, cols); }
+                } else {
+                    if (hand) { Loss.cosineBackward<float32>(h, cr, x, y, cache, rows, cols, 0.00000001f, true); } else { Patterns.cosineBack(s, h, cr, x, y, cache, rows, cols, 0.00000001f, true); }
+                }
+                s.sync();
+                int64 d = Clock.nanoTime() - t0;
+                if (it >= 0 && hand) { th[it] = d; }
+                if (it >= 0 && !hand) { tp[it] = d; }
+                v = v + 1;
+            }
+            it = it + 1;
+        }
+        String what = "nllback";
+        if (kind == 1) { what = "cosback"; }
+        System.stdout.println("row\t" + what + "\t" + rows + "x" + cols + "\t" + Sm.med(th) + "\t" + Sm.med(tp));
+    }
+
+    public static void backs() {
+        int32 kind = 0;
+        while (kind < 2) {
+            Rc.backFine(kind, 64L, 10L);
+            Rc.backFine(kind, 64L, 1000L);
+            Rc.backFine(kind, 8192L, 128L);
+            Rc.backFine(kind, 8192L, 512L);
+            Rc.backFine(kind, 1024L, 4096L);
+            Rc.backFine(kind, 256L, 32768L);
+            Rc.backFine(kind, 1L, 1000000L);
+            kind = kind + 1;
+        }
+    }
+
+    /** The open G2 rows and the two loss gradients. */
+    public static void small() {
+        Rc.fine();
+        Rc.backs();
+    }
+
+    public static void main() {
+        Rc.l2f(8192L, 512L);
+        Rc.l2f(1024L, 2048L);
+        Rc.l2f(64L, 100L);
+        Rc.l2(8192L, 512L);
+        Rc.l2(1024L, 2048L);
+        Rc.l2(64L, 100L);
+        Rc.layer(8192L, 512L);
+        Rc.layer(1024L, 2048L);
+        Rc.layer(64L, 100L);
+        Rc.soft(65536L, 128L, false);
+        Rc.soft(65536L, 128L, true);
+        Rc.soft(8192L, 512L, false);
+        Rc.soft(4096L, 256L, false);
+        Rc.soft(4096L, 100L, false);
+        Rc.soft(1024L, 2048L, false);
+        Rc.soft(256L, 4096L, true);
+        Rc.soft(64L, 10L, true);
+        Rc.cos(8192L, 512L);
+        Rc.cos(65536L, 128L);
+        Rc.cos(1024L, 2048L);
+        Rc.cos(64L, 100L);
+        Rc.saved(8192L, 512L);
+        Rc.saved(65536L, 128L);
+        Rc.saved(4096L, 1024L);
+        Rc.saved(1024L, 4096L);
+        Rc.saved(64L, 100L);
+        Rc.xent(64L, 10L);
+        Rc.xent(64L, 1000L);
+        Rc.xent(8192L, 512L);
+        Rc.xent(1024L, 4096L);
+        Rc.xent(256L, 32768L);
+    }
+}
