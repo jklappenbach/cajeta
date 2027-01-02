@@ -725,7 +725,11 @@ p.run(s, x, layer, cache, At.rows(pgBases, positions, n));    // batched decode
   a block format) and the norm weights as float32.
 - **15.3.14** The order contract is a type argument. Under `Free` the plan may round the
   activations to q8_K or float16 where the weight's route calls for it, as llm's routes do.
-  Under `Stable` the activations stay float32.
+  Under `Stable` the activations stay float32. A form that rounds to float16 is right only
+  while its operands are inside float16's range, 65,504 in magnitude: a value past it rounds
+  to infinity and so does the result (17.3.2). Decided with Julian 2027-01-02; not chosen: a
+  launch that raises when a packed row passes the range, and keeping the rounding members out
+  of the plans.
 - **15.3.15** The plan lists the kernel each step runs and marks the steps that run a
   definition form (15.0.1).
 
@@ -927,7 +931,8 @@ Unit 18).
   vector load.
 - **17.3.2** When the device has matrix hardware for the stored type, a member may feed it the
   stored values directly. That is allowed under `Stable`. A member that rounds operands to a
-  narrower type is allowed only under `Free` (4.7).
+  narrower type is allowed only under `Free` (4.7), and it holds only for operands inside the
+  narrower type's range: when an operand is past it, the result is infinite, not an error.
 - **17.3.3** When the device has no matrix hardware for a codec (bfloat16 on Vulkan), the plan
   takes a lanes member. The author's code does not change.
 - **17.3.4** int8 operands accumulate in int32 and give the same bits on every device.
