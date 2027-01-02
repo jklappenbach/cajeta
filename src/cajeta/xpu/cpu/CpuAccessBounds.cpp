@@ -1074,10 +1074,23 @@ private:
         return slot && !storedOwners(slot).empty() ? read : nullptr;
     }
 
-    // An access at an address read back from a per-item slot: it has to be inside one of the owners whose
-    // addresses are stored there, whatever the slot holds.
+    // The lane `at` rests on, when it is one lane of a vector of addresses and that lane has an owner: where a
+    // host has no masked store, each lane's store is made through its own address. Checked as a kept address.
+    Instruction* ownedLane(Value* at) {
+        auto* lane = dyn_cast<ExtractElementInst>(rootOf(at));
+        auto* which = lane && lane->getType()->isPointerTy() ? dyn_cast<ConstantInt>(lane->getIndexOperand()) : nullptr;
+        SmallVector<Value*, 16> owners;
+        if (!which || !laneOwners(lane->getVectorOperand(), owners, 0)) return nullptr;
+        if (which->getZExtValue() >= owners.size() || !owners[which->getZExtValue()]) return nullptr;
+        laneOwner[lane] = {owners[which->getZExtValue()]};
+        return lane;
+    }
+
+    // An access at an address read back from a per-item slot, or at a lane ownedLane found: it has to be inside
+    // one of the owners the address can have, whatever it holds.
     void checkKept(const Access& a) {
-        const SmallVector<Value*, 2>& owners = storedOwners(addressSlot(a.kept));
+        auto found = laneOwner.find(a.kept);
+        const SmallVector<Value*, 2>& owners = found != laneOwner.end() ? found->second : storedOwners(addressSlot(a.kept));
         SmallVector<Value*, 2> rooms;
         for (Value* base : owners) rooms.push_back(limit(base, a.bytes));
         IRBuilder<> b(a.in);
@@ -1319,6 +1332,11 @@ private:
         }
         if (Instruction* kept = keptOf(a.at)) {
             a.kept = kept;
+            all.push_back(a);
+            return;
+        }
+        if (Instruction* lane = ownedLane(a.at)) {
+            a.kept = lane;
             all.push_back(a);
             return;
         }
@@ -1770,6 +1788,8 @@ private:
     const DataLayout& dl;
     Value* lengths = nullptr;
     unsigned unnamed = 0;
+    // The owner of each lane ownedLane found.
+    std::map<const Instruction*, SmallVector<Value*, 2>> laneOwner;
     // The accesses note counted, and the number a fault reports them under.
     std::vector<Instruction*> untied;
     static constexpr int kUntied = -4;
