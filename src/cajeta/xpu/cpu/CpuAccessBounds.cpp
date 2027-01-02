@@ -1064,9 +1064,12 @@ private:
     }
 
     // The read that gives back the address `at` rests on, when the address was kept in a per-item slot and
-    // every address stored there has an owner.
+    // every address stored there has an owner. `at` may be one lane of a vector of such addresses.
     Instruction* keptOf(Value* at) {
-        auto* read = dyn_cast<Instruction>(rootOf(at));
+        Value* root = rootOf(at);
+        if (auto* lane = dyn_cast<ExtractElementInst>(root); lane && lane->getType()->isPointerTy())
+            root = rootOf(lane->getVectorOperand());
+        auto* read = dyn_cast<Instruction>(root);
         AllocaInst* slot = read ? addressSlot(read) : nullptr;
         return slot && !storedOwners(slot).empty() ? read : nullptr;
     }
