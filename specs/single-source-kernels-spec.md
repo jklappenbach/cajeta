@@ -297,6 +297,26 @@ may change them; the use cases below hold whatever the final spelling is.
   Unit 1a ports real kernels to them on paper before anything is built.
 - 9.3 A miss keeps the pair (1.5.3). Not chosen: accepting a stated cpu price to remove a pair
   sooner.
+- 9.3a Decided by Julian 2027-01-02 from the design study (`agents/single-source-api-design.md`
+  section 8), each against the option named after it:
+  - Row chains: when a cpu body is deleted, the cpu keeps its own bits for now, one source
+    instantiated per device under `Free` (D3 a). Not chosen: one `Exact` tree on every device.
+  - The quantized matrix-vector product: kernel-drivers 7.1 (each device class its own driver,
+    weight packing and values) is reversed family by family, a family moving only when its
+    values are within cajeta-llm's tolerance, it passes G2, and llm's model benches hold (D4 a).
+    Not chosen: keep the fork.
+  - The eight smaller decisions as recommended: the GPU's float order in the mat-vec port (D5 a);
+    no cost label at the launch, the pool reads the manifest (D6 a); `Group` stays as the
+    device-width gang (D7 a); a second launch for a step that must follow all teams (D8 a); the
+    sign of zero made canonical in an order-free max whose bits are written (D9 a); the order
+    contract controls fusion in a kernel and every helper, in place of `@Unfused` per class
+    (D10 a); levels spelled as loops over `Work.dim` (D11 a); the speculative scan and the
+    serial top-k keep their cpu forms, registered, until measured (D12 a).
+- 9.3b Open, Julian's: which of four designs to build (D1, D2): constructs with a new cpu
+  emitter; the same constructs on today's vectoriser; lane-typed values; library skeletons
+  only. He asked for a report showing how the current code solves one problem and a page for
+  each option. The problem is one token through a decoder layer; prefill was set aside because
+  its bulk is matrix-core kernels that stay restricted by capability under every option.
 - 9.4 Not known: whether a per-lane body can match a cache-blocked cpu GEMM tile. Unit 1 measures
   it before any design depends on it.
 - 9.4a Not known: whether a workgroup body (256 lanes a row, a join through shared memory) can
