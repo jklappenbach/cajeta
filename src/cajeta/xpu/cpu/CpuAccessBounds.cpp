@@ -46,6 +46,18 @@ unsigned deviceBlockItems(const Function& kernel);
 
 namespace {
 
+// Marks a constant table that openTable made writable for the time its block is optimized.
+constexpr const char* kOpenTable = "cajeta.xpu.table.open";
+
+// Makes the tables openTable opened constant again, once the block's checks are placed.
+void closeTables(Module& m) {
+    for (GlobalVariable& table : m.globals()) {
+        if (!table.hasMetadata(kOpenTable)) continue;
+        table.setConstant(true);
+        table.setMetadata(kOpenTable, nullptr);
+    }
+}
+
 // What the values in a block can be, worked out when it is built: enough to show that an index into one of
 // the kernel's own arrays stays inside it. A read of a slot that was filled with zero before it is zero or one
 // of the values stored to the slot. The range of a vector is that of all its lanes.
@@ -461,6 +473,16 @@ public:
         return shown;
     }
 
+    // A constant table with an access not shown inside it stops being constant until closeTables: a pass that
+    // reads a table's values takes every access as in range, and would fold the access away before its check.
+    void openTable(const Group& g, Ranges& ranges) {
+        auto* table = dyn_cast_or_null<GlobalVariable>(owner(g.first.at));
+        if (!table || !table->isConstant() || !table->hasLocalLinkage() || inside(g, ranges)) return;
+        table->setConstant(false);
+        table->setMetadata(kOpenTable, MDNode::get(f.getContext(), {}));
+        if (noted) errs() << "[access-bounds] " << f.getName() << ": table " << table->getName() << " is not read as constant until its checks are placed\n";
+    }
+
     unsigned showArraysHeld(ArrayRef<Access> all) {
         PassBuilder pb;
         LoopAnalysisManager lam; FunctionAnalysisManager fam; CGSCCAnalysisManager cam; ModuleAnalysisManager mam;
@@ -473,6 +495,7 @@ public:
         const bool told = why && f.getName().contains(why);
         std::map<AllocaInst*, bool> arrays;
         for (const Group& g : grouped(all)) {
+            openTable(g, ranges);
             auto* slot = dyn_cast_or_null<AllocaInst>(g.first.fork || g.first.kept || g.first.handle ? nullptr : owner(g.first.at));
             if (!slot || itemSlots(slot) || !ownBytes(slot)) continue;
             auto [it, fresh] = arrays.try_emplace(slot, reachedOnlyByAccesses(slot));
@@ -1961,7 +1984,9 @@ unsigned checkBufferAccesses(Function& wrapper, unsigned realArgs, unsigned bloc
     static const bool note = std::getenv("CAJETA_XPU_CPU_BOUNDS_NOTE") != nullptr;
     AccessBounds bounds(wrapper, realArgs, blockSizes, mostItems, trap, ownMemory, note);
     bounds.withHandles(arrayArgs, wordArgs);
-    return bounds.run();
+    const unsigned loose = bounds.run();
+    closeTables(*wrapper.getParent());
+    return loose;
 }
 
 } // namespace cajeta::xpu::cpu

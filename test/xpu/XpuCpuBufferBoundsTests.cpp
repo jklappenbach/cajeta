@@ -168,6 +168,16 @@ public class B {
         uint32 i = KernelThread.globalIdX();
         out[(int64) i] = t[(int64) (i + off)];
     }
+    @Kernel public static void table8(KernelBuffer<int32> out, uint32 off) {
+        int32[] t = [10, 20, 30, 40, 50, 60, 70, 80];
+        uint32 i = KernelThread.globalIdX();
+        out[(int64) i] = t[(int64) (i + off)];
+    }
+    @Kernel public static void table16(KernelBuffer<int32> out, uint32 off) {
+        int32[] t = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
+        uint32 i = KernelThread.globalIdX();
+        out[(int64) i] = t[(int64) (i + off)];
+    }
 
     /** 1, plus 2, 4 and 8 for each of the three texts the message holds. */
     static int32 said(XpuLaunchException e, String a, String b, String c) {
@@ -486,6 +496,21 @@ public class B {
             return B.said(e, "own shared or local arrays", "would pass its end", "'table'");
         }
     }
+    /** A table of `n` (8 or 16) read by a block of `n` items from `off`: 100 + the last element read, or the refusal. */
+    public static int32 wideTableAt(uint32 n, uint32 off) {
+        KernelBuffer<int32> out #= B.of((int64) n, 0, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            if (n == 8) { table8.launch(s, grid: [1], block: [8])(out, off); }
+            else { table16.launch(s, grid: [1], block: [16])(out, off); }
+            s.sync();
+            int32[] h = heap int32[n];
+            out.download(h);
+            return 100 + h[n - 1];
+        } catch (XpuLaunchException e) {
+            return B.said(e, "own shared or local arrays", "would pass its end", "'table");
+        }
+    }
     /** Through a slice of elements 16 to 32 of 64: 100 + the sevens inside it + 1000 for each outside. */
     public static int32 sliceFill(uint32 off) {
         KernelBuffer<int32> whole #= B.of(64, 0, 0);
@@ -678,6 +703,14 @@ TEST_F(XpuCpuBufferBounds, aBlockOverTheDeclaredLimitRunsNothing) {
 TEST_F(XpuCpuBufferBounds, aLocalArrayIsCheckedAgainstItsElements) {
     EXPECT_EQ(run("tableAt", uint32_t(0)), 140);
     EXPECT_EQ(run("tableAt", uint32_t(1)), kRefusedNamingAll);
+}
+
+// A block as long as the table reads it with one vector load on some machine: 4, 8 or 16 lanes.
+TEST_F(XpuCpuBufferBounds, aTableReadByOneVectorIsChecked) {
+    EXPECT_EQ(run("wideTableAt", uint32_t(8), uint32_t(0)), 180);
+    EXPECT_EQ(run("wideTableAt", uint32_t(8), uint32_t(1)), kRefusedNamingAll);
+    EXPECT_EQ(run("wideTableAt", uint32_t(16), uint32_t(0)), 260);
+    EXPECT_EQ(run("wideTableAt", uint32_t(16), uint32_t(1)), kRefusedNamingAll);
 }
 
 TEST_F(XpuCpuBufferBounds, aSliceIsCheckedAgainstItsOwnEnd) {
