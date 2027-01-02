@@ -95,6 +95,18 @@ namespace nvidia {
     };
     std::vector<PtxasKernelStats> parsePtxasVerbose(const std::string& text);
 
+    // The registers of one SM on the parts cajeta assembles for. The driver
+    // refuses a launch whose block needs more (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES).
+    inline constexpr unsigned kSmRegisters = 65536;
+
+    // True when one full block of `maxThreads` threads at `registers` each is
+    // over an SM's register file, so the stated block can never launch. False
+    // when either is unknown (0).
+    constexpr bool fullBlockOverRegisterFile(unsigned registers, unsigned maxThreads) {
+        return registers != 0 && maxThreads != 0
+            && (unsigned long long) registers * maxThreads > kSmRegisters;
+    }
+
 } // namespace nvidia
 } // namespace xpu
 } // namespace cajeta

@@ -193,6 +193,21 @@ namespace nvidia {
                 std::optional<unsigned> pinned;
                 if (auto attr = XpuKernelAttr::from(*method))
                     pinned = attr->maxThreadsAt(32);
+                // The stated block at the registers ptxas gave the kernel: over an
+                // SM's register file the driver rejects every such launch (701), so
+                // say it here, where the author can change the declaration.
+                if (pinned && fullBlockOverRegisterFile(manifest.vgpr.value_or(0), *pinned)) {
+                    reportUnloweredKernel(*method, entryName, "nvptx",
+                        "a full block of " + std::to_string(*pinned) + " threads at the "
+                        + std::to_string(*manifest.vgpr) + " registers ptxas assigned needs "
+                        + std::to_string((unsigned long long) *pinned * *manifest.vgpr)
+                        + " registers, over the " + std::to_string(kSmRegisters)
+                        + " of an SM: the stated block can never launch (the driver rejects "
+                        "it with CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES). State a smaller "
+                        "@Occupancy maxThreads or a maxRegisters of at most "
+                        + std::to_string(kSmRegisters / *pinned), arch);
+                    continue;
+                }
                 fillOccupancy(manifest, arch, pinned);
             }
             applyAccess(manifest, access);
