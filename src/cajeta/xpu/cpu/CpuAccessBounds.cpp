@@ -1384,7 +1384,7 @@ private:
 
     // What `at` points into: an argument, whose bytes the launch gives, or memory of the kernel's own, a slot
     // or a global (its shared and local arrays), whose bytes are its allocation. Null when neither.
-    Value* owner(Value* at) {
+    Value* owner(Value* at, unsigned depth = 0) {
         Value* p = at;
         for (unsigned hops = 0; hops < 64; ++hops) {
             if (Value* mine = owned(p)) return mine;
@@ -1402,10 +1402,24 @@ private:
                 continue;
             }
             if (Value* same = p->getType()->isVectorTy() ? const_cast<Value*>(getSplatValue(p)) : nullptr) { p = same; continue; }
-            if (isa<PHINode>(p) || isa<SelectInst>(p)) return owned(const_cast<Value*>(getUnderlyingObject(p, 20)));
+            if (isa<PHINode>(p) || isa<SelectInst>(p)) {
+                if (Value* mine = owned(const_cast<Value*>(getUnderlyingObject(p, 20)))) return mine;
+                return depth < 4 ? joinedOwner(p, depth) : nullptr;
+            }
             return nullptr;
         }
         return nullptr;
+    }
+    // The one owner every way into a join of branches or a choice rests on; null when they differ or one has none.
+    Value* joinedOwner(Value* join, unsigned depth) {
+        Value* one = nullptr;
+        for (Value* from : joined(join)) {
+            if (from == join) continue;
+            Value* mine = owner(from, depth + 1);
+            if (!mine || (one && mine != one)) return nullptr;
+            one = mine;
+        }
+        return one;
     }
     Value* owned(Value* p) {
         if (auto* arg = dyn_cast<Argument>(p)) {

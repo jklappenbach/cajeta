@@ -144,6 +144,22 @@ public class B {
         out[(int64) i] = src[(int64) (i + off)];
     }
     @Kernel @Wave(width = 32)
+    public static void bases(KernelBuffer<int32> counts, KernelBuffer<int64> lefts, uint32 blocks, uint32 off) {
+        int32 carry = 0;
+        uint32 k = 0;
+        while (k < blocks) {
+            uint32 b = k + KernelThread.x();
+            int32 v = 0;
+            if (b < blocks) { v = counts[b]; }
+            int32 before = Workgroup.scan(GroupOp.Add, v);
+            int32 total = Workgroup.reduce(GroupOp.Add, v);
+            if (b < blocks) { counts[b] = carry + before; }
+            carry = carry + total;
+            k = k + Workgroup.dimX();
+        }
+        if (KernelThread.x() == 0) { lefts[Workgroup.x() + off] = (int64) carry; }
+    }
+    @Kernel @Wave(width = 32)
     public static void summed(KernelBuffer<int32> out, KernelBuffer<int32> in, uint32 off) {
         uint32 g = KernelThread.globalIdX();
         int32 v = in[g];
@@ -460,6 +476,27 @@ public class B {
             return B.said(e, "argument 1", "64 bytes", "'chosen'");
         }
     }
+    /** `lefts` is elements 4 to 8 of 16: 100 + the sums of 64 ones stored inside it + 1000 for each outside. */
+    public static int32 basesAt(uint32 off) {
+        KernelBuffer<int32> counts #= B.of(64, 1, 0);
+        int64[] h = heap int64[16];
+        KernelBuffer<int64> whole = heap KernelBuffer<int64>((uint64) 16);
+        whole.upload(h);
+        KernelBuffer<int64> lefts #= whole.slice((uint64) 4, (uint64) 4);
+        KernelStream s #= KernelStream.current();
+        int32 r = 100;
+        try {
+            bases.launch(s, grid: [1], block: [32])(counts, lefts, 64, off);
+            s.sync();
+        } catch (XpuLaunchException e) {
+            r = B.said(e, "argument 1", "32 bytes", "'bases'");
+        }
+        whole.download(h);
+        for (int64 j = 0; j < 16; ++j) {
+            if (h[j] == 64) { if (j >= 4 && j < 8) { r = r + 1; } else { r = r + 1000; } }
+        }
+        return r;
+    }
     /** Through a slice of elements 32 to 64 of 128: 100 + the sums of 32 ones inside it + 1000 for each outside. */
     public static int32 summedAt(uint32 off) {
         KernelBuffer<int32> whole #= B.of(128, 0, 0);
@@ -730,6 +767,15 @@ TEST_F(XpuCpuBufferBounds, aReadOfABufferChosenByAConditionIsCheckedAgainstTheOn
     EXPECT_EQ(run("chosenAt", uint32_t(0), uint32_t(16)), kRefusedNamingAll);
     EXPECT_EQ(run("chosenAt", uint32_t(1), uint32_t(17)), kRefusedNamingAll);
     EXPECT_EQ(run("chosenAt", uint32_t(1), uint32_t(4000000000u)), kRefusedNamingAll);
+}
+
+// One work item stores a workgroup's total after a loop of barriers: a scatter through a join of two splats of
+// the same element's address (cajeta-xgboost's levelBases).
+TEST_F(XpuCpuBufferBounds, aStoreByOneItemAfterALoopOfBarriersIsChecked) {
+    EXPECT_EQ(run("basesAt", uint32_t(0)), 101);
+    EXPECT_EQ(run("basesAt", uint32_t(3)), 101);
+    EXPECT_EQ(run("basesAt", uint32_t(4)), kRefusedNamingAll);
+    EXPECT_EQ(run("basesAt", uint32_t(4000000000u)), kRefusedNamingAll);
 }
 
 // `out[i] = Workgroup.reduce(...)` works out the element's address before the barrier and stores after it.
