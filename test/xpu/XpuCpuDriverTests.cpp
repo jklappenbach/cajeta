@@ -55,6 +55,9 @@ extern "C" void __cajeta_xpu_set_cpu_wave(int32_t lanes);
 extern "C" void __cajeta_xpu_register_kernel_params(const char* name, int32_t count,
                                                     const uint8_t* kind,
                                                     const uint32_t* byteSize);
+// What a checked block calls: the launch's buffer lengths and the fault report.
+extern "C" const int64_t* __cajeta_xpu_cpu_block_lengths(void);
+extern "C" void __cajeta_xpu_cpu_bounds_fault(int32_t arg, int64_t at);
 extern "C" void __cajeta_xpu_register_kernel_manifest(const char* kernelName,
                                                       int32_t backend,
                                                       const char* arch,
@@ -143,6 +146,13 @@ std::unique_ptr<llvm::orc::LLJIT> registerKernel(Compiler& compiler,
     // And the param shapes the ctor registers since c3eee470, for the same reason.
     syms[mangle("__cajeta_xpu_register_kernel_params")] = llvm::orc::ExecutorSymbolDef(
         llvm::orc::ExecutorAddr::fromPtr(&__cajeta_xpu_register_kernel_params),
+        llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable);
+    // And the two a block with access checks calls, for the same reason.
+    syms[mangle("__cajeta_xpu_cpu_block_lengths")] = llvm::orc::ExecutorSymbolDef(
+        llvm::orc::ExecutorAddr::fromPtr(&__cajeta_xpu_cpu_block_lengths),
+        llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable);
+    syms[mangle("__cajeta_xpu_cpu_bounds_fault")] = llvm::orc::ExecutorSymbolDef(
+        llvm::orc::ExecutorAddr::fromPtr(&__cajeta_xpu_cpu_bounds_fault),
         llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable);
     if (auto err = JD.define(llvm::orc::absoluteSymbols(std::move(syms)))) {
         failure = llvm::toString(std::move(err));
