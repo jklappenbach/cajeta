@@ -61,26 +61,54 @@ form the library offers.
   item) took 1 ms on amdgpu against 10 us for an element a thread.
 - 1.2.1b kernel-patterns 8.3 requires the fork: "When the cpu runs a pattern, it runs the cpu
   form, never a GPU-shaped form through the software tile." This spec reverses that use case.
+- 1.2.1c The kernels library's 74 (`agents/single-source-causes-kernels-hand.md`): 14 use a
+  matrix core; the 13 built for the cpu and two GPUs are forked only against Vulkan, 8 of them
+  for a pin gap or a code-generation workaround and not for hardware; 23 block-quant drivers
+  differ by a recorded decision (kernel-drivers 3.2, 7.1: each device class has its own driver,
+  weight packing and values); 8 have portable bodies and are restricted only for routing.
+- 1.2.1d cajeta-llm's 181 (`agents/single-source-causes-llm.md`): 106 use a matrix core, 55 of
+  them one tile repeated for 20 weight formats. Lifted on a branch, 131 of the 132 GPU kernels
+  lowered for the cpu through the software tile, so the restriction is about speed. 35 of the 49
+  cpu-only kernels are one family whose fork is a cpu-only arrangement of the weights in memory
+  (rows interleaved across vector lanes, scales converted at load); the plan attributes the
+  remaining mat-vec gap on the cpu wholly to that layout. 18 wave mat-vecs are GPU-only to keep
+  the cpu build short (123 s of vectorisation). 143 are twins by weight format or tile shape.
 - 1.2.2 The compiler already runs a GPU-shaped kernel on the cpu. On prefill such kernels ran 6.5
   to 9.3 times behind the hand cpu forms (2026-11-22). That gap is why a second body was the
   faster choice each time one was written.
 - 1.2.3 kernel-patterns 1.1 gives each pattern "an implementation for each device class". An
   author of pieces writes once; the library forks underneath. This spec replaces that sentence
   with one body per form.
-- 1.2.4 Two plans choose a route by asking whether a kernel name is usable on the device
-  (`AttentionPlan`, `LayerPlan`). A target restriction is therefore also a routing signal, and
-  widening a kernel's targets changes a route.
-- 1.2.5 Launch sites carry device sizes as literals (`block: [256]`, `grid: [(n + 255) / 256]`),
-  one launch method per device form (`runItems`, `runSpans`).
+- 1.2.4 Routes are chosen by asking whether a kernel name is registered: 78 checks in 36 files
+  of the kernels library, and `KernelCap.usable` in cajeta-llm. Every pattern form class finds
+  out that it is on the cpu by asking whether its cpu kernel is registered. A target restriction
+  is therefore also a routing signal, and removing or widening a kernel changes a route in
+  silence.
+- 1.2.5 Launch sites carry device sizes as literals: 273 of the kernels library's 309 launches
+  put a literal in `block:` (198 of them 256). The literal is more than a launch argument: when
+  every launch of a kernel passes the same block the compiler pins it, folds workgroup-size reads
+  to constants, sets the AMD register budget from it and shapes the cpu's barrier regions, and
+  the runtime refuses a launch with another block (`agents/single-source-launch-map.md`).
 - 1.2.6 A body match of every llm kernel against every library kernel found 8 of 356 equal
   (kernel-patterns plan 10.2.7). Moving those is tidying. It does not change the counts above.
 
 **1.3 What exists.**
-- 1.3.1 The cpu backend lowers a kernel as host code, runs the work items of a block in a loop,
-  and relies on the loop vectoriser to widen that loop; a wave is the host SIMD width
-  (`src/cajeta/xpu/cpu/CpuKernelLowering`, `CpuRegistration`). A gate refuses a kernel whose wave
-  operation was left scalar. Barriers split the work-item loop into regions
-  (`CpuBarrierFission`). A portable build carries one copy per ISA level.
+- 1.3.1 The cpu backend lowers a kernel as host code and wraps it in a loop over the work items
+  of one block (`agents/single-source-cpu-path.md`). The chunk a thread takes is the launch's
+  block; nothing re-chunks a body whose lanes do not cooperate, hoists a per-row value or lifts
+  a guard out of the loop. Widening is the loop vectoriser on that wrapper: a wave kernel is
+  forced to a vector of W lanes and splitting it into native vectors is left to the code
+  generator; `Lanes.swap` is built as W extracts and inserts; unit-stride speculation is off, so
+  an index multiplied by a run-time value is a gather. A cpu-only kernel keeps work-item order,
+  so `targets` also changes cpu code. A gate refuses a wave operation left scalar and names the
+  kernel but no source line. A launch of fewer than 256 work items runs on one thread until it
+  has twice taken 20 us, and a one-block launch never spreads. Barriers split the loop into
+  regions (`CpuBarrierFission`). A portable build carries one copy per ISA level. A local array
+  with a literal initialiser lowers; one declared without is refused.
+- 1.3.1a No bench times a GPU body against its cpu form; each runs the plan, which on the cpu
+  picks the cpu form. The compiler can report a work-item loop's width and why it stayed
+  scalar. It cannot report gathers, per-item guards, per-item divides or the width of inner
+  loops (`agents/single-source-bench-map.md`).
 - 1.3.2 Pieces, views, pattern plans, `TileFamily`, `ShapeFilter` and the tuner (kernel-drivers,
   kernel-patterns).
 - 1.3.3 The kernel census of each library's test leg, and the gates G1 and G2 (kernel-patterns
@@ -144,7 +172,10 @@ may change them; the use cases below hold whatever the final spelling is.
   `int64`) does not change how its loads are expressed on any device.
 - **2.7** When two kernels differ only in a view, a piece, a number of stages or outputs, a tile
   shape or a weight format, they are one skeleton with those as parameters.
-- **2.8** When a body is written against the raw operations (a thread index, `Shared`,
+- **2.8** When devices want the same data arranged differently in memory (rows interleaved
+  across lanes on a cpu, blocks split for a wave on a GPU), the arrangement is a layout the
+  device picks when the data is loaded, and the one body reads through it.
+- **2.9** When a body is written against the raw operations (a thread index, `Shared`,
   `Barrier`, wave operations) it still builds everywhere, and the census counts it as
   unstructured.
 
@@ -187,7 +218,10 @@ may change them; the use cases below hold whatever the final spelling is.
 - **4.10** When the build is portable, 4.1 to 4.9 hold at each ISA level it carries.
 - **4.11** When a wave kernel is refused for the cpu, the refusal prints the reason, as 4.8
   says; no kernel is left without cpu code and without a message.
-- **4.12** When a work item covers many items, an access outside a buffer is refused as it was
+- **4.12** When a kernel is built for the cpu, the build reports the time it took, and a kernel
+  that takes longer than a stated bound fails the build with its name. Build time is not a
+  reason to restrict a kernel.
+- **4.13** When a work item covers many items, an access outside a buffer is refused as it was
   for one item.
 
 ## 5. The launch states the work
@@ -227,7 +261,8 @@ may change them; the use cases below hold whatever the final spelling is.
 - **7.3** When the number of rows is above the recorded number, the leg fails. The recorded
   number only moves down, and the census line prints it.
 - **7.4** Cause classes: chunk size, per-row value, guard, wave width, consecutive access,
-  cross-lane operation, shared memory, order, capability, other. Every row that is not
+  cross-lane operation, shared memory, order, data layout, format or shape twin, route, build
+  time, toolchain, capability, other. Every row that is not
   `capability` names the use case of this spec that removes it.
 - **7.5** cajeta-llm carries the same register and the same check.
 
@@ -249,7 +284,7 @@ may change them; the use cases below hold whatever the final spelling is.
 - 9.2 Revised by Julian's direction of 2027-01-02 (above). The one body is written per lane
   against the constructs of 2.2, and each device's code is their translation. First drafted as
   "today's GPU body, with the cpu derived by the compiler recovering its structure"; that is now
-  the fallback of 2.8. Not chosen: the cpu span body as the source.
+  the fallback of 2.9. Not chosen: the cpu span body as the source.
 - 9.2a Not known: whether the seven constructs of 2.2 are the right ones. They come from the
   form names of the 18 groups (items and spans; lanes, wave and rows; group, slices and strips).
   Unit 1a ports real kernels to them on paper before anything is built.
