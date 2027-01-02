@@ -105,11 +105,18 @@ namespace nvidia {
     //
     // The registers ptxas used when `st` is that case: a frame of at most
     // kOccupancyCapSpillBytes with spill stores, under a `.maxntid` and no
-    // `.maxnreg` in `ptx`, below the register ceiling. Empty otherwise. A frame
+    // `.maxnreg` in `ptx`, below the register ceiling and below the tier a stated
+    // `.minnctapersm` fixes (the author's @Occupancy minResident: 65536 registers
+    // over that many blocks of `.maxntid` threads, 128 for two blocks of 256,
+    // which no `.maxnreg` lifts). Empty otherwise. A frame
     // with no spill stores is a construct legalized through memory, and a
     // larger frame is real pressure: more registers answer neither.
     inline constexpr unsigned kOccupancyCapSpillBytes = 16;
     inline constexpr unsigned kMaxRegisters = 255;
+    // The registers ptxas will not pass when `minResident` blocks of `maxntid`
+    // threads must stay resident, whatever `.maxnreg` says; kMaxRegisters when
+    // either is unstated (0) or the tier is above the ceiling.
+    unsigned occupancyHardTier(unsigned maxntid, unsigned minResident);
     std::optional<unsigned> occupancyCapRetryBase(const std::string& ptx,
                                                   const PtxasKernelStats& st);
 

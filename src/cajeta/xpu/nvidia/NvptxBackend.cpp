@@ -520,12 +520,46 @@ namespace {
     }
 }
 
+unsigned occupancyHardTier(unsigned maxntid, unsigned minResident) {
+    if (maxntid == 0 || minResident == 0) return kMaxRegisters;
+    unsigned long long threads = (unsigned long long) maxntid * minResident;
+    return (unsigned) std::min<unsigned long long>(65536ull / threads, kMaxRegisters);
+}
+
+namespace {
+    // The product of the numbers on the first `directive` line; 0 when there is none.
+    unsigned statedProduct(const std::string& ptx, const char* directive) {
+        const std::string key = std::string("\n") + directive + " ";
+        size_t p = ptx.find(key);
+        if (p == std::string::npos) return 0;
+        p += key.size();
+        size_t eol = ptx.find('\n', p);
+        std::string line = ptx.substr(p, eol == std::string::npos ? std::string::npos : eol - p);
+        unsigned long long product = 1;
+        bool any = false;
+        size_t i = 0;
+        while (i < line.size()) {
+            if (!std::isdigit((unsigned char) line[i])) { ++i; continue; }
+            unsigned long long v = 0;
+            while (i < line.size() && std::isdigit((unsigned char) line[i]))
+                v = v * 10 + (unsigned) (line[i++] - '0');
+            product *= v ? v : 1;
+            any = true;
+        }
+        return any ? (unsigned) std::min<unsigned long long>(product, 1u << 20) : 0;
+    }
+}
+
 std::optional<unsigned> occupancyCapRetryBase(const std::string& ptx,
                                               const PtxasKernelStats& st) {
     if (st.stackBytes == 0 || st.stackBytes > kOccupancyCapSpillBytes) return std::nullopt;
     if (st.spillStoreBytes == 0) return std::nullopt;
     if (st.registers == 0 || st.registers >= kMaxRegisters) return std::nullopt;
     if (!hasDirective(ptx, ".maxntid") || hasDirective(ptx, ".maxnreg")) return std::nullopt;
+    // Already at the tier no `.maxnreg` lifts: asking again changes nothing.
+    if (st.registers >= occupancyHardTier(statedProduct(ptx, ".maxntid"),
+                                          statedProduct(ptx, ".minnctapersm")))
+        return std::nullopt;
     return st.registers;
 }
 

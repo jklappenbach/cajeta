@@ -68,6 +68,34 @@ TEST(NvptxMaxnregRetryTests, aKernelAtTheRegisterCeilingIsLeftAlone) {
     EXPECT_FALSE(occupancyCapRetryBase(kPtx, spilling(255, 8, 12)).has_value());
 }
 
+// A stated .minnctapersm (@Occupancy minResident) fixes the registers: two
+// blocks of 256 threads leave 128, and ptxas holds prefillTile128Split and
+// DenseSlice128 there whatever .maxnreg says (measured 2027-01-02). Asking
+// again is three wasted assemblies.
+TEST(NvptxMaxnregRetryTests, aKernelAtItsStatedResidencyTierIsLeftAlone) {
+    std::string ptx = kPtx;
+    ptx.insert(ptx.find("{\n"), ".minnctapersm 2\n");
+    EXPECT_FALSE(occupancyCapRetryBase(ptx, spilling(128, 16, 12)).has_value());
+    EXPECT_EQ(occupancyHardTier(256, 2), 128u);
+    EXPECT_EQ(occupancyHardTier(128, 2), 255u);
+    EXPECT_EQ(occupancyHardTier(256, 0), 255u);
+    EXPECT_EQ(occupancyHardTier(0, 2), 255u);
+}
+
+// Below that tier it still asks.
+TEST(NvptxMaxnregRetryTests, aKernelBelowItsStatedResidencyTierAsksAgain) {
+    std::string ptx = kPtx;
+    ptx.insert(ptx.find("{\n"), ".minnctapersm 2\n");
+    auto r = occupancyCapRetryBase(ptx, spilling(64, 16, 24));
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(*r, 64u);
+}
+
+// With no stated residency there is no such tier: 128 registers at 256 threads asks.
+TEST(NvptxMaxnregRetryTests, withNoStatedResidencyThereIsNoTier) {
+    EXPECT_TRUE(occupancyCapRetryBase(kPtx, spilling(128, 8, 4)).has_value());
+}
+
 TEST(NvptxMaxnregRetryTests, withMaxnregStatesTheBoundAfterMaxntid) {
     std::string out = withMaxnreg(kPtx, 88);
     EXPECT_NE(out.find(".maxntid 256\n.maxnreg 88\n{"), std::string::npos) << out;
