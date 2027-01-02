@@ -7,6 +7,12 @@ limitations and capabilities." The same day: "I want you to come up with a spec 
 this, then execute using an Opus agent workflow." Earlier, 2026-11-18 (gpu-kernel-parity): "We
 don't want device specific kernels".
 
+Direction, Julian 2027-01-02: "Look for commonalities, kernels that can be parameterized and
+combined, as well as how we can create an API that will easily degrade to a CPU with SIMD, etc.
+if we structure the API correctly, the translation should be possible." Section 2 follows from
+it: the API carries the structure, so each device's code is a translation of what the author
+wrote and not something the compiler has to recover.
+
 Section 9 lists the decisions taken on a recommendation without asking. They are Julian's to
 overturn.
 
@@ -16,8 +22,9 @@ Evidence: the counts in 1.2 (2027-01-02, from `@Kernel` annotations),
 
 ## 1. Definition
 
-**1.1 Purpose.** A kernel is written once, as the work of one lane, against the xpu API. The
-compiler and the runtime express that one body on every device we ship: the cpu, AMD and NVIDIA
+**1.1 Purpose.** A kernel is written once, as the work of one lane, against an API whose
+constructs each have a direct expression on a wave and on a SIMD vector. The compiler and the
+runtime express that one body on every device we ship: the cpu, AMD and NVIDIA
 GPUs, and Vulkan. What a device can and cannot do is a capability the API names. A second body
 written for one device is a recorded defect in the language, the compiler or the API. It is not a
 form the library offers.
@@ -106,21 +113,40 @@ cajeta-llm.
 - 1.6.5 Rewriting cajeta-llm's routes onto patterns. kernel-patterns 10.5 and 10.6 own that. This
   spec removes the reason a route forks by device.
 
-## 2. One body
+## 2. The API carries the structure
+
+The constructs of 2.2 are proposed. The plan's Unit 1a tests them by porting real kernels and
+may change them; the use cases below hold whatever the final spelling is.
 
 - **2.1** When a kernel uses only portable API, it builds and is registered for every backend
   with no `targets` argument.
-- **2.2** When an author writes a kernel, the body is the work of one lane: its index, its loads,
-  its arithmetic and its store. Cooperation is spelled with the wave, workgroup, `Shared` and
-  `Barrier` operations.
-- **2.3** When a body depends on a width, it declares it (`@Wave(width = W)`) or asks the API,
-  and the compiler makes that width hold on every device.
+- **2.2** When an author writes a kernel, the body is the work of one lane, written against
+  constructs that each have a stated expression on every device:
+
+  | Construct | What the author states | On a GPU | On a cpu |
+  |---|---|---|---|
+  | Extent | the work, by dimension (rows by columns) | the grid | a loop nest the runtime chunks |
+  | Level value | a value fixed over an outer index | computed by each thread, or shared | computed once per outer iteration |
+  | Item | an element whose work needs no other lane | a thread | a SIMD lane of the chunk's loop |
+  | Gang | W lanes in step over consecutive elements | a wave | W SIMD lanes in native vectors |
+  | Join | a reduction over a gang in a stated tree | wave swaps and reductions | a vector reduction in the same tree |
+  | Team | gangs that share scratch and run in phases | a workgroup, `Shared`, `Barrier` | one work item's frame, phases in order |
+  | Pool | independent teams | the grid's blocks | worker threads |
+
+- **2.3** When a body depends on a width, it takes it from the construct (the gang's width, the
+  team's size) or from the order contract, and the device supplies the value. Where the result
+  bits depend on the width, the order contract fixes it for every device.
 - **2.4** When a pattern is prepared, it has one kernel per form (per tile shape, per order
   contract), not one per device.
 - **2.5** When a body needs a few values of its own (the partials of its lanes, a small table),
   it holds them in a local array of fixed size.
 - **2.6** When a body indexes a buffer, the type the author picked for the index (`uint32` or
   `int64`) does not change how its loads are expressed on any device.
+- **2.7** When two kernels differ only in a view, a piece, a number of stages or outputs, a tile
+  shape or a weight format, they are one skeleton with those as parameters.
+- **2.8** When a body is written against the raw operations (a thread index, `Shared`,
+  `Barrier`, wave operations) it still builds everywhere, and the census counts it as
+  unstructured.
 
 ## 3. Restrictions name capabilities
 
@@ -220,8 +246,13 @@ cajeta-llm.
 
 - 9.1 The goal applies inside the kernels library as well as to applications. Not chosen:
   applications only, with `pattern/` keeping a cpu form and GPU forms behind the API.
-- 9.2 The one body is the per-lane (GPU-shaped) body and the cpu is derived from it. Not chosen:
-  a new higher-level body that both are derived from; the cpu span body as the source.
+- 9.2 Revised by Julian's direction of 2027-01-02 (above). The one body is written per lane
+  against the constructs of 2.2, and each device's code is their translation. First drafted as
+  "today's GPU body, with the cpu derived by the compiler recovering its structure"; that is now
+  the fallback of 2.8. Not chosen: the cpu span body as the source.
+- 9.2a Not known: whether the seven constructs of 2.2 are the right ones. They come from the
+  form names of the 18 groups (items and spans; lanes, wave and rows; group, slices and strips).
+  Unit 1a ports real kernels to them on paper before anything is built.
 - 9.3 A miss keeps the pair (1.5.3). Not chosen: accepting a stated cpu price to remove a pair
   sooner.
 - 9.4 Not known: whether a per-lane body can match a cache-blocked cpu GEMM tile. Unit 1 measures
