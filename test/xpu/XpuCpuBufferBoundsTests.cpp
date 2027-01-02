@@ -137,6 +137,12 @@ public class B {
         else if (w == 1) { b[(int64) (i + off)] = 7; }
         else { c[(int64) (i + off)] = 7; }
     }
+    @Kernel public static void chosen(KernelBuffer<int32> out, KernelBuffer<int32> a, KernelBuffer<int32> b, uint32 which, uint32 off) {
+        uint32 i = KernelThread.globalIdX();
+        KernelBuffer<int32> src = a;
+        if (which == 1) { src = b; }
+        out[(int64) i] = src[(int64) (i + off)];
+    }
     @Kernel @Wave(width = 32)
     public static void summed(KernelBuffer<int32> out, KernelBuffer<int32> in, uint32 off) {
         uint32 g = KernelThread.globalIdX();
@@ -436,6 +442,24 @@ public class B {
         int32 inside = B.count(whole, 96, 0, 16, 7) + B.count(whole, 96, 32, 48, 7) + B.count(whole, 96, 64, 80, 7);
         return r + inside + 1000 * (B.count(whole, 96, 16, 32, 7) + B.count(whole, 96, 48, 64, 7) + B.count(whole, 96, 80, 96, 7));
     }
+    /** `a` is elements 0 to 16 of 96 counted up and `b` 32 to 64: 100 + the last value read, or what the refusal said. */
+    public static int32 chosenAt(uint32 which, uint32 off) {
+        KernelBuffer<int32> whole #= B.of(96, 0, 1);
+        KernelBuffer<int32> a #= whole.slice((uint64) 0, (uint64) 16);
+        KernelBuffer<int32> b #= whole.slice((uint64) 32, (uint64) 32);
+        KernelBuffer<int32> out #= B.of(16, 0, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            chosen.launch(s, grid: [1], block: [16])(out, a, b, which, off);
+            s.sync();
+            int32[] h = heap int32[16];
+            out.download(h);
+            return 100 + h[15];
+        } catch (XpuLaunchException e) {
+            if (which == 1) { return B.said(e, "argument 2", "128 bytes", "'chosen'"); }
+            return B.said(e, "argument 1", "64 bytes", "'chosen'");
+        }
+    }
     /** Through a slice of elements 32 to 64 of 128: 100 + the sums of 32 ones inside it + 1000 for each outside. */
     public static int32 summedAt(uint32 off) {
         KernelBuffer<int32> whole #= B.of(128, 0, 0);
@@ -695,6 +719,17 @@ TEST_F(XpuCpuBufferBounds, aStoreToOneOfSeveralBuffersIsCheckedAgainstTheOneTake
     const int32_t r = run("splitAt", uint32_t(8));
     EXPECT_GE(r, kRefusedNamingAll) << r;
     EXPECT_LE(r, kRefusedNamingAll + 8) << r;
+}
+
+// A buffer local that takes one of two parameters is read by one gather; it is checked against the one taken.
+TEST_F(XpuCpuBufferBounds, aReadOfABufferChosenByAConditionIsCheckedAgainstTheOneTaken) {
+    EXPECT_EQ(run("chosenAt", uint32_t(0), uint32_t(0)), 115);
+    EXPECT_EQ(run("chosenAt", uint32_t(1), uint32_t(0)), 147);
+    EXPECT_EQ(run("chosenAt", uint32_t(1), uint32_t(16)), 163);
+    EXPECT_EQ(run("chosenAt", uint32_t(0), uint32_t(1)), kRefusedNamingAll);
+    EXPECT_EQ(run("chosenAt", uint32_t(0), uint32_t(16)), kRefusedNamingAll);
+    EXPECT_EQ(run("chosenAt", uint32_t(1), uint32_t(17)), kRefusedNamingAll);
+    EXPECT_EQ(run("chosenAt", uint32_t(1), uint32_t(4000000000u)), kRefusedNamingAll);
 }
 
 // `out[i] = Workgroup.reduce(...)` works out the element's address before the barrier and stores after it.

@@ -1013,7 +1013,7 @@ private:
 
     // Whether `at` rests on owners alone, through joins of branches and choices.
     bool restsOnOwners(Value* at, SmallPtrSetImpl<Value*>& seen, unsigned depth) {
-        if (at->getType()->isVectorTy() || depth > 16) return false;
+        if (depth > 16) return false;
         if (owner(at)) return true;
         Value* join = rootOf(at);
         SmallVector<Value*, 4> from = joined(join);
@@ -1545,13 +1545,25 @@ private:
         });
     }
 
-    // An access through a join of owners, against the one it rests on when it runs. With a mask it is that many
-    // consecutive elements of `bytes` each, of which the masked ones are made.
+    // An access through a join of owners, against the one it rests on when it runs. A gather is held a lane at
+    // a time; a masked access is that many consecutive elements of `bytes` each, of which the masked ones are made.
     void checkFork(const Access& a) {
         if (noted) errs() << "[access-bounds] " << f.getName() << ": checked through a join" << *a.in << "\n";
         Held h = heldOf(a.at);
         IRBuilder<> b(a.in);
         Type* i64 = b.getInt64Ty();
+        if (auto* lanes = dyn_cast<FixedVectorType>(a.at->getType())) {
+            const ElementCount n = lanes->getElementCount();
+            Value* each = b.CreateSub(b.CreatePtrToInt(a.at, VectorType::get(i64, n)), b.CreateVectorSplat(n, h.base));
+            Value* room = b.CreateBinaryIntrinsic(Intrinsic::usub_sat, h.past, b.getInt64(a.bytes));
+            Value* over = b.CreateICmpUGE(each, b.CreateVectorSplat(n, room));
+            if (a.mask) over = b.CreateAnd(over, a.mask);
+            stopAccesses(b.CreateOrReduce(over), over, a, {}, h.number, [&](IRBuilder<>& at) -> Value* {
+                return at.CreateUnaryIntrinsic(Intrinsic::vector_reduce_umin,
+                                               at.CreateSelect(over, each, Constant::getAllOnesValue(each->getType())));
+            });
+            return;
+        }
         Value* off = b.CreateSub(b.CreatePtrToInt(a.at, i64), h.base);
         if (!a.mask) {
             Value* bad = b.CreateOr(b.CreateICmpUGE(off, h.past),
