@@ -163,7 +163,10 @@ namespace nvidia {
                 checkWaveWidthBuilt(*attr, entryName, "nvptx", 32);
             }
             std::string ptxasLog;
-            std::vector<uint8_t> cubin = assembleCubin(ptx, arch, &ptxasLog);
+            // Asked again with a `.maxnreg` when ptxas's occupancy tier under
+            // the stated `.maxntid` costs a spilled word.
+            std::vector<uint8_t> cubin =
+                assembleCubinPastOccupancyCap(ptx, arch, entryName, &ptxasLog);
             if (cubin.empty()) {
                 fprintf(stderr,
                         "cajeta: note: [xpu-kernel-skipped] %s: no nvptx device "

@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -94,6 +95,35 @@ namespace nvidia {
         unsigned stackBytes = 0;
     };
     std::vector<PtxasKernelStats> parsePtxasVerbose(const std::string& text);
+
+    // ptxas holds a kernel that states `.maxntid` to a register tier that keeps
+    // blocks resident, and spills a word rather than pass the tier. Measured on
+    // sm_89 with ptxas 13.3 (kernel-patterns 18.1.2): a Q4_K column kernel at
+    // 256 threads is held to 80 registers with an 8-byte frame and is
+    // spill-free at 84; a 64x64 tile at 128 threads is held to 128 and is
+    // spill-free at 132. A stated `.maxnreg` lifts the tier.
+    //
+    // The registers ptxas used when `st` is that case: a frame of at most
+    // kOccupancyCapSpillBytes with spill stores, under a `.maxntid` and no
+    // `.maxnreg` in `ptx`, below the register ceiling. Empty otherwise. A frame
+    // with no spill stores is a construct legalized through memory, and a
+    // larger frame is real pressure: more registers answer neither.
+    inline constexpr unsigned kOccupancyCapSpillBytes = 16;
+    inline constexpr unsigned kMaxRegisters = 255;
+    std::optional<unsigned> occupancyCapRetryBase(const std::string& ptx,
+                                                  const PtxasKernelStats& st);
+
+    // `ptx` with `.maxnreg <registers>` stated after each `.maxntid` line.
+    std::string withMaxnreg(const std::string& ptx, unsigned registers);
+
+    // assembleCubin with its report, asked again past the occupancy tier when
+    // `entryName` spills under it: `.maxnreg` at the registers used plus 8, 16
+    // and 24, the first spill-free cubin kept. The first cubin and its report
+    // stand when none is. CAJETA_XPU_NVPTX_MAXNREG_RETRY=0 turns the retry off.
+    std::vector<uint8_t> assembleCubinPastOccupancyCap(const std::string& ptx,
+                                                       const std::string& arch,
+                                                       const std::string& entryName,
+                                                       std::string* verboseLog);
 
 } // namespace nvidia
 } // namespace xpu

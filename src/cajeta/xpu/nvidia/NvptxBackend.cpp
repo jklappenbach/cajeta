@@ -1,6 +1,9 @@
 // NVPTX backend — see header.
 
 #include "NvptxBackend.h"
+
+#include <algorithm>
+#include <cstdlib>
 #include "../lowering/AlignmentProof.h"
 
 #include "llvm/ADT/SmallString.h"
@@ -507,6 +510,77 @@ std::vector<PtxasKernelStats> parsePtxasVerbose(const std::string& text) {
         }
     }
     return out;
+}
+
+namespace {
+    // A directive at the start of a line, so a name that contains it is not one.
+    bool hasDirective(const std::string& ptx, const char* directive) {
+        const std::string d = std::string("\n") + directive + " ";
+        return ptx.find(d) != std::string::npos;
+    }
+}
+
+std::optional<unsigned> occupancyCapRetryBase(const std::string& ptx,
+                                              const PtxasKernelStats& st) {
+    if (st.stackBytes == 0 || st.stackBytes > kOccupancyCapSpillBytes) return std::nullopt;
+    if (st.spillStoreBytes == 0) return std::nullopt;
+    if (st.registers == 0 || st.registers >= kMaxRegisters) return std::nullopt;
+    if (!hasDirective(ptx, ".maxntid") || hasDirective(ptx, ".maxnreg")) return std::nullopt;
+    return st.registers;
+}
+
+std::string withMaxnreg(const std::string& ptx, unsigned registers) {
+    std::string out;
+    out.reserve(ptx.size() + 32);
+    const std::string key = "\n.maxntid ";
+    size_t from = 0;
+    for (;;) {
+        size_t p = ptx.find(key, from);
+        if (p == std::string::npos) break;
+        size_t eol = ptx.find('\n', p + 1);
+        if (eol == std::string::npos) break;
+        out.append(ptx, from, eol + 1 - from);
+        out += ".maxnreg " + std::to_string(registers) + "\n";
+        from = eol + 1;
+    }
+    out.append(ptx, from, std::string::npos);
+    return out;
+}
+
+std::vector<uint8_t> assembleCubinPastOccupancyCap(const std::string& ptx,
+                                                   const std::string& arch,
+                                                   const std::string& entryName,
+                                                   std::string* verboseLog) {
+    std::string log;
+    std::vector<uint8_t> cubin = assembleCubin(ptx, arch, &log);
+    auto statsOf = [&](const std::string& text) -> std::optional<PtxasKernelStats> {
+        for (const PtxasKernelStats& st : parsePtxasVerbose(text))
+            if (st.name == entryName) return st;
+        return std::nullopt;
+    };
+    const char* off = std::getenv("CAJETA_XPU_NVPTX_MAXNREG_RETRY");
+    bool retry = !(off && off[0] == '0');
+    if (retry && !cubin.empty()) {
+        if (auto st = statsOf(log)) {
+            if (auto base = occupancyCapRetryBase(ptx, *st)) {
+                for (unsigned step = 8; step <= 24; step += 8) {
+                    unsigned bound = std::min(*base + step, kMaxRegisters);
+                    std::string againLog;
+                    std::vector<uint8_t> again =
+                        assembleCubin(withMaxnreg(ptx, bound), arch, &againLog);
+                    auto st2 = statsOf(againLog);
+                    if (!again.empty() && st2 && st2->stackBytes == 0) {
+                        cubin = std::move(again);
+                        log = std::move(againLog);
+                        break;
+                    }
+                    if (bound == kMaxRegisters) break;
+                }
+            }
+        }
+    }
+    if (verboseLog) *verboseLog = std::move(log);
+    return cubin;
 }
 
 std::vector<uint8_t> assembleCubin(const std::string& ptx,
