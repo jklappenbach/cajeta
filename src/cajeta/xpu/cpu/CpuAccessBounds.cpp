@@ -360,7 +360,7 @@ public:
         SmallVector<Access, 64> all;
         for (Instruction& in : instructions(f)) collect(in, all);
         if (ownMemory) holdBlockToItsLimit();
-        if (all.empty() && runs.empty()) return unnamed;
+        if (all.empty() && runs.empty()) { refuseUntied(); return unnamed; }
         std::vector<Group> groups = grouped(all);
         if (ownMemory) {
             // Analyses of the block as it stands; nothing below changes its shape until they are done with.
@@ -440,6 +440,7 @@ public:
                 errs() << "[access-bounds] " << f.getName() << ": device checks by index " << movedByIndex << ", by address "
                        << movedByAddress << ", by mask " << movedByMask << ", ending the work item " << stopped << "\n";
         }
+        refuseUntied();
         return unnamed;
     }
 
@@ -948,7 +949,7 @@ private:
             const uint64_t each = dl.getTypeStoreSize(lanes->getElementType()).getFixedValue();
             if (Value* fork = forkOf(base)) { all.push_back({ii, base, each, ii->getArgOperand(mask), fork}); return; }
             Instruction* kept = keptOf(base);
-            if (!kept) { note(base); return; }
+            if (!kept) { note(ii, base); return; }
             IRBuilder<> b(ii);
             SmallVector<Constant*, 16> steps;
             for (unsigned k = 0; k < lanes->getNumElements(); ++k) steps.push_back(b.getInt64(k));
@@ -983,7 +984,7 @@ private:
     void addRun(Run r) {
         Value* base = owner(r.at);
         if (base && itemSlots(base)) return;
-        if (!base && !forkOf(r.at)) { note(r.at); return; }
+        if (!base && !forkOf(r.at)) { note(r.in, r.at); return; }
         runs.push_back(r);
     }
 
@@ -1300,6 +1301,8 @@ private:
     }
 
     void add(Access a, SmallVectorImpl<Access>& all) {
+        // CAJETA_XPU_FAULT=bounds-untied: the tests' way to an access tied to no buffer.
+        if (xpuFault("bounds-untied")) { note(a.in, a.at); return; }
         if (Value* base = owner(a.at)) {
             // CAJETA_XPU_FAULT=bounds-by-lane: the tests' way to send every gather through the per-lane check.
             a.lanes = a.at->getType()->isVectorTy() && xpuFault("bounds-by-lane");
@@ -1327,7 +1330,7 @@ private:
             all.push_back(a);
             return;
         }
-        note(a.at);
+        note(a.in, a.at);
     }
     // Memory that needs no check: the fission's own slots, one of a scalar a work item, which it reaches by the
     // item's number alone, and an array every access to which was shown inside it before the loops were vectorized.
@@ -1341,8 +1344,8 @@ private:
         return slot->getMetadata("cajeta.xpu.item_slots") && !slot->getAllocatedType()->isArrayTy();
     }
 
-    // Counts an access that rests on nothing whose size is known here.
-    void note(Value* at) {
+    // Counts an access that rests on nothing whose size is known here, and keeps it for refuseUntied.
+    void note(Instruction* in, Value* at) {
         const Value* under = getUnderlyingObject(at, 20);
         // The runtime's own device globals, the launch's constants and the fault records, and the device's
         // own packet for the dispatch: none of them is the program's memory.
@@ -1354,6 +1357,7 @@ private:
         if (!ownMemory && (isa<AllocaInst>(under) || isa<GlobalVariable>(under)
                 || at->getType()->getScalarType()->getPointerAddressSpace() == 3)) return;
         ++unnamed;
+        untied.push_back(in);
         if (noted) errs() << "[access-bounds] " << f.getName() << ": no argument under" << *at << "\n    which rests on" << *under << "\n";
     }
 
@@ -1714,6 +1718,14 @@ private:
         }
     }
 
+    // An access tied to no buffer cannot be checked, so it is never made: the block reports it and returns.
+    void refuseUntied() {
+        for (Instruction* in : untied)
+            stopWhen(ConstantInt::getTrue(f.getContext()), in, ConstantInt::getSigned(Type::getInt32Ty(f.getContext()), kUntied),
+                     [](IRBuilder<>& b) -> Value* { return b.getInt64(0); });
+        untied.clear();
+    }
+
     // Before `in`: when `bad`, the access is reported as argument `arg`'s at `shown`'s place and the block returns.
     void stopWhen(Value* bad, Instruction* in, Value* arg, function_ref<Value*(IRBuilder<>&)> shown) {
         if (auto* c = dyn_cast<ConstantInt>(bad); c && c->isZero()) return;
@@ -1755,6 +1767,9 @@ private:
     const DataLayout& dl;
     Value* lengths = nullptr;
     unsigned unnamed = 0;
+    // The accesses note counted, and the number a fault reports them under.
+    std::vector<Instruction*> untied;
+    static constexpr int kUntied = -4;
     // The bytes each argument with a stated extent holds (`cajeta.xpu.extent.*` on the function).
     std::map<Argument*, Value*> stated;
     // The instruction of the entry block that what the checks work out once is put after.

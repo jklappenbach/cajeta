@@ -197,8 +197,8 @@ static void checkKernelBounds(llvm::Module& m, llvm::TargetMachine& tm) {
         cajeta::settleDeviceChecks(*made, &tm);
         if (unnamed)
             fprintf(stderr, "cajeta: warning: [xpu-kernel-unchecked] %s on amdgpu: %u memory access%s on nothing whose "
-                    "size is known and %s not bounds-checked\n", made->getName().str().c_str(), unnamed,
-                    unnamed == 1 ? " rests" : "es rest", unnamed == 1 ? "is" : "are");
+                    "size is known and cannot be bounds-checked; a work item that reaches one ends there and the sync "
+                    "raises\n", made->getName().str().c_str(), unnamed, unnamed == 1 ? " rests" : "es rest");
     }
 }
 

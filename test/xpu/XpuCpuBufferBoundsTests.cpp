@@ -514,6 +514,18 @@ public class B {
             return B.said(e, "own shared or local arrays", "would pass its end", "'flat'");
         }
     }
+    /** What the refusal of a launch with an access tied to no buffer says, as {@link #said} counts it; 0 when it ran. */
+    public static int32 untiedSaid() {
+        KernelBuffer<int32> a #= B.of(16, 0, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            fill.launch(s, grid: [1], block: [16])(a, 0);
+            s.sync();
+            return 0;
+        } catch (XpuLaunchException e) {
+            return B.said(e, "could not tie to a buffer", "it was not made", "'fill'");
+        }
+    }
     /** A table of `n` (8 or 16) read by a block of `n` items from `off`: 100 + the last element read, or the refusal. */
     public static int32 wideTableAt(uint32 n, uint32 off) {
         KernelBuffer<int32> out #= B.of((int64) n, 0, 0);
@@ -767,6 +779,21 @@ TEST(XpuCpuBufferBoundsByLane, aGatherIsCheckedALaneAtATime) {
     EXPECT_EQ(pickAt(1000), 115);
     EXPECT_EQ(stridedAt(2, 1, 64), 100 + 4 * 12);
     EXPECT_EQ(stridedAt(2, 2, 64), kRefusedNamingAll);
+}
+
+// An access the pass cannot tie to a buffer is not left unchecked: the launch that reaches it is refused.
+// The fault makes every plain access one; the same launch runs in the tests above without it.
+TEST(XpuCpuBufferBoundsUntied, anAccessTiedToNoBufferRefusesTheLaunch) {
+    setenv("CAJETA_XPU_FAULT", "bounds-untied", 1);
+    auto jit = built();
+    unsetenv("CAJETA_XPU_FAULT");
+    ASSERT_NE(jit, nullptr);
+    auto fillAt = jit->lookup<int32_t (*)(uint32_t)>("fillAt");
+    auto untiedSaid = jit->lookup<int32_t (*)()>("untiedSaid");
+    // Refused inside the buffer too, naming the kernel; nothing is written, here or beside.
+    EXPECT_EQ(fillAt(0), 1 + 8);
+    EXPECT_EQ(fillAt(16), 1 + 8);
+    EXPECT_EQ(untiedSaid(), 1 + 2 + 4 + 8);
 }
 
 TEST(XpuCpuBufferBoundsTrap, inTrapModeTheProgramStopsAtTheAccess) {
