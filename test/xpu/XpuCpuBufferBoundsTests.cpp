@@ -168,6 +168,11 @@ public class B {
         uint32 i = KernelThread.globalIdX();
         out[(int64) i] = t[(int64) (i + off)];
     }
+    @Kernel public static void flat(KernelBuffer<int32> out, uint32 off) {
+        int32[] t = [7, 7, 7, 7, 7];
+        uint32 i = KernelThread.globalIdX();
+        out[(int64) i] = t[(int64) (i + off)];
+    }
     @Kernel public static void table8(KernelBuffer<int32> out, uint32 off) {
         int32[] t = [10, 20, 30, 40, 50, 60, 70, 80];
         uint32 i = KernelThread.globalIdX();
@@ -496,6 +501,19 @@ public class B {
             return B.said(e, "own shared or local arrays", "would pass its end", "'table'");
         }
     }
+    public static int32 flatAt(uint32 off) {
+        KernelBuffer<int32> out #= B.of(3, 0, 0);
+        KernelStream s #= KernelStream.current();
+        try {
+            flat.launch(s, grid: [1], block: [3])(out, off);
+            s.sync();
+            int32[] h = heap int32[3];
+            out.download(h);
+            return 100 + h[2];
+        } catch (XpuLaunchException e) {
+            return B.said(e, "own shared or local arrays", "would pass its end", "'flat'");
+        }
+    }
     /** A table of `n` (8 or 16) read by a block of `n` items from `off`: 100 + the last element read, or the refusal. */
     public static int32 wideTableAt(uint32 n, uint32 off) {
         KernelBuffer<int32> out #= B.of((int64) n, 0, 0);
@@ -707,6 +725,8 @@ TEST_F(XpuCpuBufferBounds, aLocalArrayIsCheckedAgainstItsElements) {
 
 // A block as long as the table reads it with one vector load on some machine: 4, 8 or 16 lanes.
 TEST_F(XpuCpuBufferBounds, aTableReadByOneVectorIsChecked) {
+    EXPECT_EQ(run("flatAt", uint32_t(0)), 107);
+    EXPECT_EQ(run("flatAt", uint32_t(100)), kRefusedNamingAll);
     EXPECT_EQ(run("wideTableAt", uint32_t(8), uint32_t(0)), 180);
     EXPECT_EQ(run("wideTableAt", uint32_t(8), uint32_t(1)), kRefusedNamingAll);
     EXPECT_EQ(run("wideTableAt", uint32_t(16), uint32_t(0)), 260);
