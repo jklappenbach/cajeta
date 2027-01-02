@@ -73,6 +73,10 @@ form the library offers.
   (rows interleaved across vector lanes, scales converted at load); the plan attributes the
   remaining mat-vec gap on the cpu wholly to that layout. 18 wave mat-vecs are GPU-only to keep
   the cpu build short (123 s of vectorisation). 143 are twins by weight format or tile shape.
+- 1.2.1e Whether a multiply and an add fuse is decided per class and per device: GPUs fuse by
+  default, the cpu does not, and `@Unfused` on a class does not reach a helper of another class.
+  Four library kernels with the same source as cajeta-llm's gave results one ulp off on amdgpu
+  until the library's copies were marked (kernel-patterns plan 10.2.7.1, 2027-01-02).
 - 1.2.2 The compiler already runs a GPU-shaped kernel on the cpu. On prefill such kernels ran 6.5
   to 9.3 times behind the hand cpu forms (2026-11-22). That gap is why a second body was the
   faster choice each time one was written.
@@ -218,6 +222,9 @@ may change them; the use cases below hold whatever the final spelling is.
 - **4.10** When the build is portable, 4.1 to 4.9 hold at each ISA level it carries.
 - **4.11** When a wave kernel is refused for the cpu, the refusal prints the reason, as 4.8
   says; no kernel is left without cpu code and without a message.
+- **4.11a** When a body's order contract needs each product and sum rounded on its own, that
+  holds on every device and in every helper the body calls, whatever class the helper is in; the
+  author states it once.
 - **4.12** When a kernel is built for the cpu, the build reports the time it took, and a kernel
   that takes longer than a stated bound fails the build with its name. Build time is not a
   reason to restrict a kernel.
@@ -261,7 +268,7 @@ may change them; the use cases below hold whatever the final spelling is.
 - **7.3** When the number of rows is above the recorded number, the leg fails. The recorded
   number only moves down, and the census line prints it.
 - **7.4** Cause classes: chunk size, per-row value, guard, wave width, consecutive access,
-  cross-lane operation, shared memory, order, data layout, format or shape twin, route, build
+  cross-lane operation, shared memory, order, fusion, data layout, format or shape twin, route, build
   time, toolchain, capability, other. Every row that is not
   `capability` names the use case of this spec that removes it.
 - **7.5** cajeta-llm carries the same register and the same check.
