@@ -2890,6 +2890,7 @@ void foldWaveVariants(llvm::Function& f) {
                                 entryName.c_str(), loose, loose == 1 ? "" : "es", loose == 1 ? "s" : "");
                 }
             }
+            if (!xpu::xpuFault("unsealed-block-loops")) sealLoops(*wrapper);
             // --- Uniform launcher thunk → the per-block wrapper -------------
             // void __cajeta_xpu_cpu_launch.<name>(ptr argv, ptr coord), called ONCE PER
             // BLOCK: of coord's 12 i32s it takes ctaid[3..5], ntid[6..8], nctaid[9..11].

@@ -73,6 +73,10 @@ void settleDeviceChecks(llvm::Function& f, llvm::TargetMachine* tm);
 // After checks went into a cpu kernel's block: takes those that can be proven before a loop out of it.
 void proveBlockBounds(llvm::Function& f, llvm::TargetMachine* tm);
 
+    // Marks every loop of `f` as vectorized, so a later pipeline (an O3 or LTO link) does not vectorize a
+    // finished kernel block again: a wave op's cross-lane meaning does not survive it (open-defects D-30).
+    void sealLoops(llvm::Function& f);
+
     // Vectorize a single function, always and independent of `--opt`: the CPU
     // backend turns its per-block kernel wrapper's work-item loop into SIMD.
     //

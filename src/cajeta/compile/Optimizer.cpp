@@ -37,6 +37,8 @@
 #include "llvm/Transforms/Utils/LCSSA.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/ADT/DepthFirstIterator.h"
 #include "cajeta/xpu/core/DeclarationCheck.h"
@@ -935,6 +937,15 @@ void settleFunction(llvm::Function& f, llvm::TargetMachine* tm) {
     fpm.addPass(llvm::createFunctionToLoopPassAdaptor(
         llvm::LICMPass(llvm::LICMOptions()), /*UseMemorySSA=*/true));
     fpm.run(f, env.fam);
+}
+
+void sealLoops(llvm::Function& f) {
+    if (f.isDeclaration()) return;
+    llvm::DominatorTree dt(f);
+    llvm::LoopInfo li(dt);
+    for (llvm::Loop* loop : li.getLoopsInPreorder())
+        if (!llvm::getBooleanLoopAttribute(loop, "llvm.loop.isvectorized"))
+            llvm::addStringMetadataToLoop(loop, "llvm.loop.isvectorized", 1);
 }
 
 void settleDeviceChecks(llvm::Function& f, llvm::TargetMachine* tm) {
