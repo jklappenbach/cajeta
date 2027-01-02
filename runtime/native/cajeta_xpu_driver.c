@@ -5,8 +5,10 @@
 // Launch-failure count: a refused dispatch must be VISIBLE to code, not only on
 // stderr. Backends bump it; the stdlib exposes it as Device.launchFailures().
 static int64_t g_xpu_launch_failures;
+static __thread int64_t g_xpu_launch_failures_mine;   // this thread's share of the count
 static void cajeta_xpu_note_launch_failure(void) {
     __atomic_fetch_add(&g_xpu_launch_failures, (int64_t) 1, __ATOMIC_RELAXED);
+    ++g_xpu_launch_failures_mine;
 }
 int64_t __cajeta_xpu_launch_failures(void) {
     return __atomic_load_n(&g_xpu_launch_failures, __ATOMIC_RELAXED);
@@ -32,6 +34,8 @@ static __thread char    g_xpu_refusal_name[256];
 // 4 the launch passes a block other than the one the kernel was built for.
 // 6 the block exceeds the device's work-items per block, checked before any submit.
 // 10 the kernel is not one of the backend's targets (@Kernel(targets)).
+// 17 the device driver rejected the launch; detail 0 is its status.
+// 18 the launch could not be set up after it was accepted (the line on stderr says why).
 static __thread int32_t g_xpu_refusal_reason;
 int32_t __cajeta_xpu_last_launch_reason(void) { return g_xpu_refusal_reason; }
 
@@ -76,8 +80,8 @@ static int caj_xpu_is_off_target(const char* name, int32_t backend) {
     return r;
 }
 
-static void cajeta_xpu_note_launch_refusal(const char* name, int32_t backend) {
-    cajeta_xpu_note_launch_failure();
+// Records the refusal Device.checkLaunch raises, without counting a failure.
+static void caj_xpu_record_refusal(const char* name, int32_t backend) {
     g_xpu_refusal_pending = 1;
     int off = caj_xpu_is_off_target(name, backend);
     g_xpu_refusal_reason = off == 2 ? 3 : off ? 10 : 0;
@@ -90,6 +94,11 @@ static void cajeta_xpu_note_launch_refusal(const char* name, int32_t backend) {
     } else {
         g_xpu_refusal_name[0] = '\0';
     }
+}
+
+static void cajeta_xpu_note_launch_refusal(const char* name, int32_t backend) {
+    cajeta_xpu_note_launch_failure();
+    caj_xpu_record_refusal(name, backend);
 }
 
 // Cleared at the top of every launch, so a pending record only ever describes
@@ -122,6 +131,30 @@ static void cajeta_xpu_note_align_fault(const char* name, int32_t backend,
             "%s%lld%s is not a multiple of it\n", name ? name : "?",
             (long long) (info & 0x3F), (long long) (info >> 8), what, (long long) index,
             (info & 0xC0) == 0xC0 ? " bytes" : "");
+}
+
+// A launch the device driver rejected with `status`: counted, and raised as reason 17.
+static void cajeta_xpu_note_launch_rejected(const char* name, int32_t backend, int64_t status) {
+    cajeta_xpu_note_launch_refusal(name, backend);
+    g_xpu_refusal_reason = 17;
+    g_xpu_refusal_detail[0] = status;
+}
+
+// A failure this thread counted during a launch that recorded no refusal is raised as reason 18.
+static void cajeta_xpu_raise_counted_failure(const char* name, int32_t backend, int64_t mineBefore) {
+    if (g_xpu_launch_failures_mine == mineBefore || g_xpu_refusal_pending) return;
+    caj_xpu_record_refusal(name, backend);
+    g_xpu_refusal_reason = 18;
+}
+
+// The tests' way to a launch the driver rejects: the next cuda or hip launch takes `status` and submits nothing.
+static int32_t g_xpu_test_reject_status;
+void __cajeta_xpu_test_reject_next_launch(int32_t status) { g_xpu_test_reject_status = status; }
+static int caj_xpu_test_rejected(int* status) {
+    if (!g_xpu_test_reject_status) return 0;
+    *status = g_xpu_test_reject_status;
+    g_xpu_test_reject_status = 0;
+    return 1;
 }
 
 // --- accessors for the stdlib launch-site check (Device.checkLaunch) -------- //

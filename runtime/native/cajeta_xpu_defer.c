@@ -329,11 +329,13 @@ static void caj_defer_flush_locked(struct caj_dstream* ds) {
             struct caj_dl* l = &ds->q[i];
             void* argv[CAJ_DEFER_MAX_ARGS];
             for (int a = 0; a < l->nargs; ++a) argv[a] = (void*) (l->blob + l->off[a]);
-            int rc = g_xpu_cuda_real.cuLaunchKernel(l->fn, l->grid[0], l->grid[1], l->grid[2],
+            int rc = 0;
+            if (!caj_xpu_test_rejected(&rc))
+                rc = g_xpu_cuda_real.cuLaunchKernel(l->fn, l->grid[0], l->grid[1], l->grid[2],
                                                     l->block[0], l->block[1], l->block[2],
                                                     l->shared, ds->stream, argv, NULL);
             if (rc != 0) {
-                cajeta_xpu_note_launch_failure();
+                cajeta_xpu_note_launch_rejected(l->name, CAJ_XPU_CUDA, rc);
                 fprintf(stderr, "cajeta.xpu: cuLaunchKernel('%s') failed (%d) "
                         "submitting a deferred launch\n", l->name ? l->name : "?", rc);
             }

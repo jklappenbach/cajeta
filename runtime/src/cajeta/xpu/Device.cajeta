@@ -710,6 +710,13 @@ public final class Device {
                     + Device.nativeLastLaunchDetail(2) + " elements; nothing ran";
             }
         }
+        if (reason == 17) {
+            why = "the device driver rejected the launch with status " + Device.nativeLastLaunchDetail(0)
+                + "; nothing ran";
+        }
+        if (reason == 18) {
+            why = "the launch could not be set up, as the line on stderr before this says; nothing ran";
+        }
         if (reason == 12) {
             why = "the kernel declares SPIR-V capability " + Device.nativeLastLaunchDetail(0)
                 + ", which this device has not enabled, and no rung keeps the kernel's results";

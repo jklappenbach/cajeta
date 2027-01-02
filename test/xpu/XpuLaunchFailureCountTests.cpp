@@ -65,8 +65,56 @@ const char* kSource =
     "    }\n"
     "}\n";
 
+// open-defects D-38: a launch the device driver rejects counts one failure and throws, naming
+// the kernel and the driver's status, and the buffer is as it was.
+const char* kRejectedSource =
+    "package test;\n"
+    "import cajeta.lang.String;\n"
+    "import cajeta.xpu.Device;\n"
+    "import cajeta.xpu.KernelBuffer;\n"
+    "import cajeta.xpu.KernelStream;\n"
+    "import cajeta.xpu.KernelThread;\n"
+    "import cajeta.xpu.XpuLaunchException;\n"
+    "public class R {\n"
+    "    @Kernel\n"
+    "    public static void fill(KernelBuffer<int32> out, int32 v, uint32 n) {\n"
+    "        uint32 i = KernelThread.globalIdX();\n"
+    "        if (i < n) {\n"
+    "            out[(int64) i] = v;\n"
+    "        }\n"
+    "    }\n"
+    "    /** Failures one launch adds, +10 if it threw, +20 and +40 if the message names\n"
+    "     *  status 701 and the kernel, +1000 for each element the kernel wrote. */\n"
+    "    public static int64 launched() {\n"
+    "        uint32 n = 64;\n"
+    "        int32[] h = heap int32[n];\n"
+    "        for (uint32 i = 0; i < n; i = i + 1) { h[i] = 5; }\n"
+    "        KernelBuffer<int32> ob = heap KernelBuffer<int32>(n);\n"
+    "        ob.upload(h);\n"
+    "        KernelStream s #= KernelStream.current();\n"
+    "        int64 before = Device.launchFailures();\n"
+    "        int64 r = 0;\n"
+    "        try {\n"
+    "            fill.launch(s, grid: [1], block: [64])(ob, 7, n);\n"
+    "            s.sync();\n"
+    "        } catch (XpuLaunchException e) {\n"
+    "            r = 10;\n"
+    "            String m = e.getMessage();\n"
+    "            if (m.contains(\"status 701\")) { r = r + 20; }\n"
+    "            if (m.contains(\"'fill'\")) { r = r + 40; }\n"
+    "        }\n"
+    "        s.sync();\n"
+    "        r = r + (Device.launchFailures() - before);\n"
+    "        ob.download(h);\n"
+    "        for (uint32 i = 0; i < n; i = i + 1) {\n"
+    "            if (h[i] == 7) { r = r + 1000; }\n"
+    "        }\n"
+    "        return r;\n"
+    "    }\n"
+    "}\n";
+
 // 1.6.8: a bindless array over the 16-buffer cap is skipped while the launch's resources
-// are set up, and counts like any other failure. count 0 keeps the kernel from reading.
+// are set up, counts like any other failure and throws (open-defects D-38). count 0 keeps the kernel from reading.
 const char* kBindlessSource =
     "package test;\n"
     "import cajeta.xpu.Device;\n"
@@ -150,7 +198,7 @@ void expectCounted(cajeta::xpu::Backend b) {
                             "did not run (100) after the refused one";
 }
 
-// Seventeen buffers count one failure without throwing; three after it run and count none.
+// Seventeen buffers count one failure and throw; three after it run and count none.
 void expectBindlessCounted(cajeta::xpu::Backend b) {
     CajetaJit::Options o;
     o.xpuBackends = {b};
@@ -159,13 +207,39 @@ void expectBindlessCounted(cajeta::xpu::Backend b) {
     auto with = jit->lookup<int64_t (*)(int32_t)>("failuresWith");
     ASSERT_NE(with, nullptr);
     const int64_t over = with(17);
-    EXPECT_EQ(over, 1) << "a 17-buffer launch moved launchFailures() by " << over % 10
-                       << (over >= 10 ? " and threw" : "");
+    EXPECT_EQ(over, 11) << "a 17-buffer launch moved launchFailures() by " << over % 10
+                        << (over >= 10 ? " and threw" : " and did not throw");
     EXPECT_EQ(with(3), 0) << "a legal launch counted a failure (1), threw (10) or "
                              "wrote wrong (100) after the skipped one";
 }
 
+// The next launch takes status 701 from the runtime's test hook and submits nothing; the one after it runs.
+void expectRejectionRaised(cajeta::xpu::Backend b) {
+    CajetaJit::Options o;
+    o.xpuBackends = {b};
+    auto jit = CajetaJit::compile(kRejectedSource, "test.R", o);
+    ASSERT_NE(jit, nullptr);
+    auto launched = jit->lookup<int64_t (*)()>("launched");
+    auto* reject = reinterpret_cast<void (*)(int32_t)>(jit->lookupRawSymbol("__cajeta_xpu_test_reject_next_launch"));
+    ASSERT_NE(launched, nullptr);
+    ASSERT_NE(reject, nullptr);
+    reject(701);
+    EXPECT_EQ(launched(), 71) << "a rejected launch: failures counted (units), threw (10), named the "
+                                 "status (20) and the kernel (40), elements written (thousands)";
+    EXPECT_EQ(launched(), 64000) << "the launch after a rejected one did not run clean";
+}
+
 } // namespace
+
+TEST(XpuLaunchFailureCount, aCudaLaunchTheDriverRejectsIsRaised) {
+    CAJETA_SKIP_IF_NO_CUDA();
+    expectRejectionRaised(cajeta::xpu::Backend::Nvptx);
+}
+
+TEST(XpuLaunchFailureCount, aHipLaunchTheDriverRejectsIsRaised) {
+    CAJETA_SKIP_IF_NO_HIP();
+    expectRejectionRaised(cajeta::xpu::Backend::Amdgpu);
+}
 
 TEST(XpuLaunchFailureCount, aCudaBlockAboveTheLimitIsRefusedBeforeSubmit) {
     CAJETA_SKIP_IF_NO_CUDA();

@@ -380,7 +380,7 @@ static void cajeta_xpu_launch_cuda(const char* kernelName,
             // 8 = CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES.
             int setRc = g_xpu_cuda.cuFuncSetAttribute(fn, 8, (int) relocated);
             if (setRc != 0) {
-                cajeta_xpu_note_launch_failure();
+                cajeta_xpu_note_launch_rejected(kernelName, CAJ_XPU_CUDA, setRc);
                 fprintf(stderr,
                         "cajeta.xpu: '%s' asked for %u bytes of shared memory and "
                         "the driver refused the opt-in (%d). This device's "
@@ -620,11 +620,13 @@ static void cajeta_xpu_launch_cuda(const char* kernelName,
     const int profSlot = caj_cuda_bracket_begin(
         __cajeta_prof_cuda_current_launch(), (void*) (intptr_t) streamHandle);
     const int64_t profT0 = caj_drv_prof() ? caj_drv_prof_now() : 0;
-    int launchRc = g_xpu_cuda.cuLaunchKernel(
-        fn, (unsigned) gridX, (unsigned) gridY, (unsigned) gridZ,
-        (unsigned) blockX, (unsigned) blockY, (unsigned) blockZ,
-        (unsigned) sharedBytes, /*stream=*/(void*) (intptr_t) streamHandle,
-        useArgv, /*extra=*/NULL);
+    int launchRc = 0;
+    if (!caj_xpu_test_rejected(&launchRc))
+        launchRc = g_xpu_cuda.cuLaunchKernel(
+            fn, (unsigned) gridX, (unsigned) gridY, (unsigned) gridZ,
+            (unsigned) blockX, (unsigned) blockY, (unsigned) blockZ,
+            (unsigned) sharedBytes, /*stream=*/(void*) (intptr_t) streamHandle,
+            useArgv, /*extra=*/NULL);
     if (profT0) caj_drv_prof_add(CAJ_DP_cuLaunchKernel, profT0);
     caj_cuda_bracket_end(profSlot, (void*) (intptr_t) streamHandle);
     // Sync before freeing: the launch is async and still reads these resources.
@@ -635,7 +637,7 @@ static void cajeta_xpu_launch_cuda(const char* kernelName,
         for (int j = 0; j < nsurf; ++j) g_xpu_cuda.cuSurfObjectDestroy(surfObjs[j]);
     }
     if (launchRc != 0) {
-        cajeta_xpu_note_launch_failure();
+        cajeta_xpu_note_launch_rejected(kernelName, CAJ_XPU_CUDA, launchRc);
         fprintf(stderr, "cajeta.xpu: cuLaunchKernel('%s') failed (%d)\n",
                 kernelName, launchRc);
     } else if (alignChecked) {
@@ -991,14 +993,16 @@ static void cajeta_xpu_launch_hip(const char* kernelName,
     if (!launchOk) {
         cajeta_xpu_note_launch_failure();
     } else {
-        int launchRc = g_xpu_hip.hipModuleLaunchKernel(fn, (unsigned) gridX, (unsigned) gridY,
+        int launchRc = 0;
+        if (!caj_xpu_test_rejected(&launchRc))
+            launchRc = g_xpu_hip.hipModuleLaunchKernel(fn, (unsigned) gridX, (unsigned) gridY,
                                         (unsigned) gridZ, (unsigned) blockX,
                                         (unsigned) blockY, (unsigned) blockZ,
                                         (unsigned) sharedBytes,
                                         /*stream=*/(void*) (intptr_t) streamHandle,
                                         useArgv, /*extra=*/NULL);
         if (launchRc != 0) {
-            cajeta_xpu_note_launch_failure();
+            cajeta_xpu_note_launch_rejected(kernelName, CAJ_XPU_HIP, launchRc);
             fprintf(stderr, "cajeta.xpu: hipModuleLaunchKernel('%s') failed (%d)\n",
                     kernelName, launchRc);
             launchOk = 0;
@@ -1664,11 +1668,13 @@ static void caj_xpu_dispatch_raw(const char* kernelName,
                              int64_t streamHandle,
                              int32_t specCount, const int32_t* specValues) {
     const int64_t failuresBefore = __cajeta_xpu_launch_failures();
+    const int64_t mineBefore = g_xpu_launch_failures_mine;
     caj_xpu_dispatch_raw_backend(kernelName, gridX, gridY, gridZ, blockX, blockY,
                                  blockZ, sharedBytes, argv, streamHandle,
                                  specCount, specValues);
     if (__cajeta_xpu_launch_failures() == failuresBefore)
         cajeta_xpu_census_note_launch(kernelName);
+    cajeta_xpu_raise_counted_failure(kernelName, cajeta_xpu_active_backend(), mineBefore);
 }
 
 // Holds a launch to its kernel's stated extents (kernel-buffer-extents 3): when a buffer cannot hold what
