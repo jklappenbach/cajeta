@@ -52,7 +52,7 @@ namespace {
 class Ranges {
 public:
     Ranges(Function& f, ScalarEvolution& se, LoopInfo& li, DominatorTree& dt, function_ref<Value*(Value*)> owner)
-        : se(se), li(li), dt(dt) {
+        : se(se), li(li), dt(dt), owner(owner) {
         for (Instruction& in : instructions(f)) {
             auto slotOf = [&](Value* at) { return dyn_cast_or_null<AllocaInst>(owner(at)); };
             // A pointer that may be into one slot or another hides the stores made through it.
@@ -96,7 +96,6 @@ public:
                 if (op->getType()->isPtrOrPtrVectorTy())
                     if (auto* slot = slotOf(op)) unknown.insert(slot);
         }
-        this->owner = owner;
     }
 
     ConstantRange of(Value* v, unsigned depth = 0) {
@@ -301,7 +300,7 @@ private:
     ScalarEvolution& se;
     LoopInfo& li;
     DominatorTree& dt;
-    function_ref<Value*(Value*)> owner = [](Value*) -> Value* { return nullptr; };
+    function_ref<Value*(Value*)> owner;
     std::map<const AllocaInst*, SmallVector<Value*, 8>> stored;
     std::map<const AllocaInst*, SmallVector<Instruction*, 2>> zeroed;
     SmallPtrSet<const AllocaInst*, 8> unknown, reading;
