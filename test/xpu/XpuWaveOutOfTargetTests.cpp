@@ -162,7 +162,55 @@ std::unique_ptr<CajetaJit> onNvptx() {
     return CajetaJit::compile((w + m).c_str(), "test.M", o);
 }
 
+// The same family on amdgpu, whose wave is 32 or 64 lanes: a 16-lane member beside the 64-lane one.
+const char* kAmdM = R"CJ(
+public class M {
+    public static int32 narrow() { Wv<16> a #= heap Wv<16>(); return a.at(40); }
+    public static int32 wide() { Wv<64> b #= heap Wv<64>(); return b.at(40); }
+    /** Bit 1: the 16-lane member is listed off target; bit 2: the 64-lane one is not. */
+    public static int32 listed() {
+        int32 bits = 2;
+        int32 n = Device.offTargetKernelCount();
+        int32 i = 0;
+        while (i < n) {
+            String name #= Device.offTargetKernel(i);
+            if (name.contains("Wv_16")) { bits = bits | 1; }
+            if (name.contains("Wv_64")) { bits = bits & 1; }
+            i = i + 1;
+        }
+        return bits;
+    }
+    public static void main(String[] args) { }
+}
+)CJ";
+
+std::unique_ptr<CajetaJit> onAmdgpu() {
+    CajetaJit::Options o;
+    o.xpuBackends = {cajeta::xpu::Backend::Amdgpu};
+    std::string w = wv("W");
+    const std::string both = "@Instantiate({Wv<32>, Wv<64>})";
+    w.replace(w.find(both), both.size(), "@Instantiate({Wv<16>, Wv<64>})");
+    const std::string imp = "import cajeta.lang.String;\n";
+    w.insert(w.find(imp), "import cajeta.xpu.Device;\n");
+    return CajetaJit::compile((w + kAmdM).c_str(), "test.M", o);
+}
+
 }  // namespace
+
+// The amdgpu arm: a 16-lane member is off target there, its launch is refused with the wave
+// reason, and the 64-lane sibling runs a full wave.
+TEST(XpuWaveOutOfTarget, aMemberAmdgpuCannotRunIsOffTargetAndItsSiblingRuns) {
+    CAJETA_SKIP_IF_NO_HIP();
+    auto jit = onAmdgpu();
+    ASSERT_NE(jit, nullptr);
+    auto listed = jit->lookup<int32_t (*)()>("listed");
+    auto narrow = jit->lookup<int32_t (*)()>("narrow");
+    auto wide = jit->lookup<int32_t (*)()>("wide");
+    ASSERT_TRUE(listed && narrow && wide);
+    EXPECT_EQ(listed(), 1 | 2);
+    EXPECT_EQ(narrow(), -3);
+    EXPECT_EQ(wide(), 64 * 1000 + 64);
+}
 
 // DOES NOT FIRE: the 64-lane member of a width template is not a gate error on nvptx.
 TEST(XpuWaveOutOfTarget, aTemplateWidthNvptxCannotRunIsNotAGateError) {
