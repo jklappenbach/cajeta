@@ -1,6 +1,7 @@
 // Shared @Kernel AST -> device llvm::Function lowering; see KernelLowering.h.
 
 #include "../core/KernelManifest.h"
+#include "../core/XpuKernelGate.h"
 #include "../reference/KernelInterpreter.h"
 #include "KernelLowering.h"
 #include "LoweringTarget.h"
@@ -11038,7 +11039,17 @@ llvm::Function* lowerKernel(const MethodPtr& method, llvm::Module& deviceModule,
     }
     if (auto attr = XpuKernelAttr::from(*method); attr && attr->waveWidth()) {
         int w = *attr->waveWidth();
-        if (w < 1 || !target.pinWaveWidth(fn, (unsigned) w))
+        const bool pinned = w >= 1 && target.pinWaveWidth(fn, (unsigned) w);
+        // One member of a family built per width, on a backend whose wave is never
+        // that width: the plan selects the member built for the device's wave, and
+        // this one is out of target here.
+        if (!pinned && w >= 1 && attr->waveWidthFromTemplate())
+            throw cajeta::Exception(
+                "@Wave(width = " + std::to_string(w) + ") from a template argument on a "
+                + target.name() + " kernel, whose wave cannot be " + std::to_string(w)
+                + " lanes: out of target",
+                kWaveOutOfTargetId);
+        if (!pinned)
             unsupported("@Wave(width = " + std::to_string(w) + ") on a " + target.name()
                         + " kernel, whose wave cannot be " + std::to_string(w) + " lanes");
     }

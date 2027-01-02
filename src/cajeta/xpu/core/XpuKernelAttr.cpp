@@ -83,7 +83,12 @@ std::optional<XpuKernelAttr> XpuKernelAttr::fromWith(const Annotatable& a,
                 out.waveWidth_ = static_cast<int>(arg->i64Val);
             } else if (arg->kind == AnnotationArgKind::String && !arg->strVal.empty()) {
                 ConstExprResult r = evalConstExpr(arg->strVal, bound);
-                if (r.ok && r.value > 0) out.waveWidth_ = static_cast<int>(r.value);
+                if (r.ok && r.value > 0) {
+                    out.waveWidth_ = static_cast<int>(r.value);
+                    // A name in the expression is a template parameter: it evaluated.
+                    for (char c : arg->strVal)
+                        if (std::isalpha((unsigned char) c) || c == '_') out.waveWidthFromTemplate_ = true;
+                }
                 else out.waveError_ = "@Wave(width = " + arg->strVal
                     + ") is not a positive compile-time constant"
                     + (r.ok ? std::string() : ": " + r.error);

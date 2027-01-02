@@ -38,23 +38,30 @@ int32_t __cajeta_xpu_last_launch_reason(void) { return g_xpu_refusal_reason; }
 // Kernels a build left off a backend's targets (xpu-kernel-targets 3.1), by name and
 // backend id, registered by constructors the compiler emits.
 #define CAJ_XPU_MAX_OFF_TARGET 4096
-static struct { char name[256]; int32_t backend; } g_xpu_off_target[CAJ_XPU_MAX_OFF_TARGET];
+// `wave` marks a member whose @Wave(width) the backend cannot run (the compiler sets
+// 0x100 on the backend id it registers with): its launch is refused with reason 3.
+#define CAJ_XPU_OFF_TARGET_WAVE 0x100
+static struct { char name[256]; int32_t backend; int32_t wave; } g_xpu_off_target[CAJ_XPU_MAX_OFF_TARGET];
 static int32_t g_xpu_off_target_n;
 static pthread_mutex_t g_xpu_off_target_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// 0 when `name` is not off target on `backend`, 1 when it is, 2 when it is as a wave member.
 static int caj_xpu_off_target_locked(const char* name, int32_t backend) {
     for (int32_t i = 0; i < g_xpu_off_target_n; ++i)
         if (g_xpu_off_target[i].backend == backend && strcmp(g_xpu_off_target[i].name, name) == 0)
-            return 1;
+            return g_xpu_off_target[i].wave ? 2 : 1;
     return 0;
 }
 
 void __cajeta_xpu_register_off_target(const char* name, int32_t backend) {
     if (!name || strlen(name) >= sizeof(g_xpu_off_target[0].name)) return;
+    int32_t wave = (backend & CAJ_XPU_OFF_TARGET_WAVE) != 0;
+    backend &= ~CAJ_XPU_OFF_TARGET_WAVE;
     pthread_mutex_lock(&g_xpu_off_target_lock);
     if (!caj_xpu_off_target_locked(name, backend) && g_xpu_off_target_n < CAJ_XPU_MAX_OFF_TARGET) {
         strcpy(g_xpu_off_target[g_xpu_off_target_n].name, name);
         g_xpu_off_target[g_xpu_off_target_n].backend = backend;
+        g_xpu_off_target[g_xpu_off_target_n].wave = wave;
         ++g_xpu_off_target_n;
     }
     pthread_mutex_unlock(&g_xpu_off_target_lock);
@@ -72,7 +79,8 @@ static int caj_xpu_is_off_target(const char* name, int32_t backend) {
 static void cajeta_xpu_note_launch_refusal(const char* name, int32_t backend) {
     cajeta_xpu_note_launch_failure();
     g_xpu_refusal_pending = 1;
-    g_xpu_refusal_reason = caj_xpu_is_off_target(name, backend) ? 10 : 0;
+    int off = caj_xpu_is_off_target(name, backend);
+    g_xpu_refusal_reason = off == 2 ? 3 : off ? 10 : 0;
     g_xpu_refusal_backend = backend;
     if (name) {
         size_t n = strlen(name);

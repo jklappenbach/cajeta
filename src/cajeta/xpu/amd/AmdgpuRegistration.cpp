@@ -124,6 +124,13 @@ namespace amd {
                 // A contradicted @Access is the author's error: a compile error, never a skip.
                 if (ex.getErrorId() == "CAJETA_ERROR_XPU_ACCESS_CONTRADICTED"
                         || ex.getErrorId() == "CAJETA_ERROR_XPU_ACCESS_UNKNOWN") throw;
+                // A member built for a width this part's wavefront never has: out of
+                // target, not a failure.
+                if (ex.getErrorId() == kWaveOutOfTargetId) {
+                    emitOffTargetRegistration(hostModule, entryName, /*CAJ_XPU_HIP=*/1,
+                                              /*waveMember=*/true);
+                    continue;
+                }
                 // Unsupported construct: this kernel gets NO device code here, and a
                 // launch would fail with "no registered kernel", so say so at build time.
                 reportUnloweredKernel(*method, entryName, "amdgpu", ex.getMessage(), arch);

@@ -96,6 +96,11 @@ namespace xpu {
     // empty: that kernel is never attempted there (xpu-kernel-targets spec 2.6).
     std::string unloweredOffTarget(const Method& kernel);
 
+    /** The error id of a lowering refused because the kernel's @Wave(width) is a class
+     *  template's non-type argument and the backend's wave can never be that width. The
+     *  member is out of target there, not a gate failure (kernel-patterns spec 8.1). */
+    inline constexpr const char* kWaveOutOfTargetId = "XPU-WAVE-OUT-OF-TARGET";
+
     // A note when an @Unlowered(hold = true) holds every GPU backend or the cpu one,
     // naming the @Kernel(targets) that says so (xpu-kernel-targets spec 5.1).
     void noteHoldIsATargetsDeclaration(const Method& kernel);

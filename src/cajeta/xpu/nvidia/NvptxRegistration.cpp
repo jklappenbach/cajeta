@@ -128,6 +128,12 @@ namespace nvidia {
                 // A contradicted @Access declaration is a compile error, not a skip.
                 if (ex.getErrorId() == "CAJETA_ERROR_XPU_ACCESS_CONTRADICTED"
                         || ex.getErrorId() == "CAJETA_ERROR_XPU_ACCESS_UNKNOWN") throw;
+                // A member built for a width a warp never has: out of target, not a failure.
+                if (ex.getErrorId() == kWaveOutOfTargetId) {
+                    emitOffTargetRegistration(hostModule, entryName, /*CAJ_XPU_CUDA=*/0,
+                                              /*waveMember=*/true);
+                    continue;
+                }
                 // No device code for this backend; say so, or a launch fails at run time.
                 reportUnloweredKernel(*method, entryName, "nvptx", ex.getMessage(), arch);
                 continue;

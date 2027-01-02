@@ -554,7 +554,7 @@ namespace xpu {
     }
 
     void emitOffTargetRegistration(llvm::Module& host, const std::string& kernelName,
-                                   int backendId) {
+                                   int backendId, bool waveMember) {
         llvm::LLVMContext& ctx = host.getContext();
         llvm::Type* i32Ty = llvm::Type::getInt32Ty(ctx);
         llvm::Type* voidTy = llvm::Type::getVoidTy(ctx);
@@ -568,7 +568,8 @@ namespace xpu {
             "__cajeta_xpu_off_target_ctor." + tag, host);
         llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", ctor));
         b.CreateCall(reg, {b.CreateGlobalString(kernelName, "xpu.offtarget." + tag),
-                           llvm::ConstantInt::get(i32Ty, backendId)});
+                           llvm::ConstantInt::get(
+                               i32Ty, backendId | (waveMember ? kOffTargetWaveFlag : 0))});
         b.CreateRetVoid();
         llvm::appendToGlobalCtors(host, ctor, /*priority=*/65535);
     }

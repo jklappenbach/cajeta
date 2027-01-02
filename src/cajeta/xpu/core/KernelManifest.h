@@ -194,7 +194,12 @@ namespace xpu {
      *  `backendId`'s targets (xpu-kernel-targets 3.1), so its launch there is refused
      *  as such and a census can list it. */
     void emitOffTargetRegistration(llvm::Module& host, const std::string& kernelName,
-                                   int backendId);
+                                   int backendId, bool waveMember = false);
+
+    /** Set on the backend id passed to `__cajeta_xpu_register_off_target` for a member
+     *  whose @Wave(width) the backend cannot run: its launch is refused with the wave
+     *  reason (3), not "not a target" (10). The runtime masks it off. */
+    inline constexpr int kOffTargetWaveFlag = 0x100;
 
 } // namespace xpu
 } // namespace cajeta

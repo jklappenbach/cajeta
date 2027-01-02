@@ -39,6 +39,10 @@ namespace xpu {
 
         // @Wave(width = N); nullopt lets the lowering pass pick a target default.
         std::optional<int> waveWidth() const { return waveWidth_; }
+        /** The width names a class template's non-type parameter (`@Wave(width = W)`),
+         *  so this kernel is one member of a family built per width. A literal width is
+         *  the author asking every target backend for it. */
+        bool waveWidthFromTemplate() const { return waveWidthFromTemplate_; }
 
         // @Kernel(targets): the backends the kernel is built for; empty means every backend.
         const std::vector<XpuBackend>& targets() const { return targets_; }
@@ -87,6 +91,7 @@ namespace xpu {
         static std::optional<XpuKernelAttr> fromWith(const Annotatable& a,
                                                      const CajetaClass* cls);
         std::optional<int> waveWidth_;
+        bool waveWidthFromTemplate_ = false;
         std::vector<XpuBackend> targets_;
         std::optional<unsigned> maxThreads_;
         std::optional<unsigned> minResident_;
