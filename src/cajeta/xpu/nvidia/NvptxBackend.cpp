@@ -9,6 +9,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/Argument.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Operator.h"
@@ -299,9 +300,43 @@ void optimizeDeviceModule(llvm::Module& m, llvm::TargetMachine& tm) {
     cajeta::xpu::dropUnusedAlignFault(m);
     if (lvl > 0 && !(noAlign && *noAlign && *noAlign != '0'))
         raiseProvableBufferAlignment(m);
+    chooseDynamicLanes(m);
 }
 
 } // namespace
+
+unsigned chooseDynamicLanes(llvm::Module& m) {
+    std::vector<llvm::ExtractElementInst*> reads;
+    for (llvm::Function& f : m)
+        for (llvm::BasicBlock& bb : f)
+            for (llvm::Instruction& in : bb) {
+                auto* read = llvm::dyn_cast<llvm::ExtractElementInst>(&in);
+                auto* vt = read ? llvm::dyn_cast<llvm::FixedVectorType>(read->getVectorOperandType()) : nullptr;
+                const unsigned n = vt ? vt->getNumElements() : 0;
+                if (!vt || llvm::isa<llvm::ConstantInt>(read->getIndexOperand()) || n < 2 || n > 16 || (n & (n - 1)) != 0
+                        || !vt->getElementType()->isSingleValueType())
+                    continue;
+                reads.push_back(read);
+            }
+    for (llvm::ExtractElementInst* read : reads) {
+        llvm::IRBuilder<> b(read);
+        llvm::Value* vec = read->getVectorOperand();
+        llvm::Value* k = read->getIndexOperand();
+        const unsigned n = llvm::cast<llvm::FixedVectorType>(vec->getType())->getNumElements();
+        std::vector<llvm::Value*> cur;
+        for (unsigned i = 0; i < n; ++i) cur.push_back(b.CreateExtractElement(vec, i, "lane.v"));
+        for (unsigned bit = 0; (1u << bit) < n; ++bit) {
+            llvm::Value* set = b.CreateICmpNE(b.CreateAnd(k, llvm::ConstantInt::get(k->getType(), 1u << bit), "lane.m"),
+                                              llvm::ConstantInt::get(k->getType(), 0), "lane.b");
+            std::vector<llvm::Value*> next;
+            for (std::size_t j = 0; j + 1 < cur.size(); j += 2) next.push_back(b.CreateSelect(set, cur[j + 1], cur[j], "lane.sel"));
+            cur.swap(next);
+        }
+        read->replaceAllUsesWith(cur.front());
+        read->eraseFromParent();
+    }
+    return (unsigned) reads.size();
+}
 
 std::unique_ptr<llvm::TargetMachine>
 createNvptxTargetMachine(const std::string& arch) {
@@ -332,6 +367,11 @@ void configureDeviceModule(llvm::Module& m, llvm::TargetMachine& tm) {
 std::string emitPtx(llvm::Module& deviceModule, llvm::TargetMachine& tm) {
     // addPassesToEmitFile needs a raw_pwrite_stream; PTX is textual, so AssemblyFile.
     optimizeDeviceModule(deviceModule, tm);
+    if (const char* dumpDir = std::getenv("CAJETA_XPU_DUMP_PTX")) {
+        std::error_code ec;
+        llvm::raw_fd_ostream out(std::string(dumpDir) + "/" + deviceModule.getName().str() + ".ll", ec);
+        if (!ec) deviceModule.print(out, nullptr);
+    }
 
     llvm::SmallString<0> buf;
     llvm::raw_svector_ostream os(buf);

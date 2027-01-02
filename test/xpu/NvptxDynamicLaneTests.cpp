@@ -46,6 +46,11 @@
 #include "cajeta/type/CajetaClass.h"
 #include "cajeta/method/Method.h"
 
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
@@ -143,6 +148,35 @@ TEST(NvptxDynamicLaneTests, dynamicLaneEmitsASelectChain) {
     // A float select carries the kernel's `contract` flag on a GPU backend.
     EXPECT_EQ(countOf(ir, "= select i1 %lane.") + countOf(ir, "= select contract i1 %lane."), 7u)
         << "an 8-lane dynamic read must select among the lanes:\n" << ir;
+}
+
+// A lane read at an index the optimizer chose (a select or a phi of constants, as SimplifyCFG leaves after
+// sinking two branches' reads into one) is what the block tiles handed the backend on sm_89.
+TEST(NvptxDynamicLaneTests, aLaneReadTheOptimizerJoinedBecomesAChoice) {
+    llvm::LLVMContext ctx;
+    llvm::Module m("m", ctx);
+    llvm::Type* i32 = llvm::Type::getInt32Ty(ctx);
+    llvm::Type* i64 = llvm::Type::getInt64Ty(ctx);
+    auto* v4 = llvm::FixedVectorType::get(i32, 4);
+    auto* f = llvm::Function::Create(llvm::FunctionType::get(i32, {v4, llvm::Type::getInt1Ty(ctx)}, false),
+                                     llvm::Function::ExternalLinkage, "k", m);
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", f));
+    llvm::Value* at = b.CreateSelect(f->getArg(1), llvm::ConstantInt::get(i64, 0), llvm::ConstantInt::get(i64, 2));
+    llvm::Value* joined = b.CreateExtractElement(f->getArg(0), at);
+    llvm::Value* fixed = b.CreateExtractElement(f->getArg(0), (uint64_t) 3);
+    b.CreateRet(b.CreateAdd(joined, fixed));
+
+    EXPECT_EQ(cajeta::xpu::nvidia::chooseDynamicLanes(m), 1u);
+    unsigned dynamic = 0, constant = 0, chosen = 0;
+    for (llvm::Instruction& in : f->getEntryBlock()) {
+        if (auto* read = llvm::dyn_cast<llvm::ExtractElementInst>(&in))
+            (llvm::isa<llvm::ConstantInt>(read->getIndexOperand()) ? constant : dynamic) += 1;
+        if (llvm::isa<llvm::SelectInst>(in) && in.getType() == i32) ++chosen;
+    }
+    EXPECT_EQ(dynamic, 0u);
+    EXPECT_EQ(constant, 5u);
+    EXPECT_EQ(chosen, 3u);
+    EXPECT_EQ(cajeta::xpu::nvidia::chooseDynamicLanes(m), 0u);
 }
 
 // Does NOT fire: a constant lane is already free and must stay untouched.

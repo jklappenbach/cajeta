@@ -31,6 +31,10 @@ namespace nvidia {
     // run over; empty if the target machine cannot emit assembly.
     std::string emitPtx(llvm::Module& deviceModule, llvm::TargetMachine& tm);
 
+    // Replaces each lane read at a runtime index (2 to 16 lanes) by a choice among the lanes, and gives how
+    // many: NVPTX would write the vector to the kernel's stack and load one lane back. emitPtx runs it.
+    unsigned chooseDynamicLanes(llvm::Module& m);
+
     // The CUDA `ptxas` assembler: $CUDA_PATH/bin first, then PATH; empty if absent.
     // CUDA_PATH is consulted FIRST so a box whose PATH holds a stale ptxas can be
     // steered without reordering PATH — see kMinPtxasVersion for why that matters.
