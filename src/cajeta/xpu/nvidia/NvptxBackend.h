@@ -113,9 +113,13 @@ namespace nvidia {
     // larger frame is real pressure: more registers answer neither.
     inline constexpr unsigned kOccupancyCapSpillBytes = 16;
     inline constexpr unsigned kMaxRegisters = 255;
-    // The registers ptxas will not pass when `minResident` blocks of `maxntid`
-    // threads must stay resident, whatever `.maxnreg` says; kMaxRegisters when
-    // either is unstated (0) or the tier is above the ceiling.
+    // The most registers a thread may have for `minResident` blocks (one when
+    // unstated, 0) of `maxntid` threads to fit an SM's 65536 registers;
+    // kMaxRegisters when `maxntid` is unstated or the tier is above the ceiling.
+    // Past it with a stated residency ptxas ignores `.maxnreg`; past it with
+    // none the cubin assembles and a full block then fails to launch
+    // (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES: the gemm256 kernels, 512 threads at
+    // 136 registers, measured 2027-01-02). The retry never asks past it.
     unsigned occupancyHardTier(unsigned maxntid, unsigned minResident);
     std::optional<unsigned> occupancyCapRetryBase(const std::string& ptx,
                                                   const PtxasKernelStats& st);

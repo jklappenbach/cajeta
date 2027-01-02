@@ -80,6 +80,8 @@ TEST(NvptxMaxnregRetryTests, aKernelAtItsStatedResidencyTierIsLeftAlone) {
     EXPECT_EQ(occupancyHardTier(128, 2), 255u);
     EXPECT_EQ(occupancyHardTier(256, 0), 255u);
     EXPECT_EQ(occupancyHardTier(0, 2), 255u);
+    EXPECT_EQ(occupancyHardTier(512, 0), 128u);
+    EXPECT_EQ(occupancyHardTier(1024, 0), 64u);
 }
 
 // Below that tier it still asks.
@@ -91,7 +93,20 @@ TEST(NvptxMaxnregRetryTests, aKernelBelowItsStatedResidencyTierAsksAgain) {
     EXPECT_EQ(*r, 64u);
 }
 
-// With no stated residency there is no such tier: 128 registers at 256 threads asks.
+// One full block must fit the SM's registers, stated residency or not: the
+// gemm256 kernels sit at 128 registers under .maxntid 512, and at .maxnreg 136
+// they assemble spill-free and then fail every launch of a 512-thread block
+// (CUDA 701, measured on the RTX 4090 2027-01-02). They are left spilling.
+TEST(NvptxMaxnregRetryTests, aKernelWhoseFullBlockFillsTheRegisterFileIsLeftAlone) {
+    std::string ptx = kPtx;
+    const std::string from = ".maxntid 256";
+    ptx.replace(ptx.find(from), from.size(), ".maxntid 512");
+    EXPECT_FALSE(occupancyCapRetryBase(ptx, spilling(128, 8, 4)).has_value());
+    // Below it the kernel still asks.
+    EXPECT_TRUE(occupancyCapRetryBase(ptx, spilling(112, 8, 4)).has_value());
+}
+
+// At 256 threads one block leaves 256 registers: 128 asks.
 TEST(NvptxMaxnregRetryTests, withNoStatedResidencyThereIsNoTier) {
     EXPECT_TRUE(occupancyCapRetryBase(kPtx, spilling(128, 8, 4)).has_value());
 }

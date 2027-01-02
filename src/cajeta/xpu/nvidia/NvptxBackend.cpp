@@ -521,8 +521,8 @@ namespace {
 }
 
 unsigned occupancyHardTier(unsigned maxntid, unsigned minResident) {
-    if (maxntid == 0 || minResident == 0) return kMaxRegisters;
-    unsigned long long threads = (unsigned long long) maxntid * minResident;
+    if (maxntid == 0) return kMaxRegisters;
+    unsigned long long threads = (unsigned long long) maxntid * (minResident ? minResident : 1);
     return (unsigned) std::min<unsigned long long>(65536ull / threads, kMaxRegisters);
 }
 
@@ -597,8 +597,10 @@ std::vector<uint8_t> assembleCubinPastOccupancyCap(const std::string& ptx,
     if (retry && !cubin.empty()) {
         if (auto st = statsOf(log)) {
             if (auto base = occupancyCapRetryBase(ptx, *st)) {
+                const unsigned tier = occupancyHardTier(statedProduct(ptx, ".maxntid"),
+                                                        statedProduct(ptx, ".minnctapersm"));
                 for (unsigned step = 8; step <= 24; step += 8) {
-                    unsigned bound = std::min(*base + step, kMaxRegisters);
+                    unsigned bound = std::min(*base + step, tier);
                     std::string againLog;
                     std::vector<uint8_t> again =
                         assembleCubin(withMaxnreg(ptx, bound), arch, &againLog);
@@ -608,7 +610,7 @@ std::vector<uint8_t> assembleCubinPastOccupancyCap(const std::string& ptx,
                         log = std::move(againLog);
                         break;
                     }
-                    if (bound == kMaxRegisters) break;
+                    if (bound == tier) break;
                 }
             }
         }
