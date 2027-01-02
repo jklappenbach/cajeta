@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.56.0 (2027-01-01)
+## 0.56.0 (2027-01-02)
 
 - **A kernel cannot read or write past a buffer on the cpu.** A `@Kernel` on the cpu backend checked no buffer access: a launch 16 elements past a `KernelBuffer` of 16 overwrote the next object. Every access to a buffer argument, to an array of buffers, and to the kernel's own `shared` and local arrays is now checked wherever array indexes are (`--bounds` on, trap or off). An access that would pass an end is not made, and the launch raises `XpuLaunchException` naming the kernel, the argument, its bytes and the place. An access the compiler cannot tie to a buffer is not made either: the build warns (`[xpu-kernel-unchecked]`) and a launch that reaches it is refused. The checks go in after the block is vectorized, so one compare covers a vector, and a proof before a loop removes those it can show. A kernel's block is vectorized with fixed-width vectors only, on an aarch64 host with SVE as well.
 
@@ -45,6 +45,8 @@
 - **cpu kernels pack across their lanes more often.** Kernels that compute lane by lane, or that compare lanes and place chosen values side by side, run at the host's vector width. A fissioned kernel's shared buffers are laid out in declaration order, so two builds of one source give the same machine code.
 
 - **Vulkan: virtual waves are built in lockstep, and more devices run more kernels.** The slot-loop virtual wave path is removed. A `"$pt"` tile's width is set at pipeline build, so a device narrower or wider than 32 lanes runs it; a `@Float64Pairs` kernel runs on f32 pairs where the device has no f64; a kernel over the 64 KB shared-memory ceiling, or one needing f64 on a device without it, is refused by name at build. Each kernel's rung is resolved once at device open, and the runtime counts launches per kernel per rung and prints them at exit.
+
+- **NVIDIA: a lane read at a computed index stays in registers, and a width-template member a backend cannot run is out of target there.** Reading one lane of a small vector by an index known only at run time stored the vector to the stack and read it back, which ptxas reports as a spill: eight of kernels 0.2.20's GEMM tiles carried 32 bytes each. The read is now a choice among the lanes. A kernel whose `@Wave(width)` comes from a template argument, at a width the backend's wave can never be (64 lanes on nvptx), was a build error for the whole package; that member is now recorded as out of target for the backend (`XPU-WAVE-OUT-OF-TARGET`), its siblings build, and a launch of it there is refused.
 
 - **Cheaper GPU launches.** A launch finds its kernel and its buffer slots without scanning, long templated kernel names are shortened and no longer hashed at each launch (184 ns to 13 ns for a 212-character name), the device block cache serves Vulkan, and the Vulkan backend skips bindings the module never references.
 
